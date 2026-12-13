@@ -514,7 +514,10 @@ fn test_ubuntu_ml_dcgm_per_pod() {
     ];
     let fork_start = Instant::now();
     let (fork_net, mut forks) = fork_cluster_warm(
-        &cluster.net,
+        cluster
+            .net
+            .as_ref()
+            .expect("this cluster owns its network; use the fleet for a shared one"),
         &mut sources,
         "udcgm",
         &[None, None, None],
@@ -528,7 +531,11 @@ fn test_ubuntu_ml_dcgm_per_pod() {
          target=1s budget={FORK_UBUNTU_K3S_CLUSTER_3VM:?}"
     );
     assert!(
-        fork_latency < FORK_UBUNTU_K3S_CLUSTER_3VM,
+        k7d::latency::within_budget(
+            fork_latency,
+            FORK_UBUNTU_K3S_CLUSTER_3VM,
+            "FORK_UBUNTU_K3S_CLUSTER_3VM"
+        ),
         "cluster fork {fork_latency:?} over {FORK_UBUNTU_K3S_CLUSTER_3VM:?} — \
          do not widen FORK_UBUNTU_K3S_CLUSTER_3VM"
     );

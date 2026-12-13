@@ -10,8 +10,8 @@ use std::thread;
 use std::time::Duration;
 
 use k7d::api::AgentClient;
-use k7d::guest::AgentEndpoint;
-use k7d::vsock::AGENT_VSOCK_PORT;
+use k7d_proto::AgentEndpoint;
+use k7d_proto::AGENT_VSOCK_PORT;
 
 /// How long one `container_output` poll may block.
 ///
@@ -196,7 +196,7 @@ mod tests {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use k7d::guest::AgentEndpoint;
+    use k7d_proto::AgentEndpoint;
 
     /// Drop must close the stdout FIFO even while the bridge thread is
     /// still dialing the agent. containerd's `io.Wait()` is this read

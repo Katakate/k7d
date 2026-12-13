@@ -254,6 +254,55 @@ impl Vm {
         &mut self,
         base_dir: &Path,
     ) -> Result<(PathBuf, Option<Self>), crate::fork::ForkError> {
+        self.restore_swap_between(base_dir, None)
+    }
+
+    /// Restore-swap a **paused**, share-less VM onto `base_dir` and give
+    /// it the directory: the VM removes it on drop, and the husk takes
+    /// the previous one with it. `between` runs after the source has
+    /// stopped and closed every device and before the restored copy
+    /// opens any. That is the only window where the disks are
+    /// quiescent, and named snapshots clone or roll back disks there.
+    ///
+    /// When `between` fails the source is already gone, so
+    /// `restore_on_err` decides: `true` restores anyway and returns the
+    /// error afterwards (a snapshot whose disk clone failed must not
+    /// kill the sandbox), `false` returns it with no VM running (a
+    /// half-rolled-back disk must never run under the old memory).
+    pub(crate) fn restore_swap_owning_base(
+        &mut self,
+        base_dir: &Path,
+        between: &mut dyn FnMut() -> Result<(), String>,
+        restore_on_err: bool,
+    ) -> Result<(), crate::fork::ForkError> {
+        if !self.virtiofs_shares.is_empty() {
+            return Err(crate::fork::ForkError::VirtiofsSlowForkNotAllowed {
+                shares: self.virtiofs_shares.len(),
+            });
+        }
+        let mut failed = None;
+        let mut hook = || match between() {
+            Ok(()) => Ok(()),
+            Err(e) if restore_on_err => {
+                failed = Some(e);
+                Ok(())
+            }
+            Err(e) => Err(e),
+        };
+        let (_, husk) = self.restore_swap_between(base_dir, Some(&mut hook))?;
+        drop(husk);
+        self.fork_source_dir = Some(base_dir.to_path_buf());
+        match failed {
+            None => Ok(()),
+            Some(e) => Err(crate::fork::ForkError::Reflink(e)),
+        }
+    }
+
+    fn restore_swap_between(
+        &mut self,
+        base_dir: &Path,
+        between: Option<&mut dyn FnMut() -> Result<(), String>>,
+    ) -> Result<(PathBuf, Option<Self>), crate::fork::ForkError> {
         let base_mem = base_dir.join("memory.bin");
 
         // VMs with virtiofs shares keep running as-is: vhost-user needs
@@ -296,6 +345,9 @@ impl Vm {
         let source_cid = self.guest_cid;
         self.shutdown();
         self.mmio_registry.lock().unwrap().shutdown_all();
+        if let Some(between) = between {
+            between().map_err(crate::fork::ForkError::Reflink)?;
+        }
         let mut restored = crate::fork::restore_vm_preserving_cid(base_dir, tap, source_cid)?;
         // Enable dirty tracking BEFORE starting the vCPU. Any page the restored
         // guest writes must show up in the bitmap so the warm fork can copy it.

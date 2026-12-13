@@ -1,7 +1,8 @@
 //! `dockerd` as an agent-supervised guest service.
 //!
 //! kubectl + `runtimeClassName: k7` + `k7d.katakate.org/docker=true`.
-//! No `#[ignore]`. Payload is built on the node if missing.
+//! No `#[ignore]`. `guest/docker/build.sh` rebuilds the payload when
+//! its pin stamp does not match, and is a no-op when it does.
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -23,10 +24,10 @@ fn ensure_docker_payload() {
     let dockerd = workspace_root().join("guest/docker/payload/bin/dockerd");
     let iptables = workspace_root().join("guest/docker/payload/bin/iptables");
     let ca = workspace_root().join("guest/docker/payload/etc/ssl/certs/ca-certificates.crt");
-    if dockerd.is_file() && iptables.is_file() && ca.is_file() {
-        return;
-    }
-    eprintln!("  building docker payload (guest/docker/build.sh)");
+    // Do not return just because the binaries exist. A pin bump leaves
+    // the previous engine in place, and build.sh is the check that
+    // notices: it rebuilds when `pin-versions` does not match.
+    eprintln!("  ensuring docker payload (guest/docker/build.sh)");
     let status = Command::new("bash")
         .arg(workspace_root().join("guest/docker/build.sh"))
         .status()

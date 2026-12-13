@@ -83,7 +83,7 @@ fn push_runc(agent: &mut k7d::api::AgentClient) {
     assert!(
         runc_src.exists(),
         "runc.amd64 not found at {runc_src:?} — download it: \
-         curl -fsSL https://github.com/opencontainers/runc/releases/download/v1.2.5/runc.amd64 \
+         curl -fsSL https://github.com/opencontainers/runc/releases/download/v1.6.0/runc.amd64 \
          -o guest/rootfs/runc.amd64 && chmod +x guest/rootfs/runc.amd64"
     );
     let bytes = std::fs::read(&runc_src).unwrap();

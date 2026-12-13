@@ -1,13 +1,15 @@
 .PHONY: build build-agent build-guest-kernel build-guest-rootfs \
        build-docker-payload \
-       test test-integration lint fmt-check deny bench warp-bench check gym-test \
-       dilation-test dilation-fork-test dilation-install dilation-revert \
-       remote-dilation-test remote-dilation-fork-test \
+       test test-latency test-integration test-crio-okd lint fmt-check deny bench warp-bench check gym-test \
+       proto-schema \
+       dilation-test dilation-fork-test dilation-fc-test dilation-install dilation-revert \
+       remote-dilation-test remote-dilation-fork-test remote-dilation-fc-test \
+       fc-warp-test remote-fc-warp-test \
        remote-dilation-install remote-dilation-revert \
        paper \
        helm-pin k7d-mcp-deps k7d-mcp-test k7view-test \
        miri fuzz kani kani-harness verif-gen verif-build \
-       rsync remote-check remote-build remote-test-integration remote-bench \
+       rsync remote-check remote-build remote-test-integration remote-test-crio-okd remote-bench \
        remote-warp-bench remote-warp-bench-dilated \
        remote-install-rust remote-miri remote-fuzz remote-kani \
        remote-install-verif remote-verif remote-release reference release \
@@ -34,7 +36,9 @@ targets="$$(cargo metadata --no-deps --format-version 1 \
 [ -n "$$targets" ] || { echo "no test targets found in cargo metadata" >&2; exit 1; }; \
 echo "$$targets" | while read -r pkg name; do \
   echo "==> test binary: $$name (package $$pkg)"; \
-  cargo test -p "$$pkg" --test "$$name" -- $(1) --test-threads=1 \
+  feat=""; \
+  if [ "$$pkg" = "k7d-proto" ]; then feat="--features schema"; fi; \
+  cargo test -p "$$pkg" $$feat --test "$$name" -- $(1) --test-threads=1 \
     || { echo "FAILED test binary: $$name (package $$pkg)" >&2; exit 1; }; \
 done
 endef
@@ -96,8 +100,26 @@ test: build-agent build-guest-rootfs
 	@$(call run_test_binaries,)
 	cargo test --workspace --doc
 
+# The microbenchmark binary alone. `make test` still runs it.
+# `--test-threads=1` stays; do not raise it. CI's latency job uses this
+# target with `K7_LATENCY_BUDGET` unset, so a miss fails the job.
+test-latency: build-agent build-guest-rootfs
+	cargo test -p k7d --test test_latency -- --test-threads=1
+
 test-integration:
 	@$(call run_test_binaries,--ignored)
+
+# OKD CRI-O docker proof. Not part of `make check` (see Cargo.toml).
+# K7_CRIO_LABEL names the results row (default v0.10.0).
+# K7_CRIO_TGZ installs that tarball; otherwise K7_CRIO_URL is fetched
+# (default: the public v0.10.0 release).
+test-crio-okd:
+	K7_CRIO_LABEL="$(K7_CRIO_LABEL)" K7_CRIO_TGZ="$(K7_CRIO_TGZ)" K7_CRIO_URL="$(K7_CRIO_URL)" \
+	  cargo test -p k7d --test test_crio_docker_okd -- --test-threads=1 --nocapture
+
+remote-test-crio-okd:
+	@bash utils/remote-run.sh test-crio-okd \
+	  "make test-crio-okd K7_CRIO_LABEL='$(K7_CRIO_LABEL)' K7_CRIO_TGZ='$(K7_CRIO_TGZ)' K7_CRIO_URL='$(K7_CRIO_URL)'"
 
 bench:
 	cargo bench
@@ -123,6 +145,21 @@ dilation-test: build-agent
 dilation-fork-test: build-agent
 	bash utils/kvm-dilation/state.sh
 	cargo test -p k7d --test test_dilation test_dilation_fork -- --test-threads=1 --nocapture
+
+# k7-fc dilation (stock Firecracker, foreign VM fd) next to the native
+# rate, live-set and fork checks the same patch carries (minutes).
+dilation-fc-test: build-agent
+	bash utils/kvm-dilation/state.sh
+	cargo test -p k7d --test test_dilation test_dilation_firecracker -- --test-threads=1 --nocapture
+	cargo test -p k7d --test test_dilation test_dilation_single_vm -- --test-threads=1 --nocapture
+	cargo test -p k7d --test test_dilation test_dilation_live_set_is_refused -- --test-threads=1 --nocapture
+	cargo test -p k7d --test test_dilation test_dilation_fork -- --test-threads=1 --nocapture
+	cargo test -p k7d --test test_fc_tree test_fc_tree_refuses_suspend_and_gates_dilation -- --test-threads=1 --nocapture
+
+# In-place warp on Firecracker (minutes). Same patch, same bracket.
+fc-warp-test: build-agent
+	bash utils/kvm-dilation/state.sh
+	cargo test -p k7d --test test_fc_warp -- --test-threads=1 --nocapture
 
 # Load / unload the patched modules on the node. Install builds them
 # first if needed; revert must be run before any other spec's suite.
@@ -165,7 +202,15 @@ k7view-test:
 	python3 examples/k7view/test_probe.py
 	python3 examples/k7view/test_actions.py
 
-check: lint build-agent gym-test test
+# The published control-socket schema. No KVM. Fails when a k7d-proto
+# type changed and proto/ was not regenerated (K7D_UPDATE_PROTO=1).
+proto-schema:
+	cargo clippy -p k7d-proto --features schema --all-targets -- -D warnings
+	cargo test -p k7d-proto --features schema -- --test-threads=1
+
+# Required CI runs this with `K7_LATENCY_BUDGET=log` (a budget miss is
+# logged, not a failure). Unset, a miss still fails the test.
+check: lint proto-schema build-agent gym-test test
 
 miri:
 	# Miri runs on pure unit tests only — integration tests touch KVM, the
@@ -212,6 +257,8 @@ verif-build:
 # runtime); runc.amd64 is included as an extra so nodes without a host
 # runc still work (the shim's tools-image lookup includes
 # /opt/k7d/runc.amd64). `docker/` is the guest dockerd payload.
+# `firecracker-<ver>`, `jailer-<ver>` and `fc-pins.env` are the pinned
+# upstream binaries; the checksums are guest/fc/pins.env, copied as-is.
 #
 # Run ON a Linux/KVM host, or via `make remote-release`.
 release: build build-agent build-guest-kernel build-guest-rootfs build-docker-payload
@@ -231,7 +278,9 @@ release: build build-agent build-guest-kernel build-guest-rootfs build-docker-pa
 	cp guest/rootfs/initramfs.cpio.gz "dist/$(RELEASE_NAME)/"
 	cp guest/rootfs/runc.amd64 "dist/$(RELEASE_NAME)/"
 	cp -a guest/docker/payload "dist/$(RELEASE_NAME)/docker"
+	bash packaging/stage-firecracker.sh "dist/$(RELEASE_NAME)"
 	install -m 755 packaging/install.sh "dist/$(RELEASE_NAME)/install.sh"
+	install -m 755 packaging/install-firecracker-release.sh "dist/$(RELEASE_NAME)/install-firecracker-release.sh"
 	install -m 644 packaging/k7d.service.in "dist/$(RELEASE_NAME)/k7d.service.in"
 	install -m 755 packaging/k7d-mount-disks.sh "dist/$(RELEASE_NAME)/k7d-mount-disks"
 	install -m 644 packaging/k7d-account.sh "dist/$(RELEASE_NAME)/k7d-account.sh"
@@ -303,6 +352,14 @@ remote-dilation-test:
 remote-dilation-fork-test:
 	@bash utils/remote-run.sh dilation-fork \
 	  'make dilation-install && (make dilation-fork-test; rc=$$?; make dilation-revert; exit $$rc)'
+
+remote-dilation-fc-test:
+	@bash utils/remote-run.sh dilation-fc \
+	  'make dilation-install && (make dilation-fc-test; rc=$$?; make dilation-revert; exit $$rc)'
+
+remote-fc-warp-test:
+	@bash utils/remote-run.sh fc-warp \
+	  'make dilation-install && (make fc-warp-test; rc=$$?; make dilation-revert; exit $$rc)'
 
 remote-dilation-install:
 	@bash utils/remote-run.sh dilation-install "make dilation-install"

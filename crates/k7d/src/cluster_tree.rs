@@ -61,9 +61,9 @@ use crate::network::ClusterNetwork;
 use crate::snapshot;
 use crate::tree::{
     apply_delta, read_pack_identity, reap_dir_contents, write_delta, AppliedDelta, NodeId,
-    NodeInfo, PrepareOutcome, RetainedKeyframe, TreeError,
+    NodeInfo, NodeState, PayloadKind, PrepareOutcome, RetainedKeyframe, TreeError,
 };
-use crate::tree_model::{self, NodeState, PayloadKind, TreeBudget, TreeUsage};
+use crate::tree_model::{self, TreeBudget, TreeUsage};
 use crate::vm::Vm;
 
 /// One cluster — N VMs sharing a per-cluster bridge. The unit of
@@ -431,6 +431,7 @@ impl ClusterSnapshotTree {
             kind: PayloadKind::Cluster,
             vm_count,
             parked_disk_dirs: Vec::new(),
+            auto_suspended: false,
             base_identity: 1,
             base_disk_bytes: Some(root_span),
             retained_keyframes: Vec::new(),
@@ -500,11 +501,10 @@ impl ClusterSnapshotTree {
         for payload in self.live.values() {
             for vm in &payload.members {
                 if vm.backend() != Backend::Native {
-                    return Err(TreeError::Firecracker(
-                        "ksm applies to native MAP_PRIVATE guest RAM; Firecracker \
-                         memory lives in another process and cannot be marked"
-                            .into(),
-                    ));
+                    return Err(TreeError::Firecracker(format!(
+                        "{}; cannot be marked because Firecracker memory lives in another process",
+                        k7d_proto::unsupported(Backend::Firecracker, k7d_proto::Capability::Ksm),
+                    )));
                 }
                 if !vm.virtiofs_shares().is_empty() {
                     return Err(TreeError::InvalidDelta(
@@ -1222,11 +1222,10 @@ impl ClusterSnapshotTree {
         self.evict_for_incoming(source_id, incoming)?;
         self.ensure_live(source_id)?;
         if self.ksm && self.is_fc(source_id) {
-            return Err(TreeError::Firecracker(
-                "ksm is native MAP_PRIVATE guest RAM only; Firecracker memory \
-                 lives in another process and cannot be marked"
-                    .into(),
-            ));
+            return Err(TreeError::Firecracker(format!(
+                "{}; cannot be marked because Firecracker memory lives in another process",
+                k7d_proto::unsupported(Backend::Firecracker, k7d_proto::Capability::Ksm),
+            )));
         }
         if self.is_fc(source_id) {
             return self.fork_batch_fc(source_id, labels, dilation, t0);
@@ -1365,6 +1364,7 @@ impl ClusterSnapshotTree {
                 kind: PayloadKind::Cluster,
                 vm_count: fork_payload.vm_count(),
                 parked_disk_dirs: Vec::new(),
+                auto_suspended: false,
                 base_identity: 0,
                 base_disk_bytes: None,
                 retained_keyframes: Vec::new(),
@@ -1430,11 +1430,6 @@ impl ClusterSnapshotTree {
         dilation: Option<u32>,
         t0: Instant,
     ) -> Result<Vec<NodeId>, TreeError> {
-        if dilation.is_some() {
-            return Err(TreeError::Firecracker(
-                "time dilation is not supported on Firecracker nodes".into(),
-            ));
-        }
         let mut source = self.live.remove(source_id).ok_or_else(|| {
             TreeError::InvalidDelta(format!("fork_batch_fc: source {source_id} vanished"))
         })?;
@@ -1468,7 +1463,7 @@ impl ClusterSnapshotTree {
 
         let mut children: Vec<(NodeId, ClusterPayload)> = Vec::new();
         for new_id in &new_ids {
-            match self.materialize_fc_child(source_id, new_id) {
+            match self.materialize_fc_child(source_id, new_id, dilation) {
                 Ok(payload) => children.push((new_id.clone(), payload)),
                 Err(e) => {
                     drop(children);
@@ -1503,6 +1498,7 @@ impl ClusterSnapshotTree {
                 kind: PayloadKind::Cluster,
                 vm_count: payload.vm_count(),
                 parked_disk_dirs: Vec::new(),
+                auto_suspended: false,
                 base_identity: 0,
                 base_disk_bytes: Some(source_disk),
                 retained_keyframes: Vec::new(),
@@ -1524,10 +1520,13 @@ impl ClusterSnapshotTree {
         Ok(new_ids)
     }
 
+    /// `dilation` is every member's factor; `None` inherits each
+    /// member's point, which a lockstep cluster took at one factor.
     fn materialize_fc_child(
         &self,
         source_id: &NodeId,
         new_id: &NodeId,
+        dilation: Option<u32>,
     ) -> Result<ClusterPayload, TreeError> {
         let source = self.live.get(source_id).ok_or_else(|| {
             TreeError::InvalidDelta(format!("materialize_fc_child: source {source_id} gone"))
@@ -1546,7 +1545,7 @@ impl ClusterSnapshotTree {
                     "add_tap_at({idx}) on {bridge}: {e}"
                 )))
             })?;
-            let child = src.as_fc()?.spawn_child(Some(tap))?;
+            let child = src.as_fc()?.spawn_live_child(Some(tap), dilation)?;
             members.push(Guest::from(child));
         }
         Ok(ClusterPayload {
@@ -1576,6 +1575,15 @@ impl ClusterSnapshotTree {
                 info.state,
                 "suspend (must be Live)",
             ));
+        }
+        self.suspend_as(node_id, false)
+    }
+
+    /// [`Self::suspend`], recording whether the tree chose to (see
+    /// [`NodeInfo::auto_suspended`]).
+    fn suspend_as(&mut self, node_id: &NodeId, auto: bool) -> Result<(), TreeError> {
+        if let Some(info) = self.nodes.get_mut(node_id) {
+            info.auto_suspended = auto;
         }
         if self.is_fc(node_id) {
             return self.suspend_fc(node_id);
@@ -1882,13 +1890,6 @@ impl ClusterSnapshotTree {
         vm_count: u32,
         clock: crate::fork::ClockMode,
     ) -> Result<u64, TreeError> {
-        if clock == crate::fork::ClockMode::Frozen {
-            return Err(TreeError::Firecracker(
-                "clock \"frozen\" is not implemented for a Firecracker resume; \
-                 this path does not rebase kvmclock"
-                    .into(),
-            ));
-        }
         self.evict_for_incoming_no_exempt(vm_count as usize)?;
         let node_dir = self.node_dir(node_id);
         let topology = read_cluster_topology(&node_dir.join("cluster.json"))?;
@@ -1900,6 +1901,7 @@ impl ClusterSnapshotTree {
                 )))
             })?;
         let mut members = Vec::with_capacity(topology.members.len());
+        let mut at_rest_ms = 0;
         for (i, member_topo) in topology.members.iter().enumerate() {
             let tap = net.add_tap_at(member_topo.vm_index).map_err(|e| {
                 TreeError::Fork(crate::fork::ForkError::Reflink(format!(
@@ -1908,8 +1910,10 @@ impl ClusterSnapshotTree {
                 )))
             })?;
             let member_dir = node_dir.join("members").join(i.to_string());
-            let fc = crate::fc::FcVm::load_exported(&member_dir, Some(tap))
-                .map_err(|e| TreeError::Firecracker(e.to_string()))?;
+            let (fc, member_at_rest_ms) =
+                crate::fc::FcVm::load_exported(&member_dir, Some(tap), clock)
+                    .map_err(|e| TreeError::Firecracker(e.to_string()))?;
+            at_rest_ms = at_rest_ms.max(member_at_rest_ms);
             members.push(Guest::from(fc));
         }
         self.live.insert(
@@ -1926,7 +1930,7 @@ impl ClusterSnapshotTree {
         }
         self.save_metadata()?;
         log::info!("cluster_tree: resumed Firecracker '{node_id}'");
-        Ok(0)
+        Ok(at_rest_ms)
     }
 
     /// Permanently delete a node and all its descendants.
@@ -2102,7 +2106,7 @@ impl ClusterSnapshotTree {
                 });
             };
             let victim = self.node_id_for_pure(victim)?;
-            self.suspend(&victim)?;
+            self.suspend_as(&victim, true)?;
         }
         self.auto_evict_disk()?;
         Ok(())
@@ -2132,7 +2136,7 @@ impl ClusterSnapshotTree {
                 break;
             };
             let victim = self.node_id_for_pure(victim)?;
-            self.suspend(&victim)?;
+            self.suspend_as(&victim, true)?;
         }
         Ok(())
     }
@@ -2212,7 +2216,7 @@ impl ClusterSnapshotTree {
                 });
             };
             let victim = self.node_id_for_pure(victim)?;
-            self.suspend(&victim)?;
+            self.suspend_as(&victim, true)?;
             affected.push(victim);
         }
         affected.extend(self.auto_evict_disk()?);
@@ -2428,7 +2432,16 @@ impl ClusterSnapshotTree {
         match state {
             NodeState::Live => Ok(()),
             NodeState::Suspended => {
-                self.resume(node_id)?;
+                let clock = if self.nodes.get(node_id).is_some_and(|n| n.auto_suspended) {
+                    crate::fork::ClockMode::Frozen
+                } else {
+                    crate::fork::ClockMode::Wall
+                };
+                let at_rest_ms = self.resume_with_clock(node_id, clock)?;
+                log::info!(
+                    "cluster_tree: brought '{node_id}' back {} ({at_rest_ms} ms guest time at rest)",
+                    clock.as_str()
+                );
                 Ok(())
             }
             NodeState::Evicted => Err(TreeError::BadState(
@@ -2557,8 +2570,8 @@ impl ClusterSnapshotTree {
                 id: self.lookup_pure_id(&info.id)?,
                 parent,
                 children,
-                state: info.state,
-                kind: info.kind,
+                state: crate::wire::state_to_model(info.state),
+                kind: crate::wire::kind_to_model(info.kind),
                 vm_count: info.vm_count,
                 dirty_pages: info.dirty_page_count,
                 has_base_snapshot: info.has_base_snapshot,

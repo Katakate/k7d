@@ -63,12 +63,19 @@ install_ca_bundle() {
     fi
 }
 
-# Cheap: existing payloads that already have the binaries just pick up CAs.
-install_ca_bundle
-if payload_complete; then
+# A payload built for an older pin is not "already present": the
+# binaries are versioned only by this stamp, and a stale tree would
+# keep the previous engine after a pin bump.
+pin_stamp="${DOCKER_VERSION} ${COMPOSE_VERSION} ${BUILDX_VERSION}"
+if payload_complete && [[ "$(cat "$PAYLOAD/pin-versions" 2>/dev/null || true)" == "$pin_stamp" ]]; then
+    # Cheap: existing payloads that already have the binaries just pick up CAs.
+    install_ca_bundle
     echo "==> Docker payload already present: $PAYLOAD"
     exit 0
 fi
+echo "==> rebuilding Docker payload for ${pin_stamp}"
+rm -rf "$PAYLOAD"
+mkdir -p "$PAYLOAD/bin" "$PAYLOAD/cli-plugins"
 
 fetch() {
     local url="$1" dest="$2" sha="$3"
@@ -146,5 +153,6 @@ if [[ ! -f "$PAYLOAD/etc/ssl/certs/ca-certificates.crt" ]]; then
     exit 1
 fi
 
+printf '%s\n' "$pin_stamp" >"$PAYLOAD/pin-versions"
 echo "==> Docker payload built: $PAYLOAD"
 ls -l "$PAYLOAD/bin" "$PAYLOAD/cli-plugins"

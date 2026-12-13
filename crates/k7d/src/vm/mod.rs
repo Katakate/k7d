@@ -121,6 +121,8 @@ pub enum VmError {
     Agent(#[from] crate::api::AgentError),
     #[error("pipe error: {0}")]
     Pipe(std::io::Error),
+    #[error("agent token: {0}")]
+    AgentToken(String),
     #[error("failed to spawn vCPU thread: {0}")]
     SpawnVcpuThread(std::io::Error),
     #[error(
@@ -164,6 +166,8 @@ pub enum VmError {
          (group KVM_VCPU_TSC_CTRL, needs KVM_CAP_VCPU_ATTRIBUTES — Linux 5.18+): {0}"
     )]
     WarpNoTscOffsetAttr(String),
+    #[error("warp_clock: {0}")]
+    WarpForeign(String),
     #[error("warp_clock: KVM_SET_CLOCK += {delta_ns}ns: {reason} (the guest clock did not move)")]
     WarpSetClock {
         /// The jump that was refused.
@@ -571,6 +575,37 @@ pub fn default_guest_paths() -> (PathBuf, PathBuf) {
     // Neither exists: hand back the workspace pair so the failure names
     // the path a developer is expected to build, not one of two guesses.
     (workspace_kernel, workspace_initrd)
+}
+
+/// Keep an existing `k7d.agent_token=` (lowercased in place) or append
+/// a fresh one. The value is 32–128 even hex digits; anything else is
+/// a boot failure, not a VM that comes up unauthenticated.
+fn ensure_agent_token(full_cmdline: &mut String) -> Result<String, VmError> {
+    if let Some(existing) = full_cmdline
+        .split_ascii_whitespace()
+        .find_map(|tok| tok.strip_prefix("k7d.agent_token="))
+        .map(str::to_string)
+    {
+        if !crate::api::is_agent_token(&existing) {
+            return Err(VmError::AgentToken(
+                "k7d.agent_token is not 32-128 even hex digits".to_string(),
+            ));
+        }
+        let lower = existing.to_ascii_lowercase();
+        if lower != existing {
+            *full_cmdline = full_cmdline.replace(
+                &format!("k7d.agent_token={existing}"),
+                &format!("k7d.agent_token={lower}"),
+            );
+        }
+        return Ok(lower);
+    }
+    let token = crate::api::new_agent_token()
+        .map_err(|e| VmError::AgentToken(format!("generate token: {e}")))?;
+    full_cmdline.push(' ');
+    full_cmdline.push_str("k7d.agent_token=");
+    full_cmdline.push_str(&token);
+    Ok(token)
 }
 
 impl VmBuilder {
@@ -1392,6 +1427,17 @@ impl VmBuilder {
             tap_device = Some(net_config.tap);
         }
 
+        // Every native VM gets an agent token. A caller that already put
+        // `k7d.agent_token=` on the cmdline keeps that value; otherwise
+        // one is generated here. The hex is lowercased so a later RAM
+        // scrub looks for the same bytes the guest was booted with.
+        let agent_token = ensure_agent_token(&mut full_cmdline)?;
+        if self.vsock_enabled {
+            crate::api::write_agent_token_file(self.guest_cid, &agent_token).map_err(|e| {
+                VmError::AgentToken(format!("write token for cid {}: {e}", self.guest_cid))
+            })?;
+        }
+
         let mut cmdline = Cmdline::new(0x10000).map_err(VmError::Cmdline)?;
         cmdline
             .insert_str(&full_cmdline)
@@ -1547,6 +1593,7 @@ impl VmBuilder {
             } else {
                 0
             },
+            agent_token: Some(agent_token),
             virtiofsds: virtiofsd_processes,
             tap: tap_device,
             guest_ip,
@@ -1607,6 +1654,12 @@ pub struct Vm {
     virtiofsds: Vec<VirtiofsdProcess>,
     tap: Option<TapDevice>,
     guest_cid: u64,
+    /// Hex token the agent requires. The live copy is
+    /// `/run/k7d/agent-tokens/<cid>` (mode `0600`); `post_fork` rewrites
+    /// that file, and [`Self::current_agent_token`] prefers it. Not
+    /// removed in `Drop`: the fork-source husk is dropped after the
+    /// restored VM has taken the same CID.
+    agent_token: Option<String>,
     /// Guest memory size in bytes.
     memory_size: u64,
     /// Path to the kernel image used to boot this VM.
@@ -1838,6 +1891,7 @@ impl Vm {
             agent_serial,
             mmio_registry,
             guest_cid,
+            agent_token: None,
             virtiofsds,
             tap,
             guest_ip,
@@ -2645,6 +2699,28 @@ impl Vm {
     #[must_use]
     pub fn guest_cid(&self) -> u64 {
         self.guest_cid
+    }
+
+    /// Token the agent is checking now. The file wins over the boot
+    /// value, because `post_fork` rotates the guest and the file
+    /// together and a snapshot must persist the rotated token.
+    #[must_use]
+    pub fn current_agent_token(&self) -> Option<String> {
+        if self.guest_cid >= crate::vsock::DEFAULT_GUEST_CID {
+            if let Some(token) = crate::api::read_agent_token_file(self.guest_cid) {
+                return Some(token);
+            }
+        }
+        self.agent_token.clone()
+    }
+
+    /// Remember `token` and publish it for this VM's CID.
+    pub(crate) fn set_agent_token(&mut self, token: String) -> Result<(), std::io::Error> {
+        if self.guest_cid >= crate::vsock::DEFAULT_GUEST_CID {
+            crate::api::write_agent_token_file(self.guest_cid, &token)?;
+        }
+        self.agent_token = Some(token);
+        Ok(())
     }
 
     /// Whether the vCPUs are executing guest code — false both for a
@@ -4107,6 +4183,13 @@ mod tests {
         guest_memory.write_slice(code, code_addr).unwrap();
 
         let mut vcpu = vm.create_vcpu(0).unwrap();
+        // KVM rejects long-mode sregs (EINVAL) unless CPUID already
+        // advertises LM. The boot path sets CPUID first; this test has to
+        // as well.
+        let kvm_cpuid = kvm
+            .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
+            .unwrap();
+        vcpu.set_cpuid2(&kvm_cpuid).unwrap();
         setup_sregs(&guest_memory, &vcpu).unwrap();
         setup_fpu(&vcpu).unwrap();
 

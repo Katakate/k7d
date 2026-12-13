@@ -16,7 +16,8 @@ use std::time::Duration;
 use k7d::cluster_tree::{ClusterPayload, ClusterSnapshotTree};
 use k7d::guest::Guest;
 use k7d::network::ClusterNetwork;
-use k7d::tree_model::{NodeState, TreeBudget};
+use k7d::tree::NodeState;
+use k7d::tree_model::TreeBudget;
 use k7d::vm::Vm;
 
 use common::ubuntu::{node_image, sh_ok, VmDisk, BOOT_TO_AGENT_CEILING};

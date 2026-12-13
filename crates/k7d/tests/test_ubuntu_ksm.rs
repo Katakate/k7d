@@ -17,8 +17,7 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use k7d::api::AgentClient;
-use k7d::control::{BlockDeviceConfig, Client, Request, Response, VmConfig};
-use k7d::tree::TreeBudget;
+use k7d::control::{BlockDeviceConfig, Client, Request, Response, TreeBudget, VmConfig};
 
 use common::ubuntu::{node_cmdline, node_image, VmDisk, NODE_MEMORY_MB, NODE_VCPUS};
 

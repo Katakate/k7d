@@ -318,6 +318,7 @@ def bring_up(
     created_ids: list[str] = []
     disks: list[Path] = []
     cids: list[int] = []
+    adopted_tree: str | None = None
     before = list_bridges()
     try:
         for idx, role in enumerate(("server", "agent", "agent")):
@@ -374,6 +375,7 @@ def bring_up(
         adopted = client.tree_adopt_cluster(
             created_ids, tree_id=tree_id, budget=budget
         )
+        adopted_tree = adopted.get("tree_id", tree_id)
         root_id = adopted["root_id"]
         cids = [int(c) for c in adopted.get("guest_cids") or cids]
         after = list_bridges() - before
@@ -444,11 +446,19 @@ def bring_up(
             tetragon_ms=tetragon_ms,
         )
     except Exception:
-        for vm_id in created_ids:
+        # Adopted VMs refuse stop_vm; only tree_drop releases them, and a
+        # cluster left running keeps its guest IPs for the next bring-up.
+        if adopted_tree:
             try:
-                client.stop_vm(vm_id)
+                client.tree_drop(adopted_tree)
             except RuntimeError as e:
-                log.warning("teardown stop_vm %s: %s", vm_id, e)
+                log.error("teardown tree_drop %s: %s", adopted_tree, e)
+        else:
+            for vm_id in created_ids:
+                try:
+                    client.stop_vm(vm_id)
+                except RuntimeError as e:
+                    log.warning("teardown stop_vm %s: %s", vm_id, e)
         ubuntu_src.remove_disks(disks)
         raise
 

@@ -1118,7 +1118,10 @@ spec:
     ];
     let fork_start = Instant::now();
     let (fork_net, mut forks) = fork_cluster_warm(
-        &cluster.net,
+        cluster
+            .net
+            .as_ref()
+            .expect("this cluster owns its network; use the fleet for a shared one"),
         &mut sources,
         "ubcilf",
         &[None, None, None],
@@ -1135,7 +1138,11 @@ spec:
         eprintln!("FINDING cluster fork {fork_latency:?} missed the sub-second target");
     }
     assert!(
-        fork_latency < FORK_UBUNTU_K3S_CLUSTER_3VM,
+        k7d::latency::within_budget(
+            fork_latency,
+            FORK_UBUNTU_K3S_CLUSTER_3VM,
+            "FORK_UBUNTU_K3S_CLUSTER_3VM"
+        ),
         "cluster fork {fork_latency:?} over {FORK_UBUNTU_K3S_CLUSTER_3VM:?} — \
          do not widen FORK_UBUNTU_K3S_CLUSTER_3VM"
     );

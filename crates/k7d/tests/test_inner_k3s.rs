@@ -31,9 +31,8 @@ use std::process::Command;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use k7d::control::{Client, Request, Response};
+use k7d::control::{Client, Request, Response, TreeBudget};
 use k7d::latency::{FORK_INNER_K3S_CLUSTER_3VM, FORK_INNER_K3S_CLUSTER_3VM_ARGOCD};
-use k7d::tree::TreeBudget;
 
 /// Pinned rancher/k3s image that ships `/bin/containerd` + `/bin/ctr`.
 /// Digested so the test never floats on `:latest`.

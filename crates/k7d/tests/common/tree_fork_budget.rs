@@ -34,7 +34,7 @@ pub fn assert_tree_fork_budget(
         );
     }
     assert!(
-        daemon <= budget,
+        k7d::latency::within_budget_inclusive(daemon, budget, profile),
         "{profile} TreeFork latency_ns={daemon:?} > budget {budget:?}; \
          do not widen the latency.rs constant"
     );

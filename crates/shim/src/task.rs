@@ -116,7 +116,7 @@ const ANN_TREE_ADOPT_CLUSTER: &str = "k7d.katakate.org/tree-adopt-cluster";
 const ANN_TREE_FORK_FROM: &str = "k7d.katakate.org/tree-fork-from";
 /// Branch label for the annotation-driven `TreeFork`.
 const ANN_TREE_FORK_LABEL: &str = "k7d.katakate.org/tree-fork-label";
-/// JSON-serialized [`k7d::tree::TreeBudget`] for the adopt.
+/// JSON-serialized [`k7d_proto::TreeBudget`] for the adopt.
 const ANN_TREE_BUDGET: &str = "k7d.katakate.org/tree-budget";
 
 // Spare image-slot virtio-blk devices. virtio-mmio
@@ -190,6 +190,11 @@ const ANN_DOCKER: &str = "k7d.katakate.org/docker";
 /// `k7d.katakate.org/docker-disk` — graph disk size; default 20Gi.
 /// Requires [`ANN_DOCKER`]=true. Parsed like [`ANN_SCRATCH_SIZE`].
 const ANN_DOCKER_DISK: &str = "k7d.katakate.org/docker-disk";
+/// `k7d.katakate.org/docker-https-proxy` — `http://host:port` the
+/// guest dockerd uses for registry pulls. Empty means direct.
+/// On the QEMU user-net OKD disk, pod-network TLS dies (HTTP works);
+/// the node itself can do TLS, so dockerd proxies through it.
+const ANN_DOCKER_HTTPS_PROXY: &str = "k7d.katakate.org/docker-https-proxy";
 /// `k7d.katakate.org/backend` — which VMM runs the pod: `native`
 /// (default, k7d's in-process KVM VMM) or `firecracker` (stock
 /// Firecracker under the stock jailer). Any other value
@@ -324,6 +329,8 @@ pub struct ShimAnnotations {
     pub docker: Option<String>,
     /// `k7d.katakate.org/docker-disk` — graph size quantity.
     pub docker_disk: Option<String>,
+    /// `k7d.katakate.org/docker-https-proxy` — registry proxy URL.
+    pub docker_https_proxy: Option<String>,
     /// `k7d.katakate.org/backend` — `native` or `firecracker`. Raw
     /// string; parsed loudly at sandbox Create ([`resolve_backend`]).
     pub backend: Option<String>,
@@ -636,6 +643,26 @@ fn pod_uid_from_spec(bundle: &str) -> Option<String> {
     None
 }
 
+/// Kubernetes namespace from the sandbox OCI spec. Same pair of
+/// annotation keys as [`pod_uid_from_spec`].
+fn pod_namespace_from_spec(bundle: &str) -> Option<String> {
+    let spec_path = Path::new(bundle).join("config.json");
+    let data = std::fs::read_to_string(&spec_path).ok()?;
+    let spec: serde_json::Value = serde_json::from_str(&data).ok()?;
+    let ann = spec.get("annotations").and_then(|a| a.as_object())?;
+    for key in &[
+        "io.kubernetes.cri.sandbox-namespace",
+        "io.kubernetes.pod.namespace",
+    ] {
+        if let Some(v) = ann.get(*key).and_then(|v| v.as_str()) {
+            if !v.is_empty() {
+                return Some(v.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn annotations_from_spec(bundle: &str) -> ShimAnnotations {
     let spec_path = Path::new(bundle).join("config.json");
     let Ok(spec_data) = std::fs::read_to_string(&spec_path) else {
@@ -703,6 +730,8 @@ fn annotations_from_spec(bundle: &str) -> ShimAnnotations {
         data_disks: ShimAnnotations::lookup(annotations, ANN_DATA_DISKS).map(str::to_string),
         docker: ShimAnnotations::lookup(annotations, ANN_DOCKER).map(str::to_string),
         docker_disk: ShimAnnotations::lookup(annotations, ANN_DOCKER_DISK).map(str::to_string),
+        docker_https_proxy: ShimAnnotations::lookup(annotations, ANN_DOCKER_HTTPS_PROXY)
+            .map(str::to_string),
         backend: ShimAnnotations::lookup(annotations, ANN_BACKEND).map(str::to_string),
         runtime_handler: ShimAnnotations::lookup_any(
             annotations,
@@ -757,11 +786,11 @@ fn unmounted_rootfs_dir(bundle: &str, spec: &serde_json::Value) -> PathBuf {
 
 /// Parse an explicit `k7d.katakate.org/backend` value. `None` means
 /// the annotation was absent — not "native".
-fn explicit_backend(ann: &ShimAnnotations) -> Result<Option<k7d::guest::Backend>, String> {
+fn explicit_backend(ann: &ShimAnnotations) -> Result<Option<k7d_proto::Backend>, String> {
     match ann.backend.as_deref() {
         None => Ok(None),
-        Some("native") => Ok(Some(k7d::guest::Backend::Native)),
-        Some("firecracker") => Ok(Some(k7d::guest::Backend::Firecracker)),
+        Some("native") => Ok(Some(k7d_proto::Backend::Native)),
+        Some("firecracker") => Ok(Some(k7d_proto::Backend::Firecracker)),
         Some(other) => Err(format!(
             "{ANN_BACKEND}={other:?} is not a backend — use \"native\" or \"firecracker\""
         )),
@@ -771,10 +800,10 @@ fn explicit_backend(ann: &ShimAnnotations) -> Result<Option<k7d::guest::Backend>
 /// Backend implied by the CRI runtime handler, if containerd stamped
 /// [`CRI_RUNTIME_HANDLER`]. `k7-fc` is Firecracker; `k7` is native
 /// (the annotation may still opt in to Firecracker).
-fn handler_backend(ann: &ShimAnnotations) -> Result<Option<k7d::guest::Backend>, String> {
+fn handler_backend(ann: &ShimAnnotations) -> Result<Option<k7d_proto::Backend>, String> {
     match ann.runtime_handler.as_deref() {
-        Some("k7-fc") => Ok(Some(k7d::guest::Backend::Firecracker)),
-        Some("k7") => Ok(Some(k7d::guest::Backend::Native)),
+        Some("k7-fc") => Ok(Some(k7d_proto::Backend::Firecracker)),
+        Some("k7") => Ok(Some(k7d_proto::Backend::Native)),
         Some(other) if other.starts_with("k7") => Err(format!(
             "{CRI_RUNTIME_HANDLER}={other:?} is not a k7 handler — use \"k7\" or \"k7-fc\""
         )),
@@ -796,8 +825,8 @@ fn handler_backend(ann: &ShimAnnotations) -> Result<Option<k7d::guest::Backend>,
 ///   otherwise boot native and hide a mis-registered runtime).
 fn resolve_backend(
     ann: &ShimAnnotations,
-    config_backend: Option<k7d::guest::Backend>,
-) -> Result<k7d::guest::Backend, String> {
+    config_backend: Option<k7d_proto::Backend>,
+) -> Result<k7d_proto::Backend, String> {
     let from_handler = handler_backend(ann)?;
     let derived = match (from_handler, config_backend) {
         (Some(h), Some(c)) if h != c => {
@@ -812,18 +841,16 @@ fn resolve_backend(
     };
     let explicit = explicit_backend(ann)?;
     match (explicit, derived) {
-        (Some(k7d::guest::Backend::Native), Some(k7d::guest::Backend::Firecracker)) => {
-            Err(format!(
-                "{ANN_BACKEND}=\"native\" contradicts runtime handler {:?} \
+        (Some(k7d_proto::Backend::Native), Some(k7d_proto::Backend::Firecracker)) => Err(format!(
+            "{ANN_BACKEND}=\"native\" contradicts runtime handler {:?} \
                  (derived backend firecracker) — refusing Create",
-                ann.runtime_handler
-                    .as_deref()
-                    .unwrap_or("k7-fc (ConfigPath)")
-            ))
-        }
+            ann.runtime_handler
+                .as_deref()
+                .unwrap_or("k7-fc (ConfigPath)")
+        )),
         (Some(e), _) => Ok(e),
         (None, Some(d)) => Ok(d),
-        (None, None) => Ok(k7d::guest::Backend::Native),
+        (None, None) => Ok(k7d_proto::Backend::Native),
     }
 }
 
@@ -968,7 +995,7 @@ fn decode_varint(buf: &[u8]) -> Option<(u64, usize)> {
     None
 }
 
-fn backend_from_shim_toml(path: &str) -> Result<k7d::guest::Backend, String> {
+fn backend_from_shim_toml(path: &str) -> Result<k7d_proto::Backend, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("read ConfigPath {path}: {e}"))?;
     let mut found = None;
     for raw in text.lines() {
@@ -984,8 +1011,8 @@ fn backend_from_shim_toml(path: &str) -> Result<k7d::guest::Backend, String> {
         }
         let val = v.trim().trim_matches('"').trim_matches('\'');
         found = Some(match val {
-            "firecracker" => k7d::guest::Backend::Firecracker,
-            "native" => k7d::guest::Backend::Native,
+            "firecracker" => k7d_proto::Backend::Firecracker,
+            "native" => k7d_proto::Backend::Native,
             other => {
                 return Err(format!(
                     "ConfigPath {path}: backend={other:?} is not \"native\" or \"firecracker\""
@@ -998,7 +1025,7 @@ fn backend_from_shim_toml(path: &str) -> Result<k7d::guest::Backend, String> {
 
 fn config_backend_from_create(
     req: &api::CreateTaskRequest,
-) -> Result<Option<k7d::guest::Backend>, String> {
+) -> Result<Option<k7d_proto::Backend>, String> {
     match config_path_from_create(req) {
         Some(path) => Ok(Some(backend_from_shim_toml(&path)?)),
         None => Ok(None),
@@ -1067,7 +1094,7 @@ fn scratch_size_from_annotations(ann: &ShimAnnotations) -> Result<u64, String> {
 /// docker, fails loud.
 fn docker_from_annotations(
     ann: &ShimAnnotations,
-) -> Result<Option<k7d::control::DockerConfig>, String> {
+) -> Result<Option<k7d_proto::control::DockerConfig>, String> {
     match ann.docker.as_deref() {
         None => {
             if ann.docker_disk.is_some() {
@@ -1088,7 +1115,7 @@ fn docker_from_annotations(
                     k7d::disks::MIN_SCRATCH_SIZE
                 ));
             }
-            Ok(Some(k7d::control::DockerConfig { graph_size_bytes }))
+            Ok(Some(k7d_proto::control::DockerConfig { graph_size_bytes }))
         }
         Some(other) => Err(format!(
             "{ANN_DOCKER}={other:?} must be \"true\" (got anything else is a loud failure)"
@@ -1105,11 +1132,11 @@ fn docker_from_annotations(
 /// change.
 fn container_scratch_from_annotations(
     ann: &ShimAnnotations,
-) -> Result<Vec<k7d::control::ContainerScratchConfig>, String> {
+) -> Result<Vec<k7d_proto::control::ContainerScratchConfig>, String> {
     let Some(raw) = ann.container_scratch_size.as_deref() else {
         return Ok(Vec::new());
     };
-    let mut out: Vec<k7d::control::ContainerScratchConfig> = Vec::new();
+    let mut out: Vec<k7d_proto::control::ContainerScratchConfig> = Vec::new();
     for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
         let (name, size) = entry.split_once('=').ok_or_else(|| {
             format!(
@@ -1134,7 +1161,7 @@ fn container_scratch_from_annotations(
                 k7d::disks::MIN_SCRATCH_SIZE
             ));
         }
-        out.push(k7d::control::ContainerScratchConfig {
+        out.push(k7d_proto::control::ContainerScratchConfig {
             name: name.to_string(),
             size_bytes,
         });
@@ -1156,11 +1183,11 @@ fn container_scratch_from_annotations(
 /// annotation exists to prevent.
 fn data_disks_from_annotations(
     ann: &ShimAnnotations,
-) -> Result<Vec<k7d::control::DataDiskConfig>, String> {
+) -> Result<Vec<k7d_proto::control::DataDiskConfig>, String> {
     let Some(raw) = ann.data_disks.as_deref() else {
         return Ok(Vec::new());
     };
-    let mut out: Vec<k7d::control::DataDiskConfig> = Vec::new();
+    let mut out: Vec<k7d_proto::control::DataDiskConfig> = Vec::new();
     for entry in raw.split(',').map(str::trim).filter(|e| !e.is_empty()) {
         let parts: Vec<&str> = entry.split(':').map(str::trim).collect();
         if parts.len() != 3 {
@@ -1194,7 +1221,7 @@ fn data_disks_from_annotations(
                 k7d::disks::MIN_DATA_DISK_SIZE
             ));
         }
-        out.push(k7d::control::DataDiskConfig {
+        out.push(k7d_proto::control::DataDiskConfig {
             id: id.to_string(),
             size_bytes,
             guest_mount: guest_mount.to_string(),
@@ -1269,15 +1296,15 @@ fn vm_sizing_from_annotations(ann: &ShimAnnotations) -> VmSizing {
 /// "no such VM" simply means an earlier call already stopped it. Both
 /// are logged so operators can see them.
 fn stop_daemon_vm(vm_id: &str) {
-    let result = k7d::control::Client::connect_env()
+    let result = k7d_proto::control::Client::connect_env()
         .map_err(|e| format!("connect: {e}"))
         .and_then(|mut c| {
-            c.call(&k7d::control::Request::StopVm {
+            c.call(&k7d_proto::control::Request::StopVm {
                 vm_id: vm_id.to_string(),
             })
         });
     match result {
-        Ok(k7d::control::Response::Ok) => {
+        Ok(k7d_proto::control::Response::Ok) => {
             debug_log_cni(&format!("stop_daemon_vm: {vm_id} stopped"));
         }
         Ok(other) => {
@@ -1295,15 +1322,15 @@ fn stop_daemon_vm(vm_id: &str) {
 /// its `vm_id`. Best-effort (used on cleanup paths where a missing
 /// daemon simply means the VM died with it) — failures are logged.
 fn lookup_daemon_sandbox(sandbox_id: &str) -> Option<String> {
-    let result = k7d::control::Client::connect_env()
+    let result = k7d_proto::control::Client::connect_env()
         .map_err(|e| format!("connect: {e}"))
         .and_then(|mut c| {
-            c.call(&k7d::control::Request::LookupSandbox {
+            c.call(&k7d_proto::control::Request::LookupSandbox {
                 sandbox_id: sandbox_id.to_string(),
             })
         });
     match result {
-        Ok(k7d::control::Response::SandboxFound { vm_id, .. }) => Some(vm_id),
+        Ok(k7d_proto::control::Response::SandboxFound { vm_id, .. }) => Some(vm_id),
         Ok(_) => None,
         Err(e) => {
             debug_log_cni(&format!("lookup_daemon_sandbox({sandbox_id}): {e}"));
@@ -1318,10 +1345,11 @@ fn lookup_daemon_sandbox(sandbox_id: &str) -> Option<String> {
 /// [`run_tree_annotation_ops`]. Fails loud when the cluster has no
 /// live members (nothing to adopt) or on any daemon transport error.
 fn discover_cluster_vms(
-    daemon: &mut k7d::control::Client,
+    daemon: &mut k7d_proto::control::Client,
     cluster_id: &str,
 ) -> Result<Vec<(String, u64)>, String> {
-    let k7d::control::Response::VmList { vms } = daemon.call(&k7d::control::Request::ListVms)?
+    let k7d_proto::control::Response::VmList { vms } =
+        daemon.call(&k7d_proto::control::Request::ListVms)?
     else {
         return Err("unexpected list_vms response".to_string());
     };
@@ -1330,8 +1358,8 @@ fn discover_cluster_vms(
         let Some(sandbox_id) = vm.sandbox_id else {
             continue;
         };
-        match daemon.call(&k7d::control::Request::LookupSandbox { sandbox_id })? {
-            k7d::control::Response::SandboxFound {
+        match daemon.call(&k7d_proto::control::Request::LookupSandbox { sandbox_id })? {
+            k7d_proto::control::Response::SandboxFound {
                 vm_id,
                 guest_cid,
                 vm_index: Some(idx),
@@ -1403,17 +1431,17 @@ fn run_tree_annotation_ops(ann: &ShimAnnotations) -> Result<(), String> {
         ));
     }
 
-    let mut daemon = k7d::control::Client::connect_env().map_err(|e| {
+    let mut daemon = k7d_proto::control::Client::connect_env().map_err(|e| {
         format!(
             "connect to k7d daemon at {}: {e}",
-            k7d::control::socket_path_from_env()
+            k7d_proto::control::socket_path_from_env()
         )
     })?;
 
     if let Some(ref cluster_id) = ann.tree_adopt_cluster {
         let budget = match ann.tree_budget {
             Some(ref raw) => Some(
-                serde_json::from_str::<k7d::tree::TreeBudget>(raw)
+                serde_json::from_str::<k7d_proto::TreeBudget>(raw)
                     .map_err(|e| format!("parse {ANN_TREE_BUDGET} {raw:?}: {e}"))?,
             ),
             None => None,
@@ -1431,10 +1459,10 @@ fn run_tree_annotation_ops(ann: &ShimAnnotations) -> Result<(), String> {
 /// VMs, `TreeAdoptCluster` them, and verify no member vsock CID
 /// changed (see the caller's doc comment for why a change is fatal).
 fn annotation_adopt_cluster(
-    daemon: &mut k7d::control::Client,
+    daemon: &mut k7d_proto::control::Client,
     cluster_id: &str,
     tree_id: &str,
-    budget: Option<k7d::tree::TreeBudget>,
+    budget: Option<k7d_proto::TreeBudget>,
 ) -> Result<(), String> {
     let members = discover_cluster_vms(daemon, cluster_id)?;
     let vm_ids: Vec<String> = members.iter().map(|(id, _)| id.clone()).collect();
@@ -1443,7 +1471,7 @@ fn annotation_adopt_cluster(
         "tree annotations: adopting cluster {cluster_id} (vm_ids={vm_ids:?}) \
          into tree {tree_id}"
     ));
-    match daemon.call(&k7d::control::Request::TreeAdoptCluster {
+    match daemon.call(&k7d_proto::control::Request::TreeAdoptCluster {
         ksm: false,
         vm_ids,
         budget,
@@ -1452,7 +1480,7 @@ fn annotation_adopt_cluster(
         dilation_policy: None,
         dilation_config: None,
     })? {
-        k7d::control::Response::TreeCreated { ref guest_cids, .. } => {
+        k7d_proto::control::Response::TreeCreated { ref guest_cids, .. } => {
             if *guest_cids != pre_adopt_cids {
                 return Err(format!(
                     "tree_adopt_cluster changed member vsock CIDs \
@@ -1466,14 +1494,16 @@ fn annotation_adopt_cluster(
             ));
             Ok(())
         }
-        k7d::control::Response::Error { message } => Err(format!("tree_adopt_cluster: {message}")),
+        k7d_proto::control::Response::Error { message } => {
+            Err(format!("tree_adopt_cluster: {message}"))
+        }
         other => Err(format!("unexpected tree_adopt_cluster response: {other:?}")),
     }
 }
 
 /// [`run_tree_annotation_ops`] fork step: `TreeFork` the named tree.
 fn annotation_fork_tree(
-    daemon: &mut k7d::control::Client,
+    daemon: &mut k7d_proto::control::Client,
     tree_id: &str,
     source_id: String,
     label: String,
@@ -1481,7 +1511,7 @@ fn annotation_fork_tree(
     debug_log_cni(&format!(
         "tree annotations: forking tree {tree_id} from {source_id} (label {label})"
     ));
-    match daemon.call(&k7d::control::Request::TreeFork {
+    match daemon.call(&k7d_proto::control::Request::TreeFork {
         tree_id: tree_id.to_string(),
         source_id,
         label,
@@ -1489,7 +1519,7 @@ fn annotation_fork_tree(
         dilation_policy: None,
         dilation_config: None,
     })? {
-        k7d::control::Response::TreeForked {
+        k7d_proto::control::Response::TreeForked {
             node_id,
             guest_cids,
             fork_memory_full_copy,
@@ -1501,7 +1531,7 @@ fn annotation_fork_tree(
             ));
             Ok(())
         }
-        k7d::control::Response::Error { message } => Err(format!("tree_fork: {message}")),
+        k7d_proto::control::Response::Error { message } => Err(format!("tree_fork: {message}")),
         other => Err(format!("unexpected tree_fork response: {other:?}")),
     }
 }
@@ -1524,6 +1554,8 @@ fn sandbox_create_fork_adopt(
     sandbox_id: &str,
     ann: &ShimAnnotations,
     pod_netns: Option<PathBuf>,
+    pod_uid: Option<String>,
+    pod_namespace: Option<String>,
 ) -> Result<(), String> {
     let (src_sandbox, src_cluster) = match (&ann.fork_source_vm, &ann.fork_source_cluster) {
         (Some(v), Some(c)) => (v.clone(), c.clone()),
@@ -1534,21 +1566,21 @@ fn sandbox_create_fork_adopt(
         }
     };
 
-    let mut daemon = k7d::control::Client::connect_env().map_err(|e| {
+    let mut daemon = k7d_proto::control::Client::connect_env().map_err(|e| {
         format!(
             "connect to k7d daemon at {}: {e}",
-            k7d::control::socket_path_from_env()
+            k7d_proto::control::socket_path_from_env()
         )
     })?;
 
     let (src_vm_id, src_cluster_actual) =
-        match daemon.call(&k7d::control::Request::LookupSandbox {
+        match daemon.call(&k7d_proto::control::Request::LookupSandbox {
             sandbox_id: src_sandbox.clone(),
         })? {
-            k7d::control::Response::SandboxFound {
+            k7d_proto::control::Response::SandboxFound {
                 vm_id, cluster_id, ..
             } => (vm_id, cluster_id),
-            k7d::control::Response::Error { message } => {
+            k7d_proto::control::Response::Error { message } => {
                 return Err(format!("{ANN_FORK_SOURCE_VM}={src_sandbox:?}: {message}"));
             }
             other => return Err(format!("unexpected lookup_sandbox response: {other:?}")),
@@ -1562,9 +1594,12 @@ fn sandbox_create_fork_adopt(
         }
     }
 
-    let (fork_vm_id, endpoint) = match daemon.call(&k7d::control::Request::ForkVm {
-        vm_id: src_vm_id.clone(),
+    let (fork_vm_id, endpoint) = match daemon.call(&k7d_proto::control::Request::ForkVm {
+        vm_id: Some(src_vm_id.clone()),
+        snapshot_id: None,
         sandbox_id: Some(sandbox_id.to_string()),
+        pod_uid,
+        pod_namespace,
         // Cluster-mode pods stay on the shared host bridge, exactly as
         // at cold create.
         pod_netns: if ann.cluster_id.is_some() {
@@ -1574,7 +1609,7 @@ fn sandbox_create_fork_adopt(
         },
         dilation: None,
     })? {
-        k7d::control::Response::VmForked {
+        k7d_proto::control::Response::VmForked {
             vm_id,
             guest_cid,
             agent_endpoint,
@@ -1593,7 +1628,7 @@ fn sandbox_create_fork_adopt(
             ));
             (vm_id, endpoint)
         }
-        k7d::control::Response::Error { message } => {
+        k7d_proto::control::Response::Error { message } => {
             return Err(format!("fork_vm({src_vm_id}): {message}"));
         }
         other => return Err(format!("unexpected fork_vm response: {other:?}")),
@@ -1689,17 +1724,17 @@ fn reattach_sandbox_state(
     state: &Arc<Mutex<SandboxState>>,
     sandbox_id: &str,
 ) -> Result<(), String> {
-    let mut daemon = k7d::control::Client::connect_env().map_err(|e| {
+    let mut daemon = k7d_proto::control::Client::connect_env().map_err(|e| {
         format!(
             "connect to k7d daemon at {}: {e}",
-            k7d::control::socket_path_from_env()
+            k7d_proto::control::socket_path_from_env()
         )
     })?;
-    let resp = daemon.call(&k7d::control::Request::ReattachSandbox {
+    let resp = daemon.call(&k7d_proto::control::Request::ReattachSandbox {
         sandbox_id: sandbox_id.to_string(),
     })?;
     match resp {
-        k7d::control::Response::SandboxFound {
+        k7d_proto::control::Response::SandboxFound {
             vm_id,
             vm_index,
             cluster_id,
@@ -1739,7 +1774,7 @@ fn reattach_sandbox_state(
             }
             Ok(())
         }
-        k7d::control::Response::Error { message } => Err(message),
+        k7d_proto::control::Response::Error { message } => Err(message),
         other => Err(format!("unexpected reattach_sandbox response: {other:?}")),
     }
 }
@@ -1897,7 +1932,7 @@ impl K7Service {
         &self,
         container_id: String,
         guest_name: String,
-        endpoint: k7d::guest::AgentEndpoint,
+        endpoint: k7d_proto::AgentEndpoint,
         exit_code: Arc<Mutex<Option<i32>>>,
         pid: u32,
     ) {
@@ -1948,7 +1983,7 @@ impl K7Service {
 /// (sandbox teardown is normal shutdown, not an error). Never panics —
 /// the shim must not be taken down by its watchers.
 fn watch_container_exit(
-    endpoint: &k7d::guest::AgentEndpoint,
+    endpoint: &k7d_proto::AgentEndpoint,
     name: &str,
     exit_code: &Mutex<Option<i32>>,
 ) -> Option<i32> {
@@ -2076,7 +2111,17 @@ impl Task for K7Service {
                 // unknown source / half-specified annotations fail
                 // Create with an error naming the annotation keys.
                 let pod_netns = pod_netns_from_spec(&req.bundle);
-                sandbox_create_fork_adopt(&mut state, &req.id, &ann, pod_netns).map_err(|e| {
+                let pod_uid = pod_uid_from_spec(&req.bundle);
+                let pod_namespace = pod_namespace_from_spec(&req.bundle);
+                sandbox_create_fork_adopt(
+                    &mut state,
+                    &req.id,
+                    &ann,
+                    pod_netns,
+                    pod_uid,
+                    pod_namespace,
+                )
+                .map_err(|e| {
                     debug_log_cni(&format!("Create: fork adopt for {} failed: {e}", req.id));
                     containerd_shim::Error::Other(format!("k7d fork-source annotations: {e}"))
                 })?;
@@ -2103,6 +2148,7 @@ impl Task for K7Service {
                 // non-kubelet callers get an empty translation.
                 let cache_dir = std::path::Path::new(k7d::erofs::DEFAULT_CACHE_DIR);
                 let pod_uid = pod_uid_from_spec(&req.bundle);
+                let pod_namespace = pod_namespace_from_spec(&req.bundle);
                 let block_volumes = k7d::volumes_blk::BlockVolumes::prepare(
                     pod_uid.as_deref().unwrap_or(""),
                     cache_dir,
@@ -2254,14 +2300,14 @@ impl Task for K7Service {
                 // path exists and holds whatever guest was last built
                 // there — rsync deliberately never updates it — so pods
                 // booted a kernel nobody deployed. See CHALLENGES #72.
-                let mut block_devices = vec![k7d::control::BlockDeviceConfig {
+                let mut block_devices = vec![k7d_proto::control::BlockDeviceConfig {
                     host_path: tools_image.to_string_lossy().into_owned(),
                     readonly: true,
                     guest_mount: Some(GUEST_TOOLS_MOUNT.to_string()),
                     fstype: Some("erofs".to_string()),
                 }];
                 if let Some(ref img) = block_volumes.ro_image {
-                    block_devices.push(k7d::control::BlockDeviceConfig {
+                    block_devices.push(k7d_proto::control::BlockDeviceConfig {
                         host_path: img.to_string_lossy().into_owned(),
                         readonly: true,
                         guest_mount: Some(k7d::volumes_blk::VM_VOLUMES_RO_MOUNT.to_string()),
@@ -2323,14 +2369,14 @@ impl Task for K7Service {
                         ));
                         containerd_shim::Error::Other(format!("docker payload: {e}"))
                     })?;
-                    block_devices.push(k7d::control::BlockDeviceConfig {
+                    block_devices.push(k7d_proto::control::BlockDeviceConfig {
                         host_path: payload.to_string_lossy().into_owned(),
                         readonly: true,
                         guest_mount: Some(GUEST_DOCKER_TOOLS_MOUNT.to_string()),
                         fstype: Some("erofs".to_string()),
                     });
                 }
-                let mut config = k7d::control::VmConfig {
+                let mut config = k7d_proto::control::VmConfig {
                     kernel: None,
                     initrd: None,
                     cmdline: None,
@@ -2347,7 +2393,9 @@ impl Task for K7Service {
                     data_disks,
                     docker,
                     sandbox_id: Some(req.id.clone()),
-                    network: Some(k7d::control::NetConfig {
+                    pod_uid: pod_uid.clone(),
+                    pod_namespace: pod_namespace.clone(),
+                    network: Some(k7d_proto::control::NetConfig {
                         cluster_id: cluster_id.clone(),
                         vm_index: ann.fork_vm_index,
                         pod_netns: cni_netns.as_ref().map(|p| p.to_string_lossy().into_owned()),
@@ -2356,9 +2404,11 @@ impl Task for K7Service {
                     // something a pod asks for.
                     dilation: None,
                     backend,
+                    // A tree option; a pod sandbox is not a tree root.
+                    fc_shared_load_mem: false,
                     // Pods boot the mmio guest; the PCI bus is for
                     // kernels without CONFIG_VIRTIO_MMIO (spec: RHCOS).
-                    transport: k7d::control::Transport::Mmio,
+                    transport: k7d_proto::control::Transport::Mmio,
                 };
                 // Declare the spare image-slot devices
                 // while the VmConfig is still parked — they must be in
@@ -2400,6 +2450,7 @@ impl Task for K7Service {
                     .pending_vm
                     .as_ref()
                     .is_some_and(|c| c.docker.is_some());
+                state.docker_https_proxy.clone_from(&ann.docker_https_proxy);
                 state.backend = backend;
                 state.vm_index = ann.fork_vm_index;
                 state.pod_volumes = None;
@@ -2501,7 +2552,7 @@ impl Task for K7Service {
         // synthetic exit behaviour (there is no runc container for the
         // pause task). The guest name differs from the containerd id
         // only for fork-adopted containers.
-        let mut exit_watch: Option<(k7d::guest::AgentEndpoint, Arc<Mutex<Option<i32>>>, String)> =
+        let mut exit_watch: Option<(k7d_proto::AgentEndpoint, Arc<Mutex<Option<i32>>>, String)> =
             None;
 
         let pid = {
@@ -2629,7 +2680,7 @@ impl Task for K7Service {
             req.signal
         );
 
-        let state = self.state.lock().unwrap();
+        let mut state = self.state.lock().unwrap();
         let is_sandbox = state.sandbox_id.as_ref().is_some_and(|sid| *sid == req.id);
 
         if !req.exec_id.is_empty() {
@@ -2652,6 +2703,13 @@ impl Task for K7Service {
         }
 
         if is_sandbox {
+            // CRI-O's vm runtime tears a sandbox down with Kill and
+            // never calls Delete or Shutdown (those are what stop the
+            // daemon VM). The VM is the daemon's child, so killing the
+            // shim leaves Firecracker and the graph disk behind.
+            // Containerd still Deletes afterwards; vm_id is already
+            // taken, so that second stop does not run.
+            let vm_id = state.vm_id.take();
             for container in state.containers.values() {
                 let mut ec = container.init.exit_code.lock().unwrap();
                 if ec.is_none() {
@@ -2664,83 +2722,87 @@ impl Task for K7Service {
             // they must die with the task — waiting for the Delete RPC
             // deadlocks: containerd only sends Delete *after* io.Wait().
             self.bridges.lock().unwrap().clear();
-        } else {
-            let guest_name = state.guest_name(&req.id);
-            // Dial a FRESH agent connection instead of trusting the cached
-            // one: after this pod's VM was prepared as a fork source
-            // (share swap), the cached connection is silently dead and a
-            // signal through it blocks until the 30s request deadline WHILE
-            // HOLDING THE STATE LOCK — containerd's own Kill deadline is
-            // shorter, so kubelet retries forever and the pod can never
-            // terminate. A fresh dial reaches the swapped VM on the same
-            // CID in milliseconds (the same pattern the exec bridges use).
-            let already_exited = state
-                .containers
-                .get(&req.id)
-                .is_some_and(|c| c.init.exit_code.lock().unwrap().is_some());
-            if already_exited {
-                // containerd's exit handling Deletes with
-                // `WithProcessKill` (a SIGKILL after the exit was
-                // observed): nothing left to signal, and `runc kill`
-                // would only report "not running".
-                self.bridges.lock().unwrap().remove(&req.id);
-                return Ok(api::Empty::new());
+            drop(state);
+            if let Some(vm_id) = vm_id {
+                stop_daemon_vm(&vm_id);
             }
-            #[allow(clippy::cast_possible_wrap)]
-            let signal = req.signal as i32;
-            let delivered = match state.agent_endpoint {
-                Some(ref endpoint) => {
-                    k7d::api::AgentClient::connect_endpoint(endpoint, Duration::from_secs(2))
-                        .map_err(|e| format!("agent dial: {e}"))
-                        .and_then(|mut agent| {
-                            agent
-                                .container_signal(&guest_name, signal)
-                                .map_err(|e| format!("container_signal: {e}"))
-                        })
-                }
-                None => Err("no agent endpoint".to_string()),
-            };
-            // The exit code is OWNED by the exit watcher: a SIGTERM'd
-            // container may trap the signal and exit with its own
-            // status, or (as PID 1 of its pid namespace) ignore it and
-            // keep running until containerd's grace period sends
-            // SIGKILL. Stamping `0` here — as this branch did from
-            // milestone 6 until docs/bug-candidates.md #46 — reported
-            // "Completed" for every `kubectl delete`, unblocked `Wait`
-            // while the process was still alive (so `Delete`'s
-            // `container_stop` SIGKILLed it a few ms after SIGTERM,
-            // defeating `terminationGracePeriodSeconds`), and hid a
-            // failed delivery behind a clean exit. Only SIGKILL has a
-            // deterministic outcome, so only SIGKILL is stamped eagerly
-            // (137 — what the watcher would report anyway); it is also
-            // the backstop that terminates a pod whose watcher already
-            // gave up (#47), because containerd always follows an
-            // unanswered SIGTERM with SIGKILL.
-            if let Err(e) = &delivered {
-                if req.signal == 9 {
-                    // Usually the process died between the watcher's
-                    // polls; 137 is stamped below either way.
-                    log::warn!("Kill: id={} SIGKILL not delivered ({e})", req.id);
-                } else {
-                    log::error!(
-                        "Kill: id={} signal={} NOT delivered ({e}); exit status left to the \
-                         watcher / containerd's SIGKILL follow-up",
-                        req.id,
-                        req.signal
-                    );
-                }
+            return Ok(api::Empty::new());
+        }
+        let guest_name = state.guest_name(&req.id);
+        // Dial a FRESH agent connection instead of trusting the cached
+        // one: after this pod's VM was prepared as a fork source
+        // (share swap), the cached connection is silently dead and a
+        // signal through it blocks until the 30s request deadline WHILE
+        // HOLDING THE STATE LOCK — containerd's own Kill deadline is
+        // shorter, so kubelet retries forever and the pod can never
+        // terminate. A fresh dial reaches the swapped VM on the same
+        // CID in milliseconds (the same pattern the exec bridges use).
+        let already_exited = state
+            .containers
+            .get(&req.id)
+            .is_some_and(|c| c.init.exit_code.lock().unwrap().is_some());
+        if already_exited {
+            // containerd's exit handling Deletes with
+            // `WithProcessKill` (a SIGKILL after the exit was
+            // observed): nothing left to signal, and `runc kill`
+            // would only report "not running".
+            self.bridges.lock().unwrap().remove(&req.id);
+            return Ok(api::Empty::new());
+        }
+        #[allow(clippy::cast_possible_wrap)]
+        let signal = req.signal as i32;
+        let delivered = match state.agent_endpoint {
+            Some(ref endpoint) => {
+                k7d::api::AgentClient::connect_endpoint(endpoint, Duration::from_secs(2))
+                    .map_err(|e| format!("agent dial: {e}"))
+                    .and_then(|mut agent| {
+                        agent
+                            .container_signal(&guest_name, signal)
+                            .map_err(|e| format!("container_signal: {e}"))
+                    })
             }
+            None => Err("no agent endpoint".to_string()),
+        };
+        // The exit code is OWNED by the exit watcher: a SIGTERM'd
+        // container may trap the signal and exit with its own
+        // status, or (as PID 1 of its pid namespace) ignore it and
+        // keep running until containerd's grace period sends
+        // SIGKILL. Stamping `0` here — as this branch did from
+        // milestone 6 until docs/bug-candidates.md #46 — reported
+        // "Completed" for every `kubectl delete`, unblocked `Wait`
+        // while the process was still alive (so `Delete`'s
+        // `container_stop` SIGKILLed it a few ms after SIGTERM,
+        // defeating `terminationGracePeriodSeconds`), and hid a
+        // failed delivery behind a clean exit. Only SIGKILL has a
+        // deterministic outcome, so only SIGKILL is stamped eagerly
+        // (137 — what the watcher would report anyway); it is also
+        // the backstop that terminates a pod whose watcher already
+        // gave up (#47), because containerd always follows an
+        // unanswered SIGTERM with SIGKILL.
+        if let Err(e) = &delivered {
             if req.signal == 9 {
-                if let Some(container) = state.containers.get(&req.id) {
-                    let mut ec = container.init.exit_code.lock().unwrap();
-                    if ec.is_none() {
-                        *ec = Some(137);
-                    }
-                    // Close the stdio FIFOs now that the task is dead —
-                    // see the sandbox branch above for why this cannot
-                    // wait for the Delete RPC.
-                    self.bridges.lock().unwrap().remove(&req.id);
+                // Usually the process died between the watcher's
+                // polls; 137 is stamped below either way.
+                log::warn!("Kill: id={} SIGKILL not delivered ({e})", req.id);
+            } else {
+                log::error!(
+                    "Kill: id={} signal={} NOT delivered ({e}); exit status left to the \
+                         watcher / containerd's SIGKILL follow-up",
+                    req.id,
+                    req.signal
+                );
+            }
+        }
+        if req.signal == 9 {
+            if let Some(container) = state.containers.get(&req.id) {
+                let mut ec = container.init.exit_code.lock().unwrap();
+                if ec.is_none() {
+                    *ec = Some(137);
                 }
+                // Close the stdio FIFOs now that the task is dead —
+                // see the sandbox branch above for why this cannot
+                // wait for the Delete RPC.
+                self.bridges.lock().unwrap().remove(&req.id);
             }
         }
 
@@ -2909,7 +2971,7 @@ impl Task for K7Service {
 
         let exit_code = Arc::new(Mutex::new(None));
 
-        let (endpoint, guest_name) = {
+        let (endpoint, guest_name, sandbox_id) = {
             let mut state = self.state.lock().unwrap();
             let pid = state.alloc_pid();
 
@@ -2943,6 +3005,7 @@ impl Task for K7Service {
             (
                 state.endpoint().map_err(containerd_shim::Error::Other)?,
                 state.guest_name(&req.id),
+                state.sandbox_id.clone(),
             )
         }; // state lock released here
 
@@ -2955,6 +3018,33 @@ impl Task for K7Service {
             let stdout_path = req.stdout.clone();
             let stderr_path = req.stderr.clone();
             std::thread::spawn(move || {
+                let mut endpoint = endpoint;
+                if let Some(sid) = sandbox_id.as_deref() {
+                    match daemon_sandbox_view(sid) {
+                        Ok(Some(view)) if view.frozen => {
+                            let code =
+                                frozen_exec_code(&args, &view.liveness_exec, &view.readiness_exec);
+                            answer_frozen_exec(
+                                sid,
+                                &exit_code_clone,
+                                &stdout_path,
+                                &stderr_path,
+                                code,
+                            );
+                            return;
+                        }
+                        Ok(Some(SandboxExecView {
+                            frozen: false,
+                            endpoint: Some(live),
+                            ..
+                        })) => endpoint = live,
+                        Ok(Some(_) | None) => {}
+                        Err(e) => log::warn!(
+                            "exec bridge: lookup_sandbox({sid}) failed: {e}; dialing the \
+                             agent endpoint cached at create"
+                        ),
+                    }
+                }
                 run_exec_bridge(
                     &endpoint,
                     &container_name,
@@ -3334,8 +3424,87 @@ fn open_exec_fifo(path: &str) -> Option<std::fs::File> {
     }
 }
 
+/// What a non-interactive exec needs from `lookup_sandbox`.
+struct SandboxExecView {
+    frozen: bool,
+    endpoint: Option<k7d_proto::AgentEndpoint>,
+    liveness_exec: Vec<Vec<String>>,
+    readiness_exec: Vec<Vec<String>>,
+}
+
+/// The daemon's view of `sandbox_id` now. `Ok(None)` when the daemon
+/// does not index the sandbox (a VM it no longer tracks by sandbox,
+/// e.g. one adopted into a tree).
+fn daemon_sandbox_view(sandbox_id: &str) -> Result<Option<SandboxExecView>, String> {
+    let mut client =
+        k7d_proto::control::Client::connect_env().map_err(|e| format!("connect: {e}"))?;
+    match client.call(&k7d_proto::control::Request::LookupSandbox {
+        sandbox_id: sandbox_id.to_string(),
+    })? {
+        k7d_proto::control::Response::SandboxFound {
+            frozen,
+            agent_endpoint,
+            liveness_exec,
+            readiness_exec,
+            ..
+        } => Ok(Some(SandboxExecView {
+            frozen,
+            endpoint: agent_endpoint,
+            liveness_exec,
+            readiness_exec,
+        })),
+        k7d_proto::control::Response::Error { message } => {
+            log::debug!("exec bridge: lookup_sandbox({sandbox_id}): {message}");
+            Ok(None)
+        }
+        other => Err(format!("unexpected lookup_sandbox response: {other:?}")),
+    }
+}
+
+/// Exit code for a non-interactive exec on a frozen sandbox.
+///
+/// An argv equal to a recorded liveness probe exits 0, so kubelet does
+/// not restart the pod. Every other exec exits 1, including a readiness
+/// probe, so the pod drops Ready and Services stop sending it traffic.
+/// A sandbox paused with no recorded probes (no pod UID) has nothing to
+/// split, and keeps the previous exit 0.
+fn frozen_exec_code(args: &[String], liveness: &[Vec<String>], readiness: &[Vec<String>]) -> i32 {
+    let passes = liveness.iter().any(|cmd| cmd.as_slice() == args)
+        || (liveness.is_empty() && readiness.is_empty());
+    i32::from(!passes)
+}
+
+/// Answer a non-interactive exec on a frozen sandbox without entering
+/// the guest. `exit` is 0 for a liveness probe and 1 otherwise. A
+/// failing answer writes the reason on stderr; a passing liveness probe
+/// does not, so a probe that only checks the exit code stays green.
+fn answer_frozen_exec(
+    sandbox_id: &str,
+    exit_code: &Arc<Mutex<Option<i32>>>,
+    stdout_path: &str,
+    stderr_path: &str,
+    exit: i32,
+) {
+    let stdout = open_exec_fifo(stdout_path);
+    let mut stderr = open_exec_fifo(stderr_path);
+    if exit != 0 {
+        if let Some(f) = stderr.as_mut() {
+            let _ = std::io::Write::write_all(
+                f,
+                format!("k7d: sandbox {sandbox_id} is frozen (sandbox_pause); command not run\n")
+                    .as_bytes(),
+            );
+        }
+    }
+    drop((stdout, stderr));
+    log::info!(
+        "exec bridge: sandbox {sandbox_id} is frozen; answered without the guest (exit {exit})"
+    );
+    *exit_code.lock().unwrap() = Some(exit);
+}
+
 fn run_exec_bridge(
-    endpoint: &k7d::guest::AgentEndpoint,
+    endpoint: &k7d_proto::AgentEndpoint,
     container_name: &str,
     args: &[String],
     exit_code: &Arc<Mutex<Option<i32>>>,
@@ -3602,9 +3771,13 @@ fn fix_oci_config(
         if docker {
             insert_docker_mounts(mounts);
         }
-    } else if docker {
+        ensure_dev_shm(mounts);
+    } else {
         let mut mounts = Vec::new();
-        insert_docker_mounts(&mut mounts);
+        if docker {
+            insert_docker_mounts(&mut mounts);
+        }
+        ensure_dev_shm(&mut mounts);
         spec["mounts"] = serde_json::Value::Array(mounts);
     }
 
@@ -3658,6 +3831,25 @@ fn fix_oci_config(
 /// k3s containerd CRI does not add a `/run` tmpfs (that was a dockerd
 /// runtime default); inject one after `/proc` so later `/run/secrets`
 /// mounts still overlay and the docker binds cannot be hidden.
+/// CRI bind-mounts the host's `/dev/shm`. That source is not inside
+/// the guest, so the strip pass drops it. Python's `multiprocessing`
+/// then fails `SemLock` with `FileNotFoundError` and no path.
+/// A private tmpfs is the mount runc would have created.
+fn ensure_dev_shm(mounts: &mut Vec<serde_json::Value>) {
+    let present = mounts
+        .iter()
+        .any(|m| m.get("destination").and_then(|d| d.as_str()) == Some("/dev/shm"));
+    if present {
+        return;
+    }
+    mounts.push(serde_json::json!({
+        "destination": "/dev/shm",
+        "type": "tmpfs",
+        "source": "shm",
+        "options": ["nosuid", "noexec", "nodev", "mode=1777", "size=65536k"]
+    }));
+}
+
 fn insert_docker_mounts(mounts: &mut Vec<serde_json::Value>) {
     let run_idx = mounts.iter().position(|m| {
         m.get("destination").and_then(|d| d.as_str()) == Some("/run")
@@ -4127,6 +4319,43 @@ fn configure_guest_network(state: &mut SandboxState) {
             }
         }
     }
+    if let Some(url) = state.docker_https_proxy.clone() {
+        apply_docker_https_proxy(state, &url);
+    }
+}
+
+/// Tell dockerd to pull through `url`, then restart it so the new
+/// environment is the one the supervisor applies.
+fn apply_docker_https_proxy(state: &mut SandboxState, url: &str) {
+    if !url.starts_with("http://") && !url.starts_with("https://") {
+        debug_log_cni(&format!("docker https proxy refused (not http): {url}"));
+        return;
+    }
+    if url
+        .chars()
+        .any(|c| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '/' | '_')))
+    {
+        debug_log_cni(&format!("docker https proxy refused (bad char): {url}"));
+        return;
+    }
+    // dockerd is usually already up (it starts at boot, before this
+    // exec). Its pidfile can lag the process, so match the process
+    // name too. The supervisor respawns and re-reads the file.
+    let script = format!(
+        "mkdir -p /run/k7d/docker; printf '%s' '{url}' > /run/k7d/docker/https-proxy; \
+         i=0; while [ \"$i\" -lt 25 ]; do \
+           if pidof dockerd >/dev/null 2>&1; then kill $(pidof dockerd) || true; exit 0; fi; \
+           if [ -s /run/k7d/docker/dockerd.pid ]; then kill \"$(cat /run/k7d/docker/dockerd.pid)\" || true; exit 0; fi; \
+           i=$((i+1)); sleep 0.2; \
+         done; exit 0"
+    );
+    if let Ok(agent) = state.agent_mut() {
+        if let Err(e) = agent.exec(&["sh", "-c", &script]) {
+            debug_log_cni(&format!("docker https proxy: {e}"));
+        } else {
+            debug_log_cni(&format!("docker https proxy {url}"));
+        }
+    }
 }
 
 /// Release a deleted container's claim on its rootfs
@@ -4372,12 +4601,13 @@ fn prepare_rootfs_device(
         .pending_vm
         .as_mut()
         .ok_or("pending_vm vanished (checked above)")?;
-    cfg.block_devices.push(k7d::control::BlockDeviceConfig {
-        host_path: image.to_string_lossy().into_owned(),
-        readonly: true,
-        guest_mount: Some(guest_mount.clone()),
-        fstype: Some("erofs".to_string()),
-    });
+    cfg.block_devices
+        .push(k7d_proto::control::BlockDeviceConfig {
+            host_path: image.to_string_lossy().into_owned(),
+            readonly: true,
+            guest_mount: Some(guest_mount.clone()),
+            fstype: Some("erofs".to_string()),
+        });
     state.rootfs_devices.push(RootfsDevice {
         key: key.clone(),
         guest_mount: guest_mount.clone(),
@@ -4387,7 +4617,7 @@ fn prepare_rootfs_device(
 }
 
 /// Declare `N` spare "image slot" virtio-blk devices
-/// on the parked [`k7d::control::VmConfig`] — RO, backed by per-pod
+/// on the parked [`k7d_proto::control::VmConfig`] — RO, backed by per-pod
 /// sparse files of fixed capacity, with **no** `guest_mount` (empty
 /// slots must not appear in `k7d.blk=`; the agent would automount
 /// garbage). The blk backend reads capacity from backing-file size at
@@ -4395,7 +4625,7 @@ fn prepare_rootfs_device(
 /// `k7d.katakate.org/image-slots` / `image-slot-size` pod annotations
 /// (defaults 2 / 2 GiB); invalid values fail loud.
 fn declare_image_slots(
-    config: &mut k7d::control::VmConfig,
+    config: &mut k7d_proto::control::VmConfig,
     ann: &ShimAnnotations,
     state_dir: &Path,
 ) -> Result<Vec<ImageSlot>, String> {
@@ -4467,12 +4697,14 @@ fn declare_image_slots(
             .map_err(|e| format!("create slot backing {}: {e}", backing.display()))?;
         f.set_len(size)
             .map_err(|e| format!("ftruncate slot backing {}: {e}", backing.display()))?;
-        config.block_devices.push(k7d::control::BlockDeviceConfig {
-            host_path: backing.to_string_lossy().into_owned(),
-            readonly: true,
-            guest_mount: None,
-            fstype: None,
-        });
+        config
+            .block_devices
+            .push(k7d_proto::control::BlockDeviceConfig {
+                host_path: backing.to_string_lossy().into_owned(),
+                readonly: true,
+                guest_mount: None,
+                fstype: None,
+            });
         slots.push(ImageSlot {
             device_index,
             backing: backing.to_string_lossy().into_owned(),
@@ -4555,22 +4787,22 @@ fn assign_image_slot(
     // a link staged into its chroot at boot, and on a node whose erofs
     // cache and jail filesystems differ that link is a copy, not the
     // slot's own inode. Repoint the drive instead.
-    if state.backend == k7d::guest::Backend::Firecracker {
+    if state.backend == k7d_proto::Backend::Firecracker {
         let vm_id = state
             .vm_id
             .clone()
             .ok_or("image slot fill on a Firecracker sandbox with no VM")?;
-        let response = k7d::control::Client::connect_env()
+        let response = k7d_proto::control::Client::connect_env()
             .map_err(|e| format!("connect to k7d for update_drive: {e}"))?
-            .call(&k7d::control::Request::UpdateDrive {
+            .call(&k7d_proto::control::Request::UpdateDrive {
                 vm_id: vm_id.clone(),
                 device_index,
                 host_path: backing.to_string_lossy().into_owned(),
             })
             .map_err(|e| format!("update_drive({vm_id}, {device_index}): {e}"))?;
         match response {
-            k7d::control::Response::Ok => {}
-            k7d::control::Response::Error { message } => {
+            k7d_proto::control::Response::Ok => {}
+            k7d_proto::control::Response::Error { message } => {
                 return Err(format!("update_drive({vm_id}, {device_index}): {message}"))
             }
             other => return Err(format!("update_drive: unexpected response {other:?}")),
@@ -4871,12 +5103,13 @@ fn prepare_k7d_disks(state: &mut SandboxState, spec: &serde_json::Value) -> Resu
                  pod's first container"
             ));
         };
-        cfg.block_devices.push(k7d::control::BlockDeviceConfig {
-            host_path: image.to_string_lossy().into_owned(),
-            readonly: false,
-            guest_mount: Some(guest.clone()),
-            fstype: Some("ext4".to_string()),
-        });
+        cfg.block_devices
+            .push(k7d_proto::control::BlockDeviceConfig {
+                host_path: image.to_string_lossy().into_owned(),
+                readonly: false,
+                guest_mount: Some(guest.clone()),
+                fstype: Some("ext4".to_string()),
+            });
         state
             .rewrites
             .insert(PathBuf::from(src), PathBuf::from(&guest), false);
@@ -4979,12 +5212,13 @@ fn prepare_ro_hostpath_images(
                 .pending_vm
                 .as_mut()
                 .ok_or("pending_vm vanished (checked above)")?;
-            cfg.block_devices.push(k7d::control::BlockDeviceConfig {
-                host_path: image.to_string_lossy().into_owned(),
-                readonly: true,
-                guest_mount: Some(guest_mount.clone()),
-                fstype: Some("erofs".to_string()),
-            });
+            cfg.block_devices
+                .push(k7d_proto::control::BlockDeviceConfig {
+                    host_path: image.to_string_lossy().into_owned(),
+                    readonly: true,
+                    guest_mount: Some(guest_mount.clone()),
+                    fstype: Some("erofs".to_string()),
+                });
             state.hostpath_devices.push(RootfsDevice {
                 key,
                 guest_mount: guest_mount.clone(),
@@ -5072,7 +5306,7 @@ fn prepare_hostpath_fallback(
     // A Firecracker VM has no vhost-user-fs device, and never will.
     // Refusing here rather than letting `create_vm` reject the share
     // keeps the failure at the volume that caused it.
-    if state.backend == k7d::guest::Backend::Firecracker {
+    if state.backend == k7d_proto::Backend::Firecracker {
         pv.cleanup();
         return Err(format!(
             "{} (backend firecracker has no virtiofs): {sources:?}",
@@ -5099,12 +5333,12 @@ fn prepare_hostpath_fallback(
         "Create: virtiofs fallback for {sandbox_id} ({added} hostPath bind(s)) — slow-fork: \
          {sources:?}"
     ));
-    cfg.virtiofs.push(k7d::control::ShareConfig {
+    cfg.virtiofs.push(k7d_proto::control::ShareConfig {
         host_dir: pv.host_volumes_ro.to_string_lossy().into_owned(),
         guest_mount: FALLBACK_MOUNT_RO.to_string(),
         readonly: true,
     });
-    cfg.virtiofs.push(k7d::control::ShareConfig {
+    cfg.virtiofs.push(k7d_proto::control::ShareConfig {
         host_dir: pv.host_volumes_rw.to_string_lossy().into_owned(),
         guest_mount: FALLBACK_MOUNT_RW.to_string(),
         readonly: false,
@@ -5135,15 +5369,15 @@ fn boot_pending_vm(state: &mut SandboxState) -> Result<(), String> {
         config.guest_dirs.len()
     ));
 
-    let mut daemon = k7d::control::Client::connect_env().map_err(|e| {
+    let mut daemon = k7d_proto::control::Client::connect_env().map_err(|e| {
         format!(
             "connect to k7d daemon at {}: {e} — is the k7d daemon running?",
-            k7d::control::socket_path_from_env()
+            k7d_proto::control::socket_path_from_env()
         )
     })?;
-    let created = daemon.call(&k7d::control::Request::CreateVm { config })?;
+    let created = daemon.call(&k7d_proto::control::Request::CreateVm { config })?;
     let (vm_id, agent_endpoint, vm_index, pod_netns_attached) = match created {
-        k7d::control::Response::VmCreated {
+        k7d_proto::control::Response::VmCreated {
             vm_id,
             guest_cid: _,
             vm_index,
@@ -5159,7 +5393,7 @@ fn boot_pending_vm(state: &mut SandboxState) -> Result<(), String> {
                 .ok_or_else(|| format!("k7d create_vm returned no agent_endpoint for {vm_id}"))?;
             (vm_id, endpoint, vm_index, pod_netns_attached)
         }
-        k7d::control::Response::Error { message } => {
+        k7d_proto::control::Response::Error { message } => {
             return Err(format!("k7d create_vm: {message}"));
         }
         other => {
@@ -5191,6 +5425,33 @@ fn boot_pending_vm(state: &mut SandboxState) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn frozen_exec_passes_liveness_and_fails_readiness() {
+        let live = vec![vec!["/bin/true".to_string()]];
+        let ready = vec![vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            "echo ready".to_string(),
+        ]];
+        assert_eq!(frozen_exec_code(&["/bin/true".into()], &live, &ready), 0);
+        assert_eq!(
+            frozen_exec_code(
+                &["/bin/sh".into(), "-c".into(), "echo ready".into()],
+                &live,
+                &ready
+            ),
+            1
+        );
+        assert_eq!(
+            frozen_exec_code(&["echo".into(), "hello".into()], &live, &ready),
+            1
+        );
+        assert_eq!(
+            frozen_exec_code(&["echo".into(), "hello".into()], &[], &[]),
+            0
+        );
+    }
+
     fn slot_ann(slots: Option<&str>, size: Option<&str>) -> ShimAnnotations {
         ShimAnnotations {
             image_slots: slots.map(str::to_string),
@@ -5211,7 +5472,7 @@ mod tests {
     fn k7_fc_handler_selects_firecracker_without_annotation() {
         assert_eq!(
             resolve_backend(&backend_ann(Some("k7-fc"), None), None).unwrap(),
-            k7d::guest::Backend::Firecracker
+            k7d_proto::Backend::Firecracker
         );
     }
 
@@ -5245,7 +5506,7 @@ mod tests {
         assert_eq!(ann.runtime_handler.as_deref(), Some("k7-fc"));
         assert_eq!(
             resolve_backend(&ann, None).unwrap(),
-            k7d::guest::Backend::Firecracker
+            k7d_proto::Backend::Firecracker
         );
 
         let both = bundle_with_spec(
@@ -5462,7 +5723,7 @@ mod tests {
     fn k7_handler_defaults_native() {
         assert_eq!(
             resolve_backend(&backend_ann(Some("k7"), None), None).unwrap(),
-            k7d::guest::Backend::Native
+            k7d_proto::Backend::Native
         );
     }
 
@@ -5470,7 +5731,7 @@ mod tests {
     fn k7_handler_still_allows_firecracker_annotation() {
         assert_eq!(
             resolve_backend(&backend_ann(Some("k7"), Some("firecracker")), None).unwrap(),
-            k7d::guest::Backend::Firecracker
+            k7d_proto::Backend::Firecracker
         );
     }
 
@@ -5487,7 +5748,7 @@ mod tests {
     fn config_path_firecracker_plus_native_annotation_contradicts() {
         let err = resolve_backend(
             &backend_ann(None, Some("native")),
-            Some(k7d::guest::Backend::Firecracker),
+            Some(k7d_proto::Backend::Firecracker),
         )
         .unwrap_err();
         assert!(err.contains("contradicts"), "{err}");
@@ -5498,10 +5759,10 @@ mod tests {
         assert_eq!(
             resolve_backend(
                 &backend_ann(None, None),
-                Some(k7d::guest::Backend::Firecracker)
+                Some(k7d_proto::Backend::Firecracker)
             )
             .unwrap(),
-            k7d::guest::Backend::Firecracker
+            k7d_proto::Backend::Firecracker
         );
     }
 
@@ -5533,7 +5794,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("k7d-slot-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut config = k7d::control::VmConfig::default();
+        let mut config = k7d_proto::control::VmConfig::default();
         let slots = declare_image_slots(&mut config, &slot_ann(None, None), &dir).unwrap();
         assert_eq!(slots.len(), DEFAULT_IMAGE_SLOTS as usize);
         assert_eq!(config.block_devices.len(), DEFAULT_IMAGE_SLOTS as usize);
@@ -5553,8 +5814,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("k7d-slot-docker-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut config = k7d::control::VmConfig {
-            docker: Some(k7d::control::DockerConfig {
+        let mut config = k7d_proto::control::VmConfig {
+            docker: Some(k7d_proto::control::DockerConfig {
                 graph_size_bytes: k7d::disks::DEFAULT_DOCKER_DISK_SIZE,
             }),
             ..Default::default()
@@ -5569,7 +5830,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("k7d-slot-test2-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut config = k7d::control::VmConfig::default();
+        let mut config = k7d_proto::control::VmConfig::default();
         let slots =
             declare_image_slots(&mut config, &slot_ann(Some("2"), Some("1024")), &dir).unwrap();
         assert_eq!(slots.len(), 2);
@@ -5615,11 +5876,11 @@ mod tests {
         assert_eq!(
             parsed,
             vec![
-                k7d::control::ContainerScratchConfig {
+                k7d_proto::control::ContainerScratchConfig {
                     name: "builder".into(),
                     size_bytes: 2 * 1024 * 1024 * 1024,
                 },
-                k7d::control::ContainerScratchConfig {
+                k7d_proto::control::ContainerScratchConfig {
                     name: "logger".into(),
                     size_bytes: 32 * 1024 * 1024,
                 },
@@ -5676,12 +5937,12 @@ mod tests {
         assert_eq!(
             parsed,
             vec![
-                k7d::control::DataDiskConfig {
+                k7d_proto::control::DataDiskConfig {
                     id: "longhorn".into(),
                     size_bytes: 8 * 1024 * 1024 * 1024,
                     guest_mount: "/var/lib/longhorn".into(),
                 },
-                k7d::control::DataDiskConfig {
+                k7d_proto::control::DataDiskConfig {
                     id: "etcd".into(),
                     size_bytes: 512 * 1024 * 1024,
                     guest_mount: "/var/lib/etcd".into(),
@@ -5724,10 +5985,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("k7d-datadisk-budget-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut config = k7d::control::VmConfig {
+        let mut config = k7d_proto::control::VmConfig {
             vsock: true,
             data_disks: (0..MMIO_DEVICE_BUDGET - 4)
-                .map(|i| k7d::control::DataDiskConfig {
+                .map(|i| k7d_proto::control::DataDiskConfig {
                     id: format!("d{i}"),
                     size_bytes: k7d::disks::MIN_DATA_DISK_SIZE,
                     guest_mount: format!("/var/lib/d{i}"),
@@ -5748,11 +6009,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("k7d-cscratch-budget-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut config = k7d::control::VmConfig {
+        let mut config = k7d_proto::control::VmConfig {
             vsock: true,
             scratch_size_bytes: Some(k7d::disks::DEFAULT_SCRATCH_SIZE),
             container_scratch: (0..MMIO_DEVICE_BUDGET - 4)
-                .map(|i| k7d::control::ContainerScratchConfig {
+                .map(|i| k7d_proto::control::ContainerScratchConfig {
                     name: format!("c{i}"),
                     size_bytes: k7d::disks::MIN_SCRATCH_SIZE,
                 })
@@ -5992,7 +6253,13 @@ mod tests {
         let fixed: serde_json::Value =
             serde_json::from_str(&fix_oci_config(spec, &empty, None, false).unwrap()).unwrap();
         let mounts = fixed["mounts"].as_array().unwrap();
-        assert_eq!(mounts.len(), 2, "cgroup mounts kept, mqueue stripped");
+        assert_eq!(
+            mounts.len(),
+            3,
+            "cgroup mounts kept, mqueue stripped, /dev/shm added"
+        );
+        assert_eq!(mounts[2]["destination"], "/dev/shm");
+        assert_eq!(mounts[2]["type"], "tmpfs");
         assert_eq!(mounts[0]["destination"], "/sys/fs/cgroup");
         assert_eq!(mounts[0]["type"], "cgroup");
         assert_eq!(
@@ -6124,6 +6391,7 @@ mod tests {
         let over = docker_from_annotations(&ShimAnnotations {
             docker: Some("true".into()),
             docker_disk: Some("4Gi".into()),
+            docker_https_proxy: None,
             ..Default::default()
         })
         .unwrap()
@@ -6138,6 +6406,7 @@ mod tests {
     fn docker_disk_without_docker_fails() {
         let err = docker_from_annotations(&ShimAnnotations {
             docker_disk: Some("4Gi".into()),
+            docker_https_proxy: None,
             ..Default::default()
         })
         .expect_err("docker-disk alone");
@@ -6156,6 +6425,7 @@ mod tests {
         let err = docker_from_annotations(&ShimAnnotations {
             docker: Some("true".into()),
             docker_disk: Some("nope".into()),
+            docker_https_proxy: None,
             ..Default::default()
         })
         .expect_err("garbage size");
@@ -6167,13 +6437,13 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("k7d-docker-budget-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        let mut config = k7d::control::VmConfig {
+        let mut config = k7d_proto::control::VmConfig {
             vsock: true,
-            docker: Some(k7d::control::DockerConfig {
+            docker: Some(k7d_proto::control::DockerConfig {
                 graph_size_bytes: k7d::disks::DEFAULT_DOCKER_DISK_SIZE,
             }),
             data_disks: (0..MMIO_DEVICE_BUDGET - 5)
-                .map(|i| k7d::control::DataDiskConfig {
+                .map(|i| k7d_proto::control::DataDiskConfig {
                     id: format!("d{i}"),
                     size_bytes: k7d::disks::MIN_DATA_DISK_SIZE,
                     guest_mount: format!("/var/lib/d{i}"),

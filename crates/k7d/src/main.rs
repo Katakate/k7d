@@ -349,6 +349,25 @@ fn main() {
     }
     prepare_tree_root();
     prepare_fc_chroot_base();
+    // After the disks XFS is mounted, which the default root lives on.
+    // No native VM outlived the previous daemon, so its live bases and
+    // half-written snapshots are garbage.
+    if let Err(e) = k7d::sandbox_snapshot::budgets_from_env() {
+        eprintln!("k7d: {e}");
+        std::process::exit(1);
+    }
+    if let Err(e) = k7d::cpu_profile::publish(std::path::Path::new(k7d_bundle::CPU_PROFILE_PATH)) {
+        eprintln!("k7d: cpu profile: {e}");
+        std::process::exit(1);
+    }
+    match k7d::sandbox_snapshot::SnapshotStore::from_env() {
+        Ok(store) => {
+            if let Err(e) = store.clean_stale() {
+                log::error!("snapshot store {}: {e}", store.root().display());
+            }
+        }
+        Err(e) => log::error!("snapshot store: {e}; sandbox_snapshot ops will fail"),
+    }
     // A bad K7D_FC_FORK_SNAPSHOT would otherwise surface only at the
     // first Firecracker fork point.
     match k7d::fc::snapshot::fork_mode() {

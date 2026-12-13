@@ -243,6 +243,10 @@ CONFIG_IP6_NF_TARGET_REJECT=y
 CONFIG_VETH=y
 CONFIG_BRIDGE=y
 CONFIG_BRIDGE_NETFILTER=y
+# Kathará's katharanp_vde plugin opens /dev/net/tun when it is enabled.
+# Without CONFIG_TUN the enable call is "no such file or directory"
+# and `kathara lstart` never creates the lab bridges.
+CONFIG_TUN=y
 
 # ── Cilium eBPF datapath ──
 # Cilium's sysreq set, minus what the cgroup/BPF_SYSCALL block above

@@ -213,6 +213,10 @@ pub enum FcRestore {
         source_vm_id: String,
         /// Point index (`restore-N.mem`).
         generation: u32,
+        /// Hard-link `restore-N.mem` as the jail's `load.mem` instead of
+        /// reflinking it (`FcConfig::share_load_mem`).
+        #[serde(default)]
+        shared: bool,
     },
     /// A snapshot directory exported by an earlier daemon
     /// (`FcVm::snapshot`), whose files crossed as registered blocks.
@@ -303,6 +307,9 @@ pub struct FcJailRecord {
     /// pod booted from scratch has none. Either `Some` means the jail
     /// has a `snap/load.mem` the rebuilt `FcVm` seeds its base from.
     pub restored_from: Option<u32>,
+    /// Firecracker runs with `--enable-pci` ([`crate::fc::FcConfig::pci`]).
+    #[serde(default)]
+    pub pci: bool,
 }
 
 /// Records per `fc.list` page: each carries two descriptors and a
@@ -567,6 +574,9 @@ pub enum Verb {
         images: Vec<ImageRef>,
         /// Guest state to load, for a fork child or a resume.
         restore_from: Option<FcRestore>,
+        /// `--enable-pci` ([`crate::fc::FcConfig::pci`]).
+        #[serde(default)]
+        pci: bool,
     },
     /// Connect one of the jail's sockets and hand over the stream.
     FcConnect {
@@ -606,6 +616,29 @@ pub enum Verb {
         vm_id: String,
         /// Point index (`vmstate-N`).
         generation: u32,
+    },
+    /// A copy of the jailed Firecracker's KVM VM fd (`pidfd_getfd`),
+    /// for the dilation attribute and nothing else: the carried KVM
+    /// patch answers only that group to a process outside the VM's mm,
+    /// and every other VM ioctl on this fd stays `EIO`. Root's because
+    /// it needs `CAP_SYS_PTRACE` over the jail uid.
+    FcVmFd {
+        /// VM whose fd is taken.
+        vm_id: String,
+    },
+    /// Copies of the jailed Firecracker's KVM vCPU fds `first ..
+    /// first + count`, in index order, for an in-place clock warp: the
+    /// carried patch answers only the TSC offset, the TSC frequency,
+    /// `KVM_KVMCLOCK_CTRL` and its deadline re-arm to a process outside
+    /// the VM's mm, and only while the vCPU is paused. `count` is at
+    /// most [`FDS_MAX`]; a wider VM takes several calls.
+    FcVcpuFds {
+        /// VM whose fds are taken.
+        vm_id: String,
+        /// First vCPU index.
+        first: u32,
+        /// How many, `1..=FDS_MAX`.
+        count: u32,
     },
     /// Kill the jailed Firecracker and remove its cgroup.
     FcKill {
@@ -1212,6 +1245,27 @@ fn join_cgroup(dir: &std::path::Path) -> Result<(), String> {
     })
 }
 
+/// `/run/k7d/agent-tokens` has to belong to the VM broker. A root
+/// `Vm::build` (the test suite) would otherwise leave the directory
+/// mode `0700` and owned by root, and the broker's next `chmod` of it
+/// returns EPERM.
+pub(crate) fn hand_agent_token_dir_to_vm_broker() -> Result<(), String> {
+    let dir = std::path::Path::new(crate::api::AGENT_TOKEN_DIR);
+    std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
+    let uid = lookup_uid(VM_BROKER_USER)?;
+    let gid = lookup_gid(VM_BROKER_USER)?;
+    chown(dir, uid, gid)
+}
+
+/// A token file written by root has to be readable by the VM broker.
+/// The broker's own writes already own the file, and it must not call
+/// this: `chown` is not in its seccomp filter.
+pub(crate) fn chown_agent_token_to_vm_broker(path: &std::path::Path) -> Result<(), String> {
+    let uid = lookup_uid(VM_BROKER_USER)?;
+    let gid = lookup_gid(VM_BROKER_USER)?;
+    chown(path, uid, gid)
+}
+
 fn chown(path: &std::path::Path, uid: u32, gid: u32) -> Result<(), String> {
     let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|e| format!("{}: {e}", path.display()))?;
@@ -1541,6 +1595,7 @@ mod tests {
                         name: "d1".into(),
                     }],
                 }),
+                pci: false,
             },
             Verb::FcSpawn {
                 vm_id: "vm-2".into(),
@@ -1553,7 +1608,9 @@ mod tests {
                 restore_from: Some(FcRestore::Point {
                     source_vm_id: "vm-1".into(),
                     generation: 3,
+                    shared: true,
                 }),
+                pci: true,
             },
             Verb::FcConnect {
                 vm_id: "vm-1".into(),
@@ -1568,6 +1625,14 @@ mod tests {
             Verb::FcSnapshotExport {
                 vm_id: "vm-1".into(),
                 generation: 7,
+            },
+            Verb::FcVmFd {
+                vm_id: "vm-1".into(),
+            },
+            Verb::FcVcpuFds {
+                vm_id: "vm-1".into(),
+                first: 8,
+                count: 4,
             },
             Verb::FcKill {
                 vm_id: "vm-1".into(),
@@ -1622,6 +1687,7 @@ mod tests {
                         read_only: true,
                     }],
                     restored_from: None,
+                    pci: true,
                 }],
                 more: false,
             },
@@ -1827,13 +1893,20 @@ mod tests {
             );
         }
         let unit = include_str!("../../../../packaging/k7d.service.in");
-        for needed in [
-            "RuntimeDirectory=k7d",
-            "RuntimeDirectoryPreserve=yes",
-            "K7D_PRIVSEP",
-        ] {
-            assert!(unit.contains(needed), "k7d.service.in lost {needed}");
-        }
+        assert!(
+            unit.contains("K7D_PRIVSEP"),
+            "k7d.service.in lost K7D_PRIVSEP"
+        );
+        // RuntimeDirectory makes systemd chown /run/k7d back to root
+        // on restart. On SELinux that setattr is denied and the unit
+        // fails 233/RUNTIME_DIRECTORY (CHALLENGES #339).
+        assert!(
+            !unit.lines().any(|l| {
+                let l = l.trim_start();
+                l.starts_with("RuntimeDirectory")
+            }),
+            "k7d.service.in must not set RuntimeDirectory"
+        );
         let delegate = unit
             .lines()
             .find(|l| l.starts_with("Delegate="))

@@ -142,7 +142,7 @@ fn test_snapshot_completes_under_500ms() {
 
     println!("snapshot latency: {elapsed:?}");
     assert!(
-        elapsed < Duration::from_millis(500),
+        k7d::latency::within_budget(elapsed, k7d::latency::SNAPSHOT_256MB, "SNAPSHOT_256MB"),
         "snapshot of 256MB VM should be <500ms, was {elapsed:?}"
     );
 

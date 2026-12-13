@@ -18,6 +18,12 @@
 # Comparing content makes "transferred" mean "really different", which
 # is exactly the set whose mtime must move forward. The synced tree is
 # ~6 MB, so checksumming it costs well under a second.
+#
+# `--no-times` for the same reason: with `-t`, rsync also resets the
+# mtime of a file whose content already matches, without listing it, so
+# the touch below never sees it. A node file restored to our content
+# after another tree was built then goes back to an old mtime, under an
+# artifact built from that other tree, and cargo keeps the artifact.
 set -euo pipefail
 
 cd "$(git -C "$(dirname "$0")" rev-parse --show-toplevel)"
@@ -35,7 +41,7 @@ REMOTE_DIR="${K7_REMOTE_DIR:-/root/k7d}"
 
 echo "==> Rsyncing to $NODE:$REMOTE_DIR"
 rsync_rc=0
-rsync -azc --delete \
+rsync -azc --no-times --delete \
     --exclude target --exclude .git --exclude reference \
     --exclude tmp --exclude dist \
     --exclude "examples/k7d-mcp/logs*" \

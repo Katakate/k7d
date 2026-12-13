@@ -23,7 +23,7 @@
  	 */
 --- a/arch/x86/include/uapi/asm/kvm.h
 +++ b/arch/x86/include/uapi/asm/kvm.h
-@@ -562,6 +562,29 @@
+@@ -562,6 +562,41 @@
  #define KVM_VCPU_TSC_CTRL 0 /* control group for the timestamp counter (TSC) */
  #define   KVM_VCPU_TSC_OFFSET 0 /* attribute for the TSC offset */
  
@@ -36,6 +36,11 @@
 +#define KVM_VM_DILATION 0x64696c61 /* 'dila': control group for time dilation */
 +#define   KVM_VM_DILATION_FACTOR 0 /* attribute: u32 guest-ns per wall-ns */
 +#define   KVM_VM_DILATION_ABI 1 /* attribute: u32, read-only, KVM_DILATION_ABI */
++#define   KVM_VM_DILATION_FOREIGN 2 /* attribute: u32, read-only, 1: see kvm_vm_ioctl */
++#define   KVM_VM_DILATION_FOREIGN_WARP 3 /* attribute: u32, read-only, 2: see kvm_vcpu_ioctl, kvm_vcpu_mmap */
++
++/* The same group on a vCPU fd. */
++#define   KVM_VCPU_DILATION_REARM_DEADLINE 0 /* attribute: write-only, re-arm IA32_TSC_DEADLINE */
 +
 +/*
 + * Generation of this out-of-tree patch, so userspace can tell *which* patch
@@ -47,6 +52,13 @@
 + *   1  create-time factor only (-EBUSY once a vCPU exists)
 + *   2  live SET with every vCPU paused
 + *   3  a live SET re-arms in-flight LAPIC timers, VMX preemption timer included
++ *
++ * Answering a caller outside the VM's mm is a separate read-only attribute,
++ * KVM_VM_DILATION_FOREIGN, rather than a fourth generation, so a tool that
++ * matches the number exactly keeps reading 3.  KVM_VM_DILATION_FOREIGN_WARP
++ * is the same kind of flag for an in-place clock warp from outside the mm;
++ * it reads 2 once a foreign holder of a vCPU fd is also refused mmap (1 never
++ * shipped that guard, so userspace requires 2).
 + */
 +#define KVM_DILATION_ABI 3
 +
@@ -225,7 +237,49 @@
  				   &hv_clock.tsc_shift,
  				   &hv_clock.tsc_to_system_mul);
  		return ts.tv_nsec + NSEC_PER_SEC * ts.tv_sec -
-@@ -6945,11 +6988,236 @@
+@@ -5717,6 +5760,32 @@
+ 	return r;
+ }
+ 
++/*
++ * k7d: re-arm this paused vCPU's TSC-deadline timer at the deadline it
++ * already holds, so KVM recomputes the host hrtimer (or VMX preemption
++ * timer) against a TSC offset the caller has just moved.  It is what a
++ * KVM_SET_MSRS of IA32_TSC_DEADLINE with its own value does, without
++ * answering KVM_SET_MSRS to a caller outside the VM's mm.
++ */
++static int kvm_vcpu_dilation_attr(struct kvm_vcpu *vcpu, unsigned int ioctl,
++				  struct kvm_device_attr *attr)
++{
++	u64 deadline;
++
++	if (attr->attr != KVM_VCPU_DILATION_REARM_DEADLINE || attr->flags)
++		return -ENXIO;
++	switch (ioctl) {
++	case KVM_HAS_DEVICE_ATTR:
++		return 0;
++	case KVM_SET_DEVICE_ATTR:
++		deadline = kvm_get_lapic_tscdeadline_msr(vcpu);
++		if (deadline)
++			kvm_set_lapic_tscdeadline_msr(vcpu, deadline);
++		return 0;
++	}
++	return -ENXIO;
++}
++
+ static int kvm_vcpu_ioctl_device_attr(struct kvm_vcpu *vcpu,
+ 				      unsigned int ioctl,
+ 				      void __user *argp)
+@@ -5727,6 +5796,8 @@
+ 	if (copy_from_user(&attr, argp, sizeof(attr)))
+ 		return -EFAULT;
+ 
++	if (attr.group == KVM_VM_DILATION)
++		return kvm_vcpu_dilation_attr(vcpu, ioctl, &attr);
+ 	if (attr.group != KVM_VCPU_TSC_CTRL)
+ 		return -ENXIO;
+ 
+@@ -6945,11 +7016,244 @@
  		now_raw_ns = ka->master_kernel_ns;
  	else
  		now_raw_ns = get_kvmclock_base_ns();
@@ -435,7 +489,9 @@
 +	if (attr.group != KVM_VM_DILATION || attr.flags)
 +		return -ENXIO;
 +	if (attr.attr != KVM_VM_DILATION_FACTOR &&
-+	    attr.attr != KVM_VM_DILATION_ABI)
++	    attr.attr != KVM_VM_DILATION_ABI &&
++	    attr.attr != KVM_VM_DILATION_FOREIGN &&
++	    attr.attr != KVM_VM_DILATION_FOREIGN_WARP)
 +		return -ENXIO;
 +
 +	uaddr = u64_to_user_ptr(attr.addr);
@@ -445,12 +501,18 @@
 +		/* No hardware TSC multiplier, no dilation.  Say so. */
 +		return kvm_caps.has_tsc_control ? 0 : -EOPNOTSUPP;
 +	case KVM_GET_DEVICE_ATTR:
-+		factor = attr.attr == KVM_VM_DILATION_ABI ? KVM_DILATION_ABI
-+							  : kvm->arch.dilation;
++		if (attr.attr == KVM_VM_DILATION_ABI)
++			factor = KVM_DILATION_ABI;
++		else if (attr.attr == KVM_VM_DILATION_FOREIGN)
++			factor = 1;
++		else if (attr.attr == KVM_VM_DILATION_FOREIGN_WARP)
++			factor = 2;
++		else
++			factor = kvm->arch.dilation;
 +		return put_user(factor, uaddr) ? -EFAULT : 0;
 +	case KVM_SET_DEVICE_ATTR:
-+		/* The ABI generation is the patch's, not the caller's. */
-+		if (attr.attr == KVM_VM_DILATION_ABI)
++		/* Only the factor is writable; the rest describe the patch. */
++		if (attr.attr != KVM_VM_DILATION_FACTOR)
 +			return -EPERM;
 +		if (get_user(factor, uaddr))
 +			return -EFAULT;
@@ -463,7 +525,7 @@
  int kvm_arch_vm_ioctl(struct file *filp, unsigned int ioctl, unsigned long arg)
  {
  	struct kvm *kvm = filp->private_data;
-@@ -7208,6 +7476,11 @@
+@@ -7208,6 +7512,11 @@
  	case KVM_GET_CLOCK:
  		r = kvm_vm_ioctl_get_clock(kvm, argp);
  		break;
@@ -475,7 +537,7 @@
  	case KVM_SET_TSC_KHZ: {
  		u32 user_tsc_khz;
  
-@@ -12656,6 +12929,7 @@
+@@ -12656,6 +12965,7 @@
  	raw_spin_lock_init(&kvm->arch.tsc_write_lock);
  	mutex_init(&kvm->arch.apic_map_lock);
  	seqcount_raw_spinlock_init(&kvm->arch.pvclock_sc, &kvm->arch.tsc_write_lock);
@@ -694,3 +756,125 @@
  
  		if (ps->period < min_period) {
  			pr_info_ratelimited(
+--- a/virt/kvm/kvm_main.c
++++ b/virt/kvm/kvm_main.c
+@@ -4173,6 +4173,15 @@
+ 	struct kvm_vcpu *vcpu = file->private_data;
+ 	unsigned long pages = vma_pages(vma);
+ 
++	/*
++	 * k7d (utils/kvm-dilation): only the VM's own mm maps a vCPU.  The
++	 * ioctls in kvm_vcpu_ioctl_mm_free() answer a foreign holder of this
++	 * fd, but kvm_run, the PIO page and the coalesced-MMIO ring are exit
++	 * data the VMM trusts; a foreign mapping would let it forge exits.
++	 */
++	if (vcpu->kvm->mm != current->mm)
++		return -EIO;
++
+ 	if ((kvm_page_in_dirty_ring(vcpu->kvm, vma->vm_pgoff) ||
+ 	     kvm_page_in_dirty_ring(vcpu->kvm, vma->vm_pgoff + pages - 1)) &&
+ 	    ((vma->vm_flags & VM_EXEC) || !(vma->vm_flags & VM_SHARED)))
+@@ -4398,6 +4407,47 @@
+ 	return fd;
+ }
+ 
++/*
++ * k7d (utils/kvm-dilation): the vCPU ioctls an in-place clock warp needs,
++ * answered to a process that holds this fd without owning the VM's mm (see
++ * kvm_vm_ioctl_mm_free()).  None of them touches guest memory: x86 answers
++ * device attributes on a vCPU fd only for the TSC offset and for k7d's
++ * deadline re-arm, KVM_GET_TSC_KHZ reads a field, and KVM_KVMCLOCK_CTRL
++ * only flags the pvclock page for the vCPU's own next entry.
++ */
++static bool kvm_vcpu_ioctl_mm_free(unsigned int ioctl)
++{
++	switch (ioctl) {
++	case KVM_HAS_DEVICE_ATTR:
++	case KVM_GET_DEVICE_ATTR:
++	case KVM_SET_DEVICE_ATTR:
++	case KVM_GET_TSC_KHZ:
++	case KVM_KVMCLOCK_CTRL:
++		return true;
++	default:
++		return false;
++	}
++}
++
++/*
++ * KVM_RUN holds vcpu->mutex, so a taken mutex is a vCPU that is running or
++ * is being driven by its owner.  A foreign caller acts on paused vCPUs only,
++ * and is told -EBUSY rather than left waiting on a guest that may sit in HLT
++ * inside KVM_RUN for as long as it likes.
++ */
++static long kvm_vcpu_ioctl_foreign(struct file *filp, unsigned int ioctl,
++				   unsigned long arg)
++{
++	struct kvm_vcpu *vcpu = filp->private_data;
++	long r;
++
++	if (!mutex_trylock(&vcpu->mutex))
++		return -EBUSY;
++	r = kvm_arch_vcpu_ioctl(filp, ioctl, arg);
++	mutex_unlock(&vcpu->mutex);
++	return r;
++}
++
+ static long kvm_vcpu_ioctl(struct file *filp,
+ 			   unsigned int ioctl, unsigned long arg)
+ {
+@@ -4407,8 +4457,11 @@
+ 	struct kvm_fpu *fpu = NULL;
+ 	struct kvm_sregs *kvm_sregs = NULL;
+ 
+-	if (vcpu->kvm->mm != current->mm || vcpu->kvm->vm_dead)
++	if (vcpu->kvm->mm != current->mm || vcpu->kvm->vm_dead) {
++		if (!vcpu->kvm->vm_dead && kvm_vcpu_ioctl_mm_free(ioctl))
++			return kvm_vcpu_ioctl_foreign(filp, ioctl, arg);
+ 		return -EIO;
++	}
+ 
+ 	if (unlikely(_IOC_TYPE(ioctl) != KVMIO))
+ 		return -EINVAL;
+@@ -5095,6 +5148,29 @@
+ 		     sizeof_field(struct kvm_userspace_memory_region2, field));	\
+ } while (0)
+ 
++/*
++ * k7d (utils/kvm-dilation): the VM ioctls also answered to a process that
++ * holds this fd without owning the VM's mm -- k7d driving a VM that a jailed
++ * Firecracker created, its fd taken with pidfd_getfd().  None of them touches
++ * guest memory.  The device attributes are only the dilation group
++ * (KVM_VM_DILATION_FOREIGN); any other group is -ENXIO.  The clock pair
++ * moves kvmclock_offset and asks each vCPU to refresh its pvclock page on
++ * its own next entry (KVM_VM_DILATION_FOREIGN_WARP).
++ */
++static bool kvm_vm_ioctl_mm_free(unsigned int ioctl)
++{
++	switch (ioctl) {
++	case KVM_HAS_DEVICE_ATTR:
++	case KVM_GET_DEVICE_ATTR:
++	case KVM_SET_DEVICE_ATTR:
++	case KVM_GET_CLOCK:
++	case KVM_SET_CLOCK:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ static long kvm_vm_ioctl(struct file *filp,
+ 			   unsigned int ioctl, unsigned long arg)
+ {
+@@ -5102,8 +5178,11 @@
+ 	void __user *argp = (void __user *)arg;
+ 	int r;
+ 
+-	if (kvm->mm != current->mm || kvm->vm_dead)
++	if (kvm->mm != current->mm || kvm->vm_dead) {
++		if (!kvm->vm_dead && kvm_vm_ioctl_mm_free(ioctl))
++			return kvm_arch_vm_ioctl(filp, ioctl, arg);
+ 		return -EIO;
++	}
+ 	switch (ioctl) {
+ 	case KVM_CREATE_VCPU:
+ 		r = kvm_vm_ioctl_create_vcpu(kvm, arg);

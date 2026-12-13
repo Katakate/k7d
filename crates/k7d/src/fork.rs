@@ -6,13 +6,6 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use kvm_bindings::{
-    kvm_pit_config, kvm_regs, kvm_segment, kvm_sregs, kvm_userspace_memory_region,
-    KVM_PIT_SPEAKER_DUMMY,
-};
-use kvm_ioctls::{Kvm, VcpuFd};
-use serde::{Deserialize, Serialize};
-
 use crate::devices::{create_serial_device_with_trigger, PipeSerialDevice, SerialTrigger};
 use crate::network::{ClusterNetwork, TapDevice, TapNetBackend};
 use crate::snapshot::{CpuState, KvmClockState, SnapshotError, VmState};
@@ -21,6 +14,11 @@ use crate::virtio_mmio::{
 };
 use crate::vm::{Vm, VmError};
 use crate::vsock::VhostVsockBackend;
+use kvm_bindings::{
+    kvm_pit_config, kvm_regs, kvm_segment, kvm_sregs, kvm_userspace_memory_region,
+    KVM_PIT_SPEAKER_DUMMY,
+};
+use kvm_ioctls::{Kvm, VcpuFd};
 
 /// Virtio device-type ID for `virtio-net` (matches the constant in `network.rs`).
 const VIRTIO_ID_NET: u32 = 1;
@@ -596,6 +594,9 @@ fn restore_vm_inner(
         bundle.dilation,
     );
     vm.set_clock_at_rest_ms(at_rest_ms);
+    if let Some(token) = bundle.agent_token.clone() {
+        vm.set_agent_token(token)?;
+    }
     Ok(vm)
 }
 
@@ -705,33 +706,7 @@ fn create_and_restore_vcpus(
     Ok((vcpu_fds, at_rest_ms))
 }
 
-/// How a restore rebases the guest kvmclock.
-///
-/// `wall` is today's behavior and the default: `KVM_SET_CLOCK` is the
-/// captured reading plus the wall time the snapshot spent at rest,
-/// scaled by the VM's dilation. `frozen` does not add that gap, so
-/// guest time stands still. A frozen guest disagrees with the real
-/// world: certificates that expired while it was paused still look
-/// valid inside it, and a certificate it issued can look not-yet-valid
-/// to a client on the host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ClockMode {
-    /// Add the at-rest gap. The guest wakes at real now.
-    #[default]
-    Wall,
-    /// Do not add the at-rest gap.
-    Frozen,
-}
-
-impl ClockMode {
-    const fn as_str(self) -> &'static str {
-        match self {
-            Self::Wall => "wall",
-            Self::Frozen => "frozen",
-        }
-    }
-}
+pub use k7d_proto::ClockMode;
 
 /// Guest-time gap past which a wall-clock resume warns that kubelet,
 /// etcd, and `OpenShift` certificates may have expired. Informational:
@@ -1480,6 +1455,13 @@ fn drain_device_queues(
 ///
 /// `fork_id` is informational (used in log messages only).
 /// `force_full_dump` skips the dirty-delta `CoW` path.
+///
+/// The fork's clock is [`ClockMode::Frozen`]: `state` was captured from
+/// a running source a moment ago, so the guest wakes on the reading it
+/// was copied at and the time spent building the fork is not added.
+/// Siblings of one capture then read the same clock, which a rollout
+/// that wants identical forks needs. Restoring a *stored* snapshot is
+/// [`restore_vm`], which adds the time it spent at rest.
 pub fn restore_vm_from_state(
     base_mem_path: &Path,
     dirty_bitmap: &[u64],
@@ -1504,7 +1486,7 @@ pub fn restore_vm_from_state(
         None,
         fork_mem_file,
         dilation,
-        ClockMode::Wall,
+        ClockMode::Frozen,
     )
 }
 
@@ -1539,7 +1521,7 @@ pub fn restore_vm_from_state_with_tap(
         Some(tap),
         fork_mem_file,
         dilation,
-        ClockMode::Wall,
+        ClockMode::Frozen,
     )
 }
 
@@ -2314,8 +2296,9 @@ pub fn build_vm_from_state_and_mem(
 }
 
 /// Like [`build_vm_from_state_and_mem`], choosing how kvmclock treats
-/// the at-rest gap. Forks do not use this: a warm fork of a running
-/// source has nothing to freeze, and passes [`ClockMode::Wall`].
+/// the at-rest gap. The tree's resume of a stored node uses this; a warm
+/// fork of a running source goes through [`restore_vm_from_state`],
+/// which is always [`ClockMode::Frozen`].
 pub fn build_vm_from_state_and_mem_with_clock(
     state: &VmState,
     fork_mem_addr: u64,
@@ -2772,6 +2755,9 @@ fn build_vm_from_state_and_mem_inner(
             child_dilation,
         );
         vm.set_clock_at_rest_ms(at_rest_ms);
+        if let Some(token) = state.agent_token.clone() {
+            vm.set_agent_token(token)?;
+        }
         if let Some(file) = fork_mem_file {
             vm.set_fork_mem_file(file);
         }

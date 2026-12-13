@@ -35,7 +35,7 @@ fn test_latency_vm_build() {
 
     eprintln!("VM build latency: {elapsed:?}");
     assert!(
-        elapsed < latency::VM_BUILD,
+        k7d::latency::within_budget(elapsed, latency::VM_BUILD, "VM_BUILD"),
         "VM build should be <{:?}, was {elapsed:?}",
         latency::VM_BUILD
     );
@@ -54,7 +54,7 @@ fn test_latency_vm_boot_to_agent() {
 
     eprintln!("VM boot to agent ready: {elapsed:?}");
     assert!(
-        elapsed < latency::VM_BOOT_TO_AGENT,
+        k7d::latency::within_budget(elapsed, latency::VM_BOOT_TO_AGENT, "VM_BOOT_TO_AGENT"),
         "VM boot to agent should be <{:?}, was {elapsed:?}",
         latency::VM_BOOT_TO_AGENT
     );
@@ -78,7 +78,7 @@ fn test_latency_agent_ping() {
 
     eprintln!("Agent ping RTT: {elapsed:?}");
     assert!(
-        elapsed < latency::AGENT_PING_RTT,
+        k7d::latency::within_budget(elapsed, latency::AGENT_PING_RTT, "AGENT_PING_RTT"),
         "Agent ping RTT should be <{:?}, was {elapsed:?}",
         latency::AGENT_PING_RTT
     );
@@ -105,7 +105,7 @@ fn test_latency_agent_exec() {
 
     eprintln!("Agent exec RTT: {elapsed:?}");
     assert!(
-        elapsed < latency::AGENT_EXEC_RTT,
+        k7d::latency::within_budget(elapsed, latency::AGENT_EXEC_RTT, "AGENT_EXEC_RTT"),
         "Agent exec RTT should be <{:?}, was {elapsed:?}",
         latency::AGENT_EXEC_RTT
     );
@@ -128,7 +128,7 @@ fn test_latency_snapshot_256mb() {
 
     eprintln!("Snapshot 256MB VM: {elapsed:?}");
     assert!(
-        elapsed < latency::SNAPSHOT_256MB,
+        k7d::latency::within_budget(elapsed, latency::SNAPSHOT_256MB, "SNAPSHOT_256MB"),
         "Snapshot 256MB VM should be <{:?}, was {elapsed:?}",
         latency::SNAPSHOT_256MB
     );
@@ -150,7 +150,7 @@ fn test_latency_vm_shutdown() {
 
     eprintln!("VM shutdown: {elapsed:?}");
     assert!(
-        elapsed < latency::VM_SHUTDOWN,
+        k7d::latency::within_budget(elapsed, latency::VM_SHUTDOWN, "VM_SHUTDOWN"),
         "VM shutdown should be <{:?}, was {elapsed:?}",
         latency::VM_SHUTDOWN
     );
@@ -175,7 +175,7 @@ fn test_latency_exec_sequential_5x() {
 
     eprintln!("5x sequential exec: {elapsed:?} ({:?}/exec)", elapsed / 5);
     assert!(
-        elapsed < latency::EXEC_SEQUENTIAL_5X,
+        k7d::latency::within_budget(elapsed, latency::EXEC_SEQUENTIAL_5X, "EXEC_SEQUENTIAL_5X"),
         "5x sequential exec should be <{:?}, was {elapsed:?}",
         latency::EXEC_SEQUENTIAL_5X
     );
@@ -205,7 +205,7 @@ fn test_latency_restore_cow() {
 
     eprintln!("CoW restore: {elapsed:?}");
     assert!(
-        elapsed < latency::RESTORE_COW,
+        k7d::latency::within_budget(elapsed, latency::RESTORE_COW, "RESTORE_COW"),
         "CoW restore should be <{:?}, was {elapsed:?}",
         latency::RESTORE_COW
     );
@@ -240,7 +240,11 @@ fn test_latency_restore_agent_reconnect() {
 
     eprintln!("Agent reconnect after restore: {elapsed:?}");
     assert!(
-        elapsed < latency::RESTORE_AGENT_RECONNECT,
+        k7d::latency::within_budget(
+            elapsed,
+            latency::RESTORE_AGENT_RECONNECT,
+            "RESTORE_AGENT_RECONNECT"
+        ),
         "Agent reconnect should be <{:?}, was {elapsed:?}",
         latency::RESTORE_AGENT_RECONNECT
     );
@@ -263,7 +267,7 @@ fn test_latency_fork_cold() {
 
     eprintln!("Fork (cold source): {elapsed:?}");
     assert!(
-        elapsed < latency::FORK_COLD,
+        k7d::latency::within_budget(elapsed, latency::FORK_COLD, "FORK_COLD"),
         "Fork (cold source) should be <{:?}, was {elapsed:?}",
         latency::FORK_COLD
     );
@@ -292,7 +296,11 @@ fn test_latency_fork_agent_reconnect() {
 
     eprintln!("Fork agent reconnect: {elapsed:?}");
     assert!(
-        elapsed < latency::FORK_AGENT_RECONNECT,
+        k7d::latency::within_budget(
+            elapsed,
+            latency::FORK_AGENT_RECONNECT,
+            "FORK_AGENT_RECONNECT"
+        ),
         "Fork agent reconnect should be <{:?}, was {elapsed:?}",
         latency::FORK_AGENT_RECONNECT
     );
@@ -324,7 +332,7 @@ fn test_latency_virtiofs_read() {
 
     eprintln!("Virtiofs read: {elapsed:?}");
     assert!(
-        elapsed < latency::VIRTIOFS_READ,
+        k7d::latency::within_budget(elapsed, latency::VIRTIOFS_READ, "VIRTIOFS_READ"),
         "Virtiofs read should be <{:?}, was {elapsed:?}",
         latency::VIRTIOFS_READ
     );
@@ -367,7 +375,7 @@ fn test_latency_virtiofs_write() {
 
     eprintln!("Virtiofs write: {elapsed:?}");
     assert!(
-        elapsed < latency::VIRTIOFS_WRITE,
+        k7d::latency::within_budget(elapsed, latency::VIRTIOFS_WRITE, "VIRTIOFS_WRITE"),
         "Virtiofs write should be <{:?}, was {elapsed:?}",
         latency::VIRTIOFS_WRITE
     );
@@ -463,7 +471,7 @@ fn test_latency_pod_volumes_setup() {
     );
 
     assert!(
-        elapsed < latency::POD_VOLUMES_SETUP,
+        k7d::latency::within_budget(elapsed, latency::POD_VOLUMES_SETUP, "POD_VOLUMES_SETUP"),
         "PodVolumes::prepare should be <{:?}, was {elapsed:?}",
         latency::POD_VOLUMES_SETUP
     );

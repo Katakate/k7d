@@ -105,7 +105,7 @@ impl UsageTracker {
         &self,
         container_id: &str,
         guest_name: &str,
-        endpoint: k7d::guest::AgentEndpoint,
+        endpoint: k7d_proto::AgentEndpoint,
     ) -> Option<ContainerUsage> {
         let (due, cached) = {
             let mut slots = self.slots.lock().unwrap();
@@ -139,7 +139,7 @@ impl UsageTracker {
         self.slots.lock().unwrap().remove(container_id);
     }
 
-    fn refresh(&self, container_id: &str, guest_name: &str, endpoint: &k7d::guest::AgentEndpoint) {
+    fn refresh(&self, container_id: &str, guest_name: &str, endpoint: &k7d_proto::AgentEndpoint) {
         let result = AgentClient::connect_endpoint(endpoint, AGENT_TIMEOUT)
             .and_then(|mut agent| agent.container_usage(guest_name));
         let mut slots = self.slots.lock().unwrap();
@@ -259,7 +259,7 @@ mod tests {
                 .sample(
                     "c1",
                     "c1",
-                    k7d::guest::AgentEndpoint::Vsock { cid: 0xffff_fffe }
+                    k7d_proto::AgentEndpoint::Vsock { cid: 0xffff_fffe }
                 )
                 .is_none(),
             "nothing can be cached before the first refresh lands"
@@ -287,7 +287,7 @@ mod tests {
         tracker.sample(
             "c1",
             "c1",
-            k7d::guest::AgentEndpoint::Vsock { cid: 0xffff_fffe },
+            k7d_proto::AgentEndpoint::Vsock { cid: 0xffff_fffe },
         );
         let slots = tracker.slots.lock().unwrap();
         assert!(

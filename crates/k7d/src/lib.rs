@@ -35,6 +35,8 @@ pub mod config;
 #[cfg(not(feature = "verif"))]
 pub mod control;
 #[cfg(not(feature = "verif"))]
+pub mod cpu_profile;
+#[cfg(not(feature = "verif"))]
 pub mod cpu_sample;
 #[cfg(not(feature = "verif"))]
 pub mod devices;
@@ -75,6 +77,8 @@ pub mod pool;
 #[cfg(not(feature = "verif"))]
 pub mod quickstart;
 #[cfg(not(feature = "verif"))]
+pub mod sandbox_snapshot;
+#[cfg(not(feature = "verif"))]
 pub mod seccomp;
 #[cfg(not(feature = "verif"))]
 pub mod seqmsg;
@@ -97,3 +101,5 @@ pub mod volumes;
 pub mod volumes_blk;
 #[cfg(not(feature = "verif"))]
 pub mod vsock;
+#[cfg(not(feature = "verif"))]
+pub mod wire;

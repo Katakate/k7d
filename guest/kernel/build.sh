@@ -6,6 +6,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 KERNEL_VERSION="6.12.10"
 KERNEL_URL="https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz"
+# Line from https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc
+# 6.12.120 was tried for 0.11.0 and deferred: a native fork's source
+# agent does not accept a reconnect. See CHALLENGES.md.
+KERNEL_TARBALL_SHA256="4a516e5ed748537a73cb42ec47fbbeb6df8b1298e8892c29c0e91de79095b297"
 BUILD_DIR="${SCRIPT_DIR}/linux-${KERNEL_VERSION}"
 CONFIG_FILE="${SCRIPT_DIR}/config-minimal"
 DRIFT_FILE="${SCRIPT_DIR}/config-drift-allowed"
@@ -69,7 +73,16 @@ EOF
 
 if [[ ! -d "$BUILD_DIR" ]]; then
     echo "==> Downloading Linux ${KERNEL_VERSION}"
-    curl -fSL "$KERNEL_URL" | tar -xJ -C "$SCRIPT_DIR"
+    tarball="${SCRIPT_DIR}/linux-${KERNEL_VERSION}.tar.xz"
+    curl -fSL -o "$tarball" "$KERNEL_URL"
+    got="$(sha256sum "$tarball" | awk '{print $1}')"
+    if [[ "$got" != "$KERNEL_TARBALL_SHA256" ]]; then
+        echo "kernel tarball sha256 mismatch: got $got want $KERNEL_TARBALL_SHA256" >&2
+        rm -f "$tarball"
+        exit 1
+    fi
+    tar -xJf "$tarball" -C "$SCRIPT_DIR"
+    rm -f "$tarball"
 fi
 
 # CONFIG_DEBUG_INFO_BTF is gated on `PAHOLE_VERSION >= 116`, and

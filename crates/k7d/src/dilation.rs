@@ -52,69 +52,21 @@
 
 use std::time::Duration;
 
-use serde::{Deserialize, Serialize};
-
 use crate::vm::TimeSample;
 
-/// Which way a tree's dilation loop may move the factor.
-///
-/// Set on `tree_create` / `tree_create_cluster` / `tree_adopt_cluster`.
-/// A fork copies the source node's mode unless the fork request sets
-/// one. [`Self::Fixed`] is the default and starts no loop, so a tree
-/// that omits the field keeps today's create-time factor.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum DilationPolicyMode {
-    /// Do not sample and do not call `SetDilation`.
-    #[default]
-    Fixed,
-    /// [`DilationPolicy`]: drop when saturated, never raise.
-    Down,
-    /// [`TrackingPolicy`]: drop when saturated, raise when quiet.
-    Track,
+pub use k7d_proto::{DilationPolicyConfig, DilationPolicyMode};
+
+/// Resolve omitted fields of a wire `DilationPolicyConfig`.
+pub trait ResolveDilationConfig {
+    /// Fill omitted knobs from the module constants and validate them.
+    ///
+    /// # Errors
+    /// A knob is outside the range the loop accepts.
+    fn resolve(&self) -> Result<PolicyConfig, String>;
 }
 
-impl DilationPolicyMode {
-    /// Wire / log name.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Fixed => "fixed",
-            Self::Down => "down",
-            Self::Track => "track",
-        }
-    }
-}
-
-/// Caller knobs for one tree's dilation loop.
-///
-/// Omitted fields are the module constants ([`WINDOW`], [`SATURATED`],
-/// [`QUIET`], one second, [`LADDER`]). `None` for the whole struct — the
-/// request field was absent — is [`PolicyConfig::default`]. `fixed`
-/// still validates this and still starts no thread.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
-pub struct DilationPolicyConfig {
-    /// Observations a decision rests on. `None` is [`WINDOW`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub window: Option<usize>,
-    /// Drop at this fraction of vCPUs awake. `None` is [`SATURATED`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub saturated: Option<f64>,
-    /// Raise at this fraction or below. `None` is [`QUIET`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quiet: Option<f64>,
-    /// Milliseconds between samples. `None` is 1000. A fork that sets
-    /// this is refused: the tree has one loop and one sleep.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cadence_ms: Option<u64>,
-    /// Rungs, highest first. `None` is [`LADDER`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub ladder: Option<Vec<u32>>,
-}
-
-impl DilationPolicyConfig {
-    /// Resolve omitted fields onto the module constants.
-    pub fn resolve(&self) -> Result<PolicyConfig, String> {
+impl ResolveDilationConfig for DilationPolicyConfig {
+    fn resolve(&self) -> Result<PolicyConfig, String> {
         PolicyConfig {
             window: self.window.unwrap_or(WINDOW),
             saturated: self.saturated.unwrap_or(SATURATED),
@@ -128,7 +80,7 @@ impl DilationPolicyConfig {
 
 /// Knobs the daemon loop passes into the existing policy types.
 ///
-/// Built from [`DilationPolicyConfig::resolve`] or [`Self::default`].
+/// Built from [`ResolveDilationConfig::resolve`] or [`Self::default`].
 /// The ladder is per tree: [`Self::down_policy`], [`Self::track_policy`],
 /// and [`ladder_rung`] read this one, not the module constant, unless
 /// the caller left it at the default.
@@ -637,8 +589,8 @@ fn awake_cpus(samples: &[TimeSample]) -> (usize, usize) {
 #[cfg(test)]
 mod tests {
     use super::{
-        DilationPolicy, DilationPolicyConfig, DilationPolicyMode, PolicyConfig, TrackingPolicy,
-        Verdict, LADDER, QUIET, SATURATED, WINDOW,
+        DilationPolicy, DilationPolicyConfig, DilationPolicyMode, PolicyConfig,
+        ResolveDilationConfig, TrackingPolicy, Verdict, LADDER, QUIET, SATURATED, WINDOW,
     };
 
     /// The ladder is what the N sweep licensed, in descending order.

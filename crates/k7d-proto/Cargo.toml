@@ -1,0 +1,24 @@
+[package]
+name = "k7d-proto"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+schemars = { version = "=0.8.22", optional = true }
+serde.workspace = true
+serde_json.workspace = true
+
+[features]
+# JSON Schema for the control socket. Off unless a caller asks, so the
+# guest agent does not link schemars. CI builds the published schema
+# with `--features schema`.
+schema = ["dep:schemars"]
+
+[dev-dependencies]
+schemars = "=0.8.22"
+
+[[test]]
+name = "published_schema"
+path = "tests/published_schema.rs"
+required-features = ["schema"]

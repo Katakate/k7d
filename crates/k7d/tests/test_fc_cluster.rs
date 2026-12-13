@@ -18,9 +18,9 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use k7d::api::AgentClient;
-use k7d::control::{Client, Request, Response, VmConfig};
+use k7d::control::{Client, Request, Response, TreeBudget, VmConfig};
 use k7d::guest::{AgentEndpoint, Backend};
-use k7d::tree::{NodeState, TreeBudget};
+use k7d::tree::NodeState;
 
 const GUEST_MB: u64 = 256;
 const CHILD_READY: Duration = Duration::from_secs(10);
@@ -463,7 +463,11 @@ fn test_fc_cluster_fork_ping_and_skew_p99() {
     let p99 = skews[SKEW_RUNS - 1];
     println!("FC-LATENCY cluster pause_skew p50={p50}ns p99={p99}ns over {SKEW_RUNS} runs");
     assert!(
-        Duration::from_nanos(p99) < SKEW_P99_CEILING,
+        k7d::latency::within_budget(
+            Duration::from_nanos(p99),
+            SKEW_P99_CEILING,
+            "pause skew p99"
+        ),
         "pause_skew p99 {p99} ns exceeds {:?}",
         SKEW_P99_CEILING
     );

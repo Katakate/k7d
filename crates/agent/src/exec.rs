@@ -31,8 +31,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use serde::Deserialize;
-use serde_json::json;
+use k7d_proto::agent::{PtyClientMsg, PtyServerMsg, Response};
 
 use crate::container::ContainerManager;
 
@@ -52,21 +51,10 @@ pub struct PtyExecParams {
     pub cols: u16,
 }
 
-/// Client → agent streaming messages (post-handshake).
-#[derive(Deserialize)]
-#[serde(tag = "type")]
-enum ClientMsg {
-    #[serde(rename = "stdin")]
-    Stdin { data: String },
-    #[serde(rename = "winch")]
-    Winch { rows: u16, cols: u16 },
-    #[serde(rename = "eof")]
-    Eof,
-}
-
 /// Serialize `value` as one JSON line and write it under the lock.
-fn send_line<W: Write>(write: &Mutex<W>, value: &serde_json::Value) -> std::io::Result<()> {
-    let mut s = value.to_string();
+fn send_line<W: Write>(write: &Mutex<W>, value: &impl serde::Serialize) -> std::io::Result<()> {
+    let mut s = serde_json::to_string(value)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
     s.push('\n');
     let mut w = write.lock().unwrap();
     w.write_all(s.as_bytes())?;
@@ -232,7 +220,10 @@ pub fn run_pty_session<R, W>(
             eprintln!("k7-agent: exec_pty {} failed: {e}", params.id);
             let _ = send_line(
                 &write,
-                &json!({"type": "container_exec_pty_result", "ok": false, "error": e}),
+                &Response::ContainerExecPtyResult {
+                    ok: false,
+                    error: e,
+                },
             );
             return;
         }
@@ -248,7 +239,10 @@ pub fn run_pty_session<R, W>(
     // the hangup path, which reaps the child.
     let _ = send_line(
         &write,
-        &json!({"type": "container_exec_pty_result", "ok": true, "error": ""}),
+        &Response::ContainerExecPtyResult {
+            ok: true,
+            error: String::new(),
+        },
     );
     drive_session(reader, &write, master_read, master_write, child);
     eprintln!("k7-agent: exec_pty {} finished", params.id);
@@ -288,7 +282,9 @@ fn drive_session<R, W>(
                         // draining so the process can exit and be reaped.
                         let _ = send_line(
                             &write,
-                            &json!({"type": "stdout", "data": crate::base64_encode(&buf[..n])}),
+                            &PtyServerMsg::Stdout {
+                                data: crate::base64_encode(&buf[..n]),
+                            },
                         );
                     }
                     Err(ref e) if e.kind() == ErrorKind::Interrupted => {}
@@ -300,7 +296,7 @@ fn drive_session<R, W>(
                 st.code().unwrap_or_else(|| 128 + st.signal().unwrap_or(0))
             });
             reaped.store(true, Ordering::SeqCst);
-            let _ = send_line(&write, &json!({"type": "exit", "code": code}));
+            let _ = send_line(&write, &PtyServerMsg::Exit { code });
         })
     };
 
@@ -315,8 +311,8 @@ fn drive_session<R, W>(
         if line.trim().is_empty() {
             continue;
         }
-        match serde_json::from_str::<ClientMsg>(line.trim()) {
-            Ok(ClientMsg::Stdin { data }) => match crate::base64_decode(&data) {
+        match serde_json::from_str::<PtyClientMsg>(line.trim()) {
+            Ok(PtyClientMsg::Stdin { data }) => match crate::base64_decode(&data) {
                 Ok(bytes) => {
                     if master_write.write_all(&bytes).is_err() {
                         break; // PTY gone (process exited)
@@ -324,8 +320,8 @@ fn drive_session<R, W>(
                 }
                 Err(e) => eprintln!("k7-agent: exec_pty bad stdin base64: {e}"),
             },
-            Ok(ClientMsg::Winch { rows, cols }) => set_winsize(master_fd, rows, cols),
-            Ok(ClientMsg::Eof) => break, // explicit detach
+            Ok(PtyClientMsg::Winch { rows, cols }) => set_winsize(master_fd, rows, cols),
+            Ok(PtyClientMsg::Eof) => break, // explicit detach
             Err(e) => eprintln!("k7-agent: exec_pty bad message: {e}"),
         }
     }

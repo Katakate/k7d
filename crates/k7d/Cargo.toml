@@ -13,6 +13,8 @@ name = "k7d"
 path = "src/main.rs"
 
 [dependencies]
+k7d-proto = { path = "../k7d-proto", version = "=0.11.0" }
+k7d-bundle = { path = "../k7d-bundle", version = "=0.11.0" }
 kvm-ioctls.workspace = true
 kvm-bindings = { workspace = true, features = ["fam-wrappers"] }
 vm-memory = { workspace = true, features = ["backend-mmap"] }
@@ -35,6 +37,12 @@ scopeguard = "=1.2.0"
 # Userspace ext4 reader for `bls`: the installed disk's /boot is parsed,
 # never mounted on the host.
 ext4-view = { version = "=1.0.0", features = ["std"] }
+# bzImage payload codecs for `fc::kernel`: Firecracker on x86 boots only
+# an ELF vmlinux, and distro kernels ship gzip (SCOS, RHCOS) or
+# zstd (Ubuntu) bzImages. zstd is libzstd: ruzstd's fix for
+# RUSTSEC-2026-0344 (decompression bomb) needs Rust 1.87.
+flate2 = { version = "=1.1.11", default-features = false, features = ["rust_backend"] }
+zstd = { version = "=0.13.5", default-features = false }
 
 [features]
 default = []
@@ -70,4 +78,18 @@ harness = false
 [[test]]
 name = "test_dilation"
 path = "tests/test_dilation.rs"
+test = false
+
+# In-place warp on Firecracker: needs the same patch, so the same rule.
+# `make fc-warp-test` is the way in.
+[[test]]
+name = "test_fc_warp"
+path = "tests/test_fc_warp.rs"
+test = false
+
+# OKD CRI-O docker proof. Hours, and it needs the single-node OKD QEMU guest
+# (`make test-crio-okd`). `make check` does not boot that guest.
+[[test]]
+name = "test_crio_docker_okd"
+path = "tests/test_crio_docker_okd.rs"
 test = false

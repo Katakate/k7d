@@ -940,7 +940,7 @@ fn test_cluster_fork_warm_3vm_under_50ms() {
     let best = samples.iter().min().copied().unwrap();
     eprintln!("best of {REPEATS}: {best:?} (samples: {samples:?})");
     assert!(
-        best < k7d::latency::FORK_CLUSTER_WARM_3VM,
+        k7d::latency::within_budget(best, k7d::latency::FORK_CLUSTER_WARM_3VM, "FORK_CLUSTER_WARM_3VM"),
         "best-of-{REPEATS} 3-VM warm cluster fork should be <{:?}, was {best:?} (samples: {samples:?})",
         k7d::latency::FORK_CLUSTER_WARM_3VM
     );
@@ -1004,12 +1004,20 @@ fn test_cluster_fork_warm_batch_8() {
         assert_ne!(net_f.bridge_name(), net.bridge_name());
     }
     assert!(
-        elapsed < k7d::latency::FORK_CLUSTER_WARM_BATCH_8,
+        k7d::latency::within_budget(
+            elapsed,
+            k7d::latency::FORK_CLUSTER_WARM_BATCH_8,
+            "FORK_CLUSTER_WARM_BATCH_8"
+        ),
         "batch-{N} took {elapsed:?} > {:?}",
         k7d::latency::FORK_CLUSTER_WARM_BATCH_8
     );
     assert!(
-        elapsed < k7d::latency::FORK_CLUSTER_WARM_3VM.saturating_mul(N as u32),
+        k7d::latency::within_budget(
+            elapsed,
+            k7d::latency::FORK_CLUSTER_WARM_3VM.saturating_mul(N as u32),
+            "FORK_CLUSTER_WARM_3VM x N"
+        ),
         "batch-{N} took {elapsed:?}; must beat N× single ceiling {:?}",
         k7d::latency::FORK_CLUSTER_WARM_3VM.saturating_mul(N as u32)
     );

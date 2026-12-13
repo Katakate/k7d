@@ -480,6 +480,10 @@ fn hand_runtime_dir_to_vm_broker() -> Result<(), String> {
     let uid = super::lookup_uid(super::VM_BROKER_USER)?;
     let gid = super::lookup_gid(super::VM_BROKER_USER)?;
     super::chown(&dir, uid, gid)?;
+    // Same owner as the runtime dir. A root test that booted a VM first
+    // may have left this directory `0700` root, which the broker cannot
+    // chmod.
+    super::hand_agent_token_dir_to_vm_broker()?;
     Ok(())
 }
 
@@ -720,6 +724,8 @@ fn dispatch(verb: Verb, fds: Vec<OwnedFd>) -> (Reply, Vec<OwnedFd>) {
         | Verb::FcConnect { .. }
         | Verb::FcUpdateDrive { .. }
         | Verb::FcSnapshotExport { .. }
+        | Verb::FcVmFd { .. }
+        | Verb::FcVcpuFds { .. }
         | Verb::FcKill { .. }
         | Verb::FcList { .. } => dispatch_fc(verb),
         Verb::RestartHello { .. } => (
@@ -767,6 +773,7 @@ fn dispatch_fc(verb: Verb) -> (Reply, Vec<OwnedFd>) {
             tap_of,
             images,
             restore_from,
+            pci,
         } => {
             let netns = match tap_of.map(|(tree, idx)| tap_netns(&tree, idx)).transpose() {
                 Ok(ns) => ns.flatten(),
@@ -782,6 +789,7 @@ fn dispatch_fc(verb: Verb) -> (Reply, Vec<OwnedFd>) {
                     netns: netns.as_deref(),
                     images: &images,
                     restore_from: restore_from.as_ref(),
+                    pci,
                 },
                 &|idx| block_path(&vm_id, idx),
             )
@@ -802,6 +810,12 @@ fn dispatch_fc(verb: Verb) -> (Reply, Vec<OwnedFd>) {
         Verb::FcSnapshotExport { vm_id, generation } => {
             (super::jail::snapshot_export(&vm_id, generation), Vec::new())
         }
+        Verb::FcVmFd { vm_id } => super::jail::vm_fd(&vm_id),
+        Verb::FcVcpuFds {
+            vm_id,
+            first,
+            count,
+        } => super::jail::vcpu_fds(&vm_id, first, count),
         Verb::FcKill { vm_id } => (fc_kill(&vm_id), Vec::new()),
         Verb::FcList { page } => fc_list(page),
         other => (
@@ -1790,10 +1804,6 @@ mod tests {
     use super::*;
     use crate::broker::BlockSpec;
 
-    fn clear_table() {
-        table(std::collections::HashMap::clear);
-    }
-
     fn tmproot(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("k7d-node-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1801,22 +1811,19 @@ mod tests {
         dir
     }
 
+    /// The registration table is process-global, so it is cleared under
+    /// the same lock that serializes the roots variable.
     fn with_root<T>(root: &std::path::Path, f: impl FnOnce() -> T) -> T {
-        let prev = std::env::var(paths::EXTRA_ROOTS_ENV).ok();
-        std::env::set_var(paths::EXTRA_ROOTS_ENV, root);
-        let out = f();
-        match prev {
-            Some(v) => std::env::set_var(paths::EXTRA_ROOTS_ENV, v),
-            None => std::env::remove_var(paths::EXTRA_ROOTS_ENV),
-        }
-        out
+        paths::with_extra_roots(root, || {
+            table(std::collections::HashMap::clear);
+            f()
+        })
     }
 
     /// Registration pins, later verbs name indices, and `vm.release`
     /// forgets — the lifecycle every other verb depends on.
     #[test]
     fn registration_pins_and_release_forgets() {
-        clear_table();
         let root = tmproot("lifecycle");
         std::fs::create_dir(root.join("share")).expect("mkdir");
         std::fs::write(root.join("disk.img"), b"disk").expect("write");
@@ -1902,7 +1909,6 @@ mod tests {
     /// of a VM that is already running.
     #[test]
     fn re_registering_a_live_id_with_a_different_body_is_refused() {
-        clear_table();
         let root = tmproot("eexist");
         std::fs::create_dir(root.join("one")).expect("mkdir");
         std::fs::create_dir(root.join("two")).expect("mkdir");
@@ -1944,7 +1950,6 @@ mod tests {
     /// "permission denied".
     #[test]
     fn a_refused_path_names_its_field_and_index() {
-        clear_table();
         let root = tmproot("indexed");
         std::fs::create_dir(root.join("ok")).expect("mkdir");
         let reply = with_root(&root, || {
@@ -1993,7 +1998,6 @@ mod tests {
     /// and not a neighbouring device.
     #[test]
     fn an_out_of_range_index_is_refused() {
-        clear_table();
         let root = tmproot("range");
         std::fs::create_dir(root.join("s")).expect("mkdir");
         with_root(&root, || {
@@ -2063,7 +2067,6 @@ mod tests {
     /// never registered — a fork child's.
     #[test]
     fn register_disk_appends_an_index_and_stays_idempotent() {
-        clear_table();
         let root = tmproot("late-disk");
         std::fs::create_dir(root.join("share")).expect("mkdir");
         std::fs::write(root.join("a.img"), b"a").expect("write");
@@ -2149,7 +2152,6 @@ mod tests {
     /// daemon has since staged a scratch disk.
     #[test]
     fn appending_a_disk_does_not_break_registration_idempotency() {
-        clear_table();
         let root = tmproot("late-idem");
         std::fs::write(root.join("boot.img"), b"boot").expect("write");
         std::fs::write(root.join("scratch.img"), b"scratch").expect("write");
@@ -2196,7 +2198,6 @@ mod tests {
     /// answered while the family was declared and unimplemented.
     #[test]
     fn the_firecracker_family_is_served() {
-        clear_table();
         for verb in [
             Verb::FcConnect {
                 vm_id: "nope".into(),
@@ -2205,6 +2206,14 @@ mod tests {
             Verb::FcSnapshotExport {
                 vm_id: "nope".into(),
                 generation: 1,
+            },
+            Verb::FcVmFd {
+                vm_id: "nope".into(),
+            },
+            Verb::FcVcpuFds {
+                vm_id: "nope".into(),
+                first: 0,
+                count: 1,
             },
         ] {
             let Reply::Failed { errno, message } = dispatch(verb.clone(), Vec::new()).0 else {
@@ -2225,6 +2234,7 @@ mod tests {
                 tap_of: None,
                 images: vec![super::super::ImageRef::Kernel { device_idx: 0 }],
                 restore_from: None,
+                pci: false,
             },
             Vec::new(),
         )

@@ -10761,6 +10761,592 @@ On both backends the shim sent `ForkVm` without the fork pod's CNI netns. Even a
 
 ---
 
+## 313. The Ubuntu cmdline native needs (`noapic`) leaves Firecracker with no root disk
+
+**Symptom:** The same Ubuntu 24.04 image and cmdline booted on the native backend but hung on Firecracker 1.16 at "Waiting for root device /dev/vda"; the daemon's serial dump for the FC VM was empty.
+
+**Root cause:** FC 1.16 describes its virtio-mmio devices through ACPI (`LNRO0005`), and those get their IRQ from the IOAPIC. `noapic` (which native needs: it only emulates an 8259) leaves the ACPI device with `IRQ index 0 not found`, so virtio-blk never probes. The empty dump is by design: k7d routes Firecracker's serial stdout to `/dev/null`.
+
+**Fix:** Per-backend cmdline — native keeps `noapic`, Firecracker boots without it. To see an FC guest's console, run bare `firecracker --no-api --config-file` with the same kernel, disk, and boot args.
+
+**Reference:** Firecracker `src/vmm/src/acpi/`; Linux `drivers/virtio/virtio_mmio.c`.
+
+**Time lost:** ~1 hour.
+
+---
+
+## 314. MemAvailable does not see a Firecracker child's memory file
+
+**Symptom:** With 16 Firecracker fork children that had each read a 1 GiB guest file, MemAvailable dropped under 1 GiB in total, while `smaps` showed 16.7 GiB `Private_Clean` on the `load.mem` mappings and `Cached` grew by 18.6 GiB.
+
+**Root cause:** A child's guest RAM is a `MAP_PRIVATE` mapping of its own reflinked `load.mem`. Pages it only reads stay clean page cache of that inode, and the kernel counts clean page cache as available. Reflinks share disk blocks, not page cache, so every sibling holds its own copy. A budget or density check based on MemAvailable therefore sees almost nothing until the host starts evicting guest RAM and faulting it back from disk.
+
+**Fix:** For FC, measure per-child cost with `smaps` Pss (or `Private_Clean` + `Private_Dirty`) on the `load.mem` VMA, not with MemAvailable. The opt-in `fc_shared_load_mem` hard-links `restore-N.mem` so siblings share one page cache.
+
+**Reference:** Linux `mm/show_mem.c` (`si_mem_available`).
+
+**Time lost:** ~30 minutes.
+
+---
+
+## 315. A failed Ubuntu MCP bring-up leaks its cluster onto the next run's IPs
+
+**Symptom:** On a node where the first `make check` stopped in `test_mcp_ubuntu_smoke` (pinned helm missing), the retry failed in the same test: `ubuntu cluster: [...] never present after 600s` and `x509: certificate signed by unknown authority`.
+
+**Root cause:** `bring_up` in `examples/k7d-mcp/cluster.py` fails after `tree_adopt_cluster` when helm is missing. Its error path called `stop_vm` on each VM, but the daemon refuses `stop_vm` on adopted VMs and only `tree_drop` releases them. The refusal was logged as a warning, so the three-VM cluster stayed up holding `10.200.0.2`–`.4`. The retry's kubeconfig came from the new server while the old server still answered on `10.200.0.2:6443`, so kubectl rejected the old server's certificate.
+
+**Fix:** Once adoption has happened, the error path calls `tree_drop`; before adoption it still stops each VM. On the node, `tree_list` / `tree_drop` on the daemon socket cleared the leaked `k7mcp-smoke-*` tree.
+
+**Reference:** none.
+
+**Time lost:** ~30 minutes.
+
+---
+
+## 316. A narrower `pod_annotations` list passes the forwarding check and drops tree annotations
+
+**Symptom:** On the Intel node only, `test_docker_warm_fork_nginx_survives` failed right after its trigger pod went Ready: `mark_test_tree: no directory for dkfk-<pid> at /var/lib/k7d/trees/… or /var/lib/k7d/disks/trees/…`. The same test passed on AMD.
+
+**Root cause:** On Intel, the k3s containerd template's `k7` runtime block had a hand-written list, `pod_annotations = ["k7d.katakate.org/docker", "…/docker-disk", "…/fork-source-cluster", "…/fork-source-vm"]`, not the `k7d.katakate.org/*` wildcard. containerd therefore never forwarded `tree-id`, `tree-adopt-cluster` or `cluster-id`. The trigger pod started as a plain sandbox, and no tree was ever created. `common::ensure_pod_annotations_forwarded()` skipped patching because the file contained the string `pod_annotations` anywhere. That check would also have been satisfied by the `k7-fc` block's own line. Its patch path also replaced every `runtime_type = "io.containerd.k7.v1"` line, which would have duplicated the key in `k7-fc`. The daemon's tree root was fine: the unit sets no `K7D_TREE_ROOT`.
+
+**Fix:** The helper now checks and patches the `[...runtimes.k7]` and (when present) `[...runtimes.k7-fc]` tables separately, and requires the wildcard in each. It replaces a narrower list, or inserts the line after `runtime_type` (any spacing), then restarts k3s. Intel's `k7-fc` block had the same docker-only list, which drops `backend` (`test_k7_fc_plus_native_annotation_contradicts`).
+
+**Reference:** none.
+
+## 317. A copy of Firecracker's VM fd is useless: KVM answers `-EIO` to every other process
+
+**Symptom:** Planning k7-fc time dilation: k7d can take the jailed Firecracker's VM fd with `pidfd_getfd`, but every ioctl on that copy fails with `EIO`, including `KVM_SET_DEVICE_ATTR` for the dilation factor, which needs no guest memory.
+
+**Root cause:** Upstream `kvm_vm_ioctl` (and `kvm_vcpu_ioctl`) start with `if (kvm->mm != current->mm || kvm->vm_dead) return -EIO;`. The check runs before the arch dispatch where the carried patch's attribute lives, so no VM-fd ioctl reaches it from another process. A debugfs knob or a host-wide setting would sidestep the check, but loses the per-VM, paused-only `EBUSY` invariant.
+
+**Fix:** The carried patch exempts `KVM_{HAS,GET,SET}_DEVICE_ATTR` on a foreign mm in a named predicate (`kvm_vm_ioctl_mm_free`), so more cases can be added later. The handler accepts only the dilation group on that path, and the factor stays the only writable attribute. Capability is a separate read-only attribute (`KVM_VM_DILATION_FOREIGN`), not an ABI bump, so exact-match ABI checks keep working. The node broker takes the fd per call (`fc.vm_fd`) and drops it before replying, so nothing pins the VM or the kvm module.
+
+**Reference:** Linux v6.8 `virt/kvm/kvm_main.c` (`kvm_vm_ioctl`, `kvm_vcpu_ioctl`); `x86.c` `record_steal_time` already guards a foreign mm.
+
+**Time lost:** ~1 hour (design, before any code).
+
+---
+
+## 318. A dilated Firecracker restore that resumes on load runs at x1 until the factor lands
+
+**Symptom:** A fork or resume of a dilated k7-fc VM would come up with its clocks at wall rate for the first instructions, then switch slope. Each child's clock would carry a different, unmeasured stretch of x1 time.
+
+**Root cause:** Firecracker's vmstate holds guest-unit TSC, kvmclock and LAPIC state, but not the factor, which is k7d's property of the VM fd. `LoadSnapshot { resume_vm: true }` runs vCPUs before k7d can reach the new VM, and the factor can only change while every vCPU is paused.
+
+**Fix:** k7d records the factor next to each point (`dilation-{n}`) and in `suspend.json`. A load at factor ≠ 1 uses `resume_vm: false`, sets the factor through the child's VM fd, then resumes. A fresh boot has no hook before the first vCPU entry, so a VM created with a factor boots at x1 and is dilated right after `InstanceStart`.
+
+**Reference:** Firecracker `LoadSnapshot` API (`resume_vm`, `clock_realtime`).
+
+**Time lost:** ~20 minutes.
+
+---
+
+## 319. A content-identical rsync still rolls mtimes back, so a shared node keeps another tree's `k7d`
+
+**Symptom:** A `make remote-check` on a node shared with another worker failed in `test_fc_pod` with an error string, `KVM_VM_DILATION_FOREIGN_WARP`, that exists only in that worker's branch. The rest of that run's daemon-backed results were from the same foreign binary. Touching every source file on the node by hand and rerunning still left `cargo build --release` reporting the foreign binary as fresh.
+
+**Root cause:** #64's fix bumps the mtime of each file rsync lists as transferred, with `--checksum` deciding what changed. But `-a` includes `-t`, and rsync then also resets the mtime of a file whose *content already matches*, without listing it. The sequence was: worker A synced its tree and built release `k7d`; A synced a tree with our content and built only debug; our sync found those files identical, set them back to our older local mtimes, and touched nothing. Every source was now older than A's release artifact, and the hand touch was undone the same way by the next sync.
+
+**Fix:** `utils/rsync-to-node.sh` passes `--no-times`. A changed file is written with the current time, and a matching file keeps the node's mtime, so a source can no longer move behind an artifact. A node already in that state needs one `touch` of `crates/`; after that, syncs keep it.
+
+**Reference:** none (rsync `-t` semantics).
+
+**Time lost:** ~1.5 hours, one discarded full AMD run.
+
+---
+
+## 320. A jailed Firecracker's pid outlives it: the jailer is its parent only until `clone` returns
+
+**Symptom:** None observed. A privilege-separation review of FC time dilation found it. The node broker recorded each jail's Firecracker pid at `fc.spawn`, and later used that pid for:
+- the VM-fd copy (`fc.vm_fd`);
+- `SIGKILL` (`fc.kill`);
+- liveness (`is_live`);
+- the successor's pidfd (`fc.list`).
+
+`is_live` even explained why the pid was safe: "the jailed process is this process's child and stays unreaped".
+
+**Root cause:** That was never true. With `--new-pid-ns` the jailer `clone`s Firecracker and exits, so Firecracker is reparented to init. If it dies before `fc.kill`, init reaps it at once and its pid can be reused. The new holder can be another jail's Firecracker, which also holds exactly one VM fd. In that case:
+- `fc.vm_fd` would have copied the other VM's fd under this `vm_id`;
+- `fc.kill` would have `SIGKILL`ed whatever process held the pid.
+
+Opening a pidfd at the start of each call closes only the race inside that call, not the window since spawn.
+
+**Fix:**
+- The node broker's `Jail` keeps the pidfd opened as the jailer returns (a dup of the one `fc.spawn` already hands the VM broker). The un-split `Jail::Local` opens its own.
+- `take_vm_fd(pidfd, pid)` reads `/proc/<pid>/fd` only to find the descriptor number, and always copies through the pidfd, so a dead VMM gives `ESRCH`.
+- `fc.kill` signals with `pidfd_send_signal` and waits by polling the pidfd. `is_live`, `alive()` and `fc.list` also use the stored pidfd.
+- `test_fc_vm_fd_of_a_dead_vmm_is_esrch_not_another_process_fd` points a reaped child's pidfd at a live process holding a VM fd.
+
+The same review moved `pidfd_getfd` out of `DAEMON_SYSCALLS`, which is also the spawner's and every helper's list, into the un-split daemon and the node broker only.
+
+**Reference:** Firecracker jailer `--new-pid-ns` (the jailer exits after `clone`); `pidfd_getfd(2)`.
+
+**Time lost:** ~30 minutes; no run was affected.
+
+---
+
+## 321. Every `k7-fc` guest console had always gone to `/dev/null`
+
+**Symptom:** Planning the OKD boot on `k7-fc` needed one fact from the console: whether Firecracker exited because the guest rebooted (`reboot: Restarting system`) or because it crashed. `FcVm::serial_output`, documented as "console text", never had a kernel line in it, only Firecracker's own log lines.
+
+**Root cause:** Firecracker writes the guest's serial port to its **stdout**, unless `PUT /serial` names a file. `fc::spawn` gave the jailer `stdout(Stdio::Null)` and sent only stderr to the in-jail `stderr.log` (CHALLENGES #214). Nothing failed. Every FC guest's console was simply discarded, and no FC test had asserted on a console line.
+
+**Fix:** The jailer's stdout is a dup of the same `stderr.log` descriptor, so the console and Firecracker's log share one file. `test_fc_pci_boot.rs` asserts the kernel banner, and asserts the reboot line after the VMM exits.
+
+**Reference:** Firecracker `CHANGELOG.md` v1.14 (`PUT /serial`: "Not configuring it means Firecracker will continue to print serial output to stdout").
+
+**Time lost:** ~15 minutes, found by reading before any run.
+
+---
+
+## 322. Unpacking a guest's kernel on the host: zstd windows, a size trailer, and a decompression bomb
+
+**Symptom:** Firecracker boots only an ELF `vmlinux`, so `fc::kernel` unpacks a bzImage's payload on the host. The first decoder, pure-Rust `ruzstd`, refused Ubuntu's frame (`WindowSizeTooBig`: 128 MiB declared, 100 MiB cap). After the window was patched in the header, `make remote-check` failed in `cargo deny` on RUSTSEC-2026-0344, a decompression bomb in `ruzstd`. The fixed release (0.9.1) needs Rust 1.87, and this repo pins 1.85. On libzstd the same kernel then failed with `Unknown frame descriptor`.
+
+**Root cause:** The x86 build pipes `vmlinux.bin` into `zstd -22 --ultra` (`cmd_zstd22_with_size`). With no known input size, zstd declares the level's 2^27 window, then the build appends the 4-byte unpacked size after the frame. That trailer is inside `payload_length`, and a multi-frame streaming decoder reads it as a second frame. The advisory matters here: in disk boot (`bls::DiskBoot`) the kernel comes off the guest's own disk, so the host decodes bytes the guest wrote.
+
+**Fix:** Decode zstd with libzstd (the `zstd` crate), `single_frame()`, and `window_log_max(27)`, which bounds the window it allocates. Both codecs read through `take(512 MiB + 1)` and fail past it, so a gzip bomb is refused too. SCOS 10.0.20251103-0 and Ubuntu 6.8.0-71 unpack byte-identically to zlib and python-zstandard.
+
+**Reference:** Linux `scripts/Makefile.lib` (`cmd_zstd22_with_size`), RFC 8878 §3.1.1.1.2 (window descriptor), RUSTSEC-2026-0344.
+
+**Time lost:** ~45 minutes, plus one `make remote-check` cycle.
+
+---
+
+## 323. The loopback XFS image only grows, until the kubelet taints the node with disk-pressure
+
+**Symptom:** Halfway through a `make remote-check` on an AMD node, `test_pod_confinement` failed with both pods `Pending` and `Node: <none>`. Earlier in the same suite, a 21 GiB keyframe dump that had taken 57 s took 26 minutes, stuck in `balance_dirty_pages` at about 8 MB/s. The node carried `node.kubernetes.io/disk-pressure:NoSchedule`, and kubelet was evicting longhorn and openebs pods.
+
+**Root cause:** `/var/lib/k7d/disks` (snapshot trees, FC jails, volume images) is an XFS inside the sparse file `/var/lib/k7d/disks.img` on the root ext4, mounted `loop,nofail`. Without `discard`, blocks XFS frees are never punched out of the image. The file had grown to 256 GB while the XFS used 135 GB, and root reached 92 %. Allocating new extents in that nearly full, fragmented file is what made the dumps crawl. The weekly `fstrim.timer` cannot keep up with a test day that writes and deletes tens of GiB per tree test.
+
+**Fix:** `packaging/k7d-mount-disks.sh` mounts with `discard` and adds it to an existing fstab line. XFS ignores `discard` on remount, so a node mounted without it gets an `fstrim` on every k7d start (`ExecStartPre`). On the node, one `fstrim` returned 159 GiB in a second, and the taint cleared on the kubelet's next pressure check.
+
+**Reference:** `xfs(5)` (`discard`), `losetup(8)` (loop devices pass discard on as hole punches).
+
+**Time lost:** ~40 minutes, plus two test failures that looked like flakes.
+
+---
+
+## 324. A foreign vCPU ioctl can block the daemon behind a running guest
+
+**Symptom:** Design trap, caught before it shipped. The first plan for warping a Firecracker VM from k7d (whose `mm` is not the VMM's) was to exempt `KVM_{GET,SET}_DEVICE_ATTR`, `KVM_KVMCLOCK_CTRL` and `KVM_SET_MSRS` on vCPU fds from KVM's `kvm->mm != current->mm` check, and call them on fds taken with `pidfd_getfd`.
+
+**Root cause:** `kvm_vcpu_ioctl` takes `vcpu->mutex` with `mutex_lock_killable`, and a vCPU thread holds that mutex for the whole of `KVM_RUN`. If Firecracker resumed a vCPU between our pause and our ioctl, the daemon would sleep until that guest next exits. Exempting `KVM_SET_MSRS` also lets a foreign caller write any MSR in the list. The native warp needs it only to rewrite `IA32_TSC_DEADLINE` with the value it just read back (#261, #264), and between that read and the write is a race window.
+
+**Fix:** The carried patch routes the few exempt vCPU ioctls (device attrs, `KVM_GET_TSC_KHZ`, `KVM_KVMCLOCK_CTRL`) through `kvm_vcpu_ioctl_foreign`. That function takes the mutex with `mutex_trylock` and returns `-EBUSY`, so a vCPU that is not paused fails loudly instead of blocking. The deadline re-arm is a write-only vCPU attribute (`KVM_VCPU_DILATION_REARM_DEADLINE`) that reads and rewrites the MSR in the kernel under one lock. `KVM_SET_MSRS` stays refused. Same-mm callers never reach either path.
+
+**Reference:** Linux `virt/kvm/kvm_main.c` (`kvm_vcpu_ioctl`), `arch/x86/kvm/lapic.c` (`kvm_set_lapic_tscdeadline_msr`).
+
+**Time lost:** ~45 minutes.
+
+---
+
+## 325. One `SCM_RIGHTS` datagram cannot carry a VM's vCPU fds
+
+**Symptom:** Design trap. Warping a Firecracker VM needs its VM fd and every vCPU fd. The node broker's fd replies carry at most `FDS_MAX` (8) descriptors, so a VM with 8 or more vCPUs would not fit, and the reply would be truncated (`MSG_CTRUNC`).
+
+**Root cause:** `FDS_MAX` sizes the receive control buffer. Raising it grows every reply, and any fixed ceiling is still a vCPU count that breaks.
+
+**Fix:** A separate `fc.vcpu_fds { vm_id, first, count }` verb with `count <= FDS_MAX`. `broker::client::fc_vcpu_fds` pages through it, and the VM fd stays on `fc.vm_fd`. Each fd is re-checked against `anon_inode:kvm-vcpu:N` after `pidfd_getfd`, so a recycled descriptor number fails instead of being mistaken for a vCPU fd.
+
+**Reference:** none.
+
+**Time lost:** ~20 minutes.
+
+---
+
+## 326. Probing the patch with a throwaway VM costs more than the warp
+
+**Symptom:** Design trap. The dilation path checks that the loaded KVM modules carry the foreign-mm exemption by creating a throwaway VM and asking it. Reusing that probe in front of an in-place warp would add a `KVM_CREATE_VM` to a ~1 ms operation.
+
+**Root cause:** `KVM_CREATE_VM` allocates the MMU, the irqchip state and the debugfs entries, which costs milliseconds.
+
+**Fix:** The warp asks the VM it is about to move: `KVM_GET_DEVICE_ATTR(KVM_VM_DILATION_FOREIGN_WARP)` on the fd taken from Firecracker. On stock modules that ioctl fails with `EIO` (the mm check), and the error names `utils/kvm-dilation/install.sh`. The throwaway-VM probe (`host_supports_foreign_warp`) is kept for tests only.
+
+**Reference:** none.
+
+**Time lost:** ~15 minutes.
+
+---
+
+## 327. A dilated Firecracker restore came back 7× instead of 8×
+
+**Symptom:** A ×8 Firecracker VM was snapshotted, left on disk for 5 s and loaded with the wall clock. Its guest clock advanced 7.0× across the whole interval, not 8×. Once loaded, it ran at exactly 8.00×. That pointed at the rest rather than the rate.
+
+**Root cause:** The at-rest gap was measured from the export metadata's `captured_unix_ms`, which `FcVm::export_point` stamped with `now()`. The Full dump of guest RAM had taken 0.8 s, so the stamp came 0.8 s after the vmstate was captured. Firecracker's `clock_realtime` counts from the real capture, so that 0.8 s was added once rather than 8 times.
+
+**Fix:** Every point records its capture time just before `PUT /snapshot/create`, and the export writes that time instead of `now()`. A point recovered after a restart uses its vmstate's mtime. The restore now measures 8.00×, inside `test_dilation.rs`'s 10% bound.
+
+**Reference:** Firecracker `LoadSnapshot` (`clock_realtime`).
+
+**Time lost:** ~30 minutes.
+
+---
+
+## 328. A vCPU fd copy that passes the ioctl gate can still map `kvm_run`
+
+**Symptom:** None observed. A privilege-separation review of the in-place warp found it. The carried patch let a process outside the VM's mm call five vCPU ioctls (#324), and the broker handed the VM broker copies of Firecracker's vCPU fds (`fc.vcpu_fds`) so it could make those calls. The review asked what else such a copy can do.
+
+**Root cause:** KVM checks `vcpu->kvm->mm != current->mm` in `kvm_vcpu_ioctl` only. `kvm_vcpu_mmap` and `kvm_vcpu_fault` have no mm check. Any holder of the fd can map the vCPU's `kvm_run`, its PIO data page and the coalesced-MMIO ring read-write. Those are the exit data Firecracker reads after `KVM_RUN` returns, so the VM broker could have forged MMIO and PIO exits into a VMM it is meant only to time-shift. The ioctl gate looked like the whole boundary, but the file has a second entry point.
+
+**Fix:** The patch refuses `mmap` on a vCPU fd with `-EIO` unless the caller owns the VM's mm. The VMM's own mappings, made by its own mm, are unaffected, and the vCPU fd is the only KVM fd with `mmap` (`kvm_vm_fops` has none on 6.8). `KVM_VM_DILATION_FOREIGN_WARP` now reads 2, and k7d refuses to warp unless it does, so a module built before the guard is loudly refused instead of quietly trusted. The other option was to keep the vCPU fds in the root broker behind a warp verb, which would have meant a new protocol, so we chose the five-line kernel guard. `test_fc_vcpu_fd_copy_cannot_be_mapped` takes a copy the way the broker does and checks that a read-only and a read-write mapping both fail with `EIO`, and that the warp still works. `take_vcpu_fds` copies through the jail's spawn-time pidfd, as `take_vm_fd` does (#320).
+
+**Reference:** Linux `virt/kvm/kvm_main.c` (`kvm_vcpu_mmap`, `kvm_vcpu_fault`, `kvm_vcpu_ioctl`).
+
+**Time lost:** ~30 minutes; no run was affected.
+
+---
+
+## 329. The installed OKD node printed one heartbeat and then went quiet
+
+**Symptom:** On Intel, `test_fc_okd_sno` and `test_okd_sno` reached a Ready node with running pods on disk-boot-3, then `assert_alive` failed with `had 1`: one `K7D-HEARTBEAT` on the whole console, and no second line within 60 s (Firecracker) or 30 s (native). The same five runs failed that way. AMD passed the same tests. The serial tail at the panic was still moving — systemd `[ OK ] Started crio-…` lines — so the UART was being drained and PID 1 could still write the console. The guest was not wedged, and waiting longer would not have produced a line that had stopped.
+
+**Root cause:** The heartbeat unit's stdout was the tty (`StandardOutput=tty`, `TTYPath=/dev/ttyS0`). `console=ttyS0` makes systemd-getty-generator start `serial-getty@ttyS0`, and agetty `vhangup()`s that tty (CHALLENGES #306). The live Ignition masks getty, but the installed boot takes its units from the probe MachineConfig. bootkube could not create `99-master-k7d-probe` until late in the live install (`the server could not find the requested resource`, then Created). disk-boot-3 is the rebased ostree (`firstboot=false`). Getty won that boot: the shell printed once, then its fd was dead or the process was gone, while PID 1 kept opening `/dev/console` for status lines. Both VMMs showed the same single line, so it was not a capture buffer.
+
+**Fix:** The heartbeat shell ignores SIGHUP, reopens `/dev/ttyS0` for every line, and the unit restarts if it dies before `trap` runs. It no longer holds the tty as stdout. OKD kargs also carry `systemd.mask=serial-getty@ttyS0.service`, which the installer appends into the installed BLS entry, so the mask does not depend on that MachineConfig having been rendered. The trap is `trap "" HUP`: ExecStart wraps the script in single quotes, and `trap ''` closed them, so that first unit never started (`had 0` on the preflight).
+
+**Reference:** `agetty(8)` (`vhangup(2)`), systemd `systemd.mask=`.
+
+**Time lost:** ~1 hour reading the five Intel consoles. The runs themselves were the CI repeats.
+
+---
+
+## 330. MultiKueue v0.19.2 stays disconnected when JobSet is not installed
+
+**Symptom:** `MultiKueueCluster` `Active=False` with `ClientConnectionFailed` and `no matches for kind "JobSet" in version "jobset.x-k8s.io/v1alpha2"`. The worker API at `https://10.200.0.5:6443` answered, and the manager's own controller was Ready.
+
+**Root cause:** The pinned manifests enable `jobset.x-k8s.io/jobset` (and several other CRDs) in `kueue-manager-config`. The local controller tolerates the missing CRDs. The remote client MultiKueue builds for that same integration list does not: a missing REST mapping fails the connection.
+
+**Fix:** Before creating the `MultiKueueCluster`, rewrite the manager config's `integrations.frameworks` to `batch/job` only and restart the controller. The storm is batch Jobs.
+
+**Reference:** Kueue v0.19.2 `manifests.yaml` (`kueue-manager-config`).
+
+**Time lost:** ~20 minutes.
+
+---
+
+## 331. The large precopy fill asserts a size the GiB loop never wrote
+
+**Symptom:** `test_cluster_tree_root_keyframe_precopy_large` panicked with `pass 0 did not carry the touched RAM`. A 21504 MiB member (half of MemAvailable, rounded down to a GiB, on a node that already held a 16 GiB VM) filled "16128 MiB" and precopied 16068 MiB.
+
+**Root cause:** `fill_mb` is `big_mb * 3 / 4`. The fill loop writes only whole GiB (`fill_mb / 1024`), so 16128 MiB became 15 GiB of zeroes plus a 64 MiB urandom file. The assertion compares precopy against the unrounded `fill_mb`. Guest overhead covered that gap on a larger member and missed it by ~60 MiB here. The precopy itself had the pages the loop wrote.
+
+**Fix:** Write the leftover `fill_mb % 1024` MiB in one more `dd` before the cut.
+
+**Reference:** none.
+
+**Time lost:** ~45 minutes (the suite aborted on this binary).
+
+---
+
+## 331. Cluster Mesh on one bridge routes natively; a per-cluster native CIDR would SNAT it
+
+**Symptom:** Spec 48a inc4 leaves the cross-cluster datapath open: six Ubuntu nodes share one L2 bridge, Cilium is in native routing, and remote pod CIDRs have to be reachable without turning `l2NeighDiscovery` back on (CHALLENGES #117).
+
+**Root cause:** `autoDirectNodeRoutes` is not local-cluster-only. Cilium 1.16 `linuxNodeHandler.NodeAdd` installs `podCIDR via nodeIP` for every non-local node it learns, including nodes the agent reads from the other cluster's etcd, and it does that only when encapsulation is off. The next hop is the remote node's `10.200.0.x` address. That MAC is on the bridge. `l2NeighDiscovery` stores the remote *lxc* MAC, which is not, so it stays disabled. The other trap is `ipv4NativeRoutingCIDR`: Cilium masquerades destinations outside it. Set to one cluster's pod CIDR, the other cluster's pods are SNATed and the mesh identity is gone. `10.0.0.0/8` would also cover the node subnet and the host's own k3s ranges. A third trap is the chart default `kvstoremesh.enabled=true`: the agent secret then points at `https://clustermesh-apiserver.kube-system.svc:2379`. The agent is hostNetwork and `dnsPolicy` is empty, so that name never resolves. `cilium-dbg status` stays `clusterb: not-ready` with `last: never` and zero reconnections.
+
+**Fix:** Stay in native routing. Both installs use `ipv4NativeRoutingCIDR=10.244.0.0/14` (covers `10.244/16` and `10.246/16`, and the two service CIDRs, and not `10.200.0.0/24`). `autoDirectNodeRoutes=true`. `clustermesh.apiserver.kvstoremesh.enabled=false`, so the agent dials `https://{peer}.mesh.cilium.io:{NodePort}` and the chart's hostAliases map that name onto the peer node IPs. The proving test asserts `{podCIDR} via {nodeIP}` on each cluster's server after the mesh reports the peer ready. Host overlay routes stay for the harness; the guest datapath does not use them for the remote pods. Tunnel mode was not used. The two clustermesh NodePorts differ (32379 and 32380) because kube-proxy replacement steals a NodePort that exists locally even when the packet is addressed at the other cluster's node (Cilium #24692).
+
+**Reference:** Cilium v1.16.10 `pkg/datapath/linux/node.go` (`NodeAdd`, `updateDirectRoutes`); Cilium v1.16 Cluster Mesh docs (native-routing CIDR must cover every cluster's pod CIDR).
+
+**Time lost:** ~1 hour reading the chart and the datapath before the test, rather than discovering it as a black hole.
+
+---
+
+## 332. An `ETH_P_ARP` packet socket on a bridge port sees no ARP at all
+
+**Symptom:** `test_native_post_fork_announces_ipv4` listened on the guest's TAP for the gratuitous ARP `post_fork` sends. Nothing arrived. The guest's `post_fork` reported `garp: ["eth0"]`. A `ping` to the gateway was not seen either, yet the guest's neighbour entry for the gateway was `REACHABLE` and the TAP's RX counter had moved. The first attempt also failed with "no interface": the TAP is in the network's own namespace (`k7-br-<name>`), not the host's.
+
+**Root cause:** `__netif_receive_skb_core` delivers a frame to the `ETH_P_ALL` taps (`ptype_all`), then runs the device's `rx_handler`. On a bridge port that is `br_handle_frame`, which takes the frame and returns `RX_HANDLER_CONSUMED`. Protocol-specific packet sockets (`ptype_base`, such as `socket(AF_PACKET, SOCK_RAW, htons(ETH_P_ARP))`) come after that, so on a port they never see anything. `tcpdump` works on the same TAP because it opens `ETH_P_ALL`.
+
+**Fix:** The listener opens `ETH_P_ALL`, filters on ethertype `0x0806` in userspace, and is created on a thread that `setns`'d into `tap.netns_path()`. The ARP trick itself worked from the start. Setting `arp_notify=1` and then `SIOCSIFHWADDR` with the interface's own MAC raises `NETDEV_CHANGEADDR`, and `inetdev_send_gratuitous_arp` sends an ARP request with sender = target = each address. The minimal guest has no `CONFIG_PACKET`, so this is how it can announce at all.
+
+**Reference:** Linux 6.12 `net/core/dev.c` (`__netif_receive_skb_core`), `net/bridge/br_input.c`, `net/ipv4/devinet.c` (`inetdev_event`).
+
+**Time lost:** ~30 minutes.
+
+---
+
+## 333. A native sandbox create dies with `pipe error: Operation not permitted`
+
+**Symptom:** `test_agent_sandbox_k7` never reached Ready. The pod was `CrashLoopBackOff` with `k7d create_vm: build VM: pipe error: Operation not permitted (os error 1)`. The same suite's Firecracker arm passed. `/run/k7d/agent-tokens` was `drwx------ root root`.
+
+**Root cause:** Turning the agent token on in `Vm::build` writes that directory mode `0700`. The test suite runs as root, so the first native boot leaves the directory owned by root. The daemon's VM broker is uid `k7d` and has an empty capability set. `chmod` of a directory it does not own returns EPERM, and that error was wrapped as `VmError::Pipe`. Seccomp was not the blocker: a denied syscall would have killed the process.
+
+**Fix:** When the writer is root, hand the directory and the token file to user `k7d` before returning. The broker never calls `chown` (that syscall is not in its filter). The node broker does the same hand-off when it gives `/run/k7d` to the broker. The build error now names the token file instead of a pipe.
+
+**Reference:** none.
+
+**Time lost:** ~40 minutes, most of it waiting for the suite to print the captured panic.
+
+---
+
+## 334. A published Firecracker snapshot still named its staging directory
+
+**Symptom:** `fork_vm` and `sandbox_rollback` of a Firecracker sandbox snapshot failed with `firecracker staging …/.staging-<pid>-snap-…/disk-scratch.ext4: open: No such file or directory`. The snapshot had just been listed back after a daemon restart, so the record itself had survived. Native snapshots of the same shape forked and rolled back.
+
+**Root cause:** `FcVm::export_point` writes `fc.json` with the absolute host path of each writable drive, and that path is the directory it was handed. `sandbox_snapshot` exports into a `.staging-*` directory and `SnapshotStore::publish` then renames it to `snap-<id>`. The rename does not rewrite the JSON, so a later `load_exported` opens disks at the path that no longer exists. Read-only drives are the original images and are not affected.
+
+**Fix:** After export, rewrite writable drive paths in `fc.json` from the staging directory to the path `publish` will rename it to, and fsync the file before the rename.
+
+**Reference:** none.
+
+**Time lost:** ~20 minutes (the failure is one line, and only shows up once the staging directory is gone).
+
+---
+
+## 335. `sandbox_pause` could not list the pod, and kubectl printed nothing
+
+**Symptom:** `sandbox_pause` on a Ready pod refused with `cannot list pods to check probes for uid …:` and an empty reason. The same `kubectl get pods -A` from a shell on the node listed the pod. The HTTP-liveness refusal and the five-minute Ready drop never ran.
+
+**Root cause:** The control server runs in the VM broker, whose seccomp filter has no `execve`. `std::process::Command::new("kubectl")` forks, the child is killed with SIGSYS before `execve`, and the parent sees a failed status with empty stderr. `spawner::only_spawner_execs` exists to forbid that call; this one was new and the unit test had not been run yet.
+
+**Fix:** List pods through `spawner::command("kubectl")`, the one process allowed to exec. When stderr is empty, the error includes the wait status so a signal is visible.
+
+**Reference:** none (`crates/k7d/src/spawner.rs`).
+
+**Time lost:** ~15 minutes (one pause-test run, and the empty stderr looked like a kubeconfig problem).
+
+---
+
+## 336. Fresh `k7d` exits on `KVM_GET_SUPPORTED_CPUID` with ENOMEM
+
+**Symptom:** After `make check` installed the workspace `k7d`, the daemon restart-looped and the control socket never accepted. Journal: `k7d: cpu profile: KVM_GET_SUPPORTED_CPUID: Cannot allocate memory (os error 12)`. The host had ~57 GiB free. The same line appeared on AMD and Intel. A direct ioctl with `nent=80` succeeded (59 leaves on AMD, 52 on Intel).
+
+**Root cause:** `cpu_profile::collect` called `get_supported_cpuid(256)`. `kvm-ioctls` 0.19 returns `ENOMEM` when the count is above `KVM_MAX_CPUID_ENTRIES`, and kvm-bindings 0.10 fam-wrappers sets that cap to 80. The ioctl is never issued. `vm` and `fork` already pass the constant. The binary that had been running on the node was older and did not take this path at startup, so the failure showed up only once the suite installed a fresh build.
+
+**Fix:** Pass `kvm_bindings::KVM_MAX_CPUID_ENTRIES`.
+
+**Reference:** none (`kvm-ioctls` `get_cpuid`).
+
+**Time lost:** ~30 minutes.
+
+---
+
+## 337. Linux 6.12.120 drops the source agent after a native fork
+
+**Symptom:** `test_fork_creates_independent_copy` panicked with `should reconnect to source: Agent(Timeout)`. On AMD-0 the same test passed 5/5 on the 6.12.10 guest and failed 5/5 on 6.12.120, initramfs and host otherwise unchanged. The failure is the source VM after `fork`, not the child. Warm-fork latency tests in the same binary still passed. Intel failed the full `test_fork` binary twice on 6.12.120; one filtered rerun of that single test passed there.
+
+**Root cause:** Not isolated past the guest kernel. 6.12.120 is the only input that changed between the passing and failing AMD runs. The fork pauses the source, and the test reconnects because that pause disrupts vsock. On 6.12.120 the source agent does not accept the new connection within 30s.
+
+**Fix:** 0.11.0 keeps guest kernel 6.12.10. 6.12.120 is deferred to 0.11.1.
+
+**Reference:** none.
+
+**Time lost:** ~40 minutes (suite failure, then a five-and-five kernel swap on the same host).
+
+---
+
+## 338. `test_kvm_long_mode_io` SetSregs EINVAL
+
+**Symptom:** `vm::tests::test_kvm_long_mode_io` panicked at `setup_sregs` with `SetSregs(Error(22))` on the AMD host (`6.8.0-151-generic`, `kvm_amd` nested=1). The same `setup_sregs` succeeds on the boot path. 324 other lib tests passed in the same run.
+
+**Root cause:** The unit test called `KVM_SET_SREGS` with `EFER.LME` set before `KVM_SET_CPUID2`. This kernel refuses long-mode sregs unless CPUID already advertises LM. The boot path sets the supported CPUID first; the test did not.
+
+**Fix:** The test sets `get_supported_cpuid` on the vCPU before `setup_sregs`, matching the boot path.
+
+**Reference:** none (`crates/k7d/src/vm/mod.rs`).
+
+**Time lost:** ~25 minutes (one full lib run, then an isolated rerun that failed the same way).
+
+---
+
+## 339. restricted-v2 cannot create the docker CLI symlink
+
+**Symptom:** On the public v0.10.0 tarball, a `k7-fc` pod with `k7d.katakate.org/docker=true` stays in `RunContainerError`. The container log is `mkdir: can't create directory '/usr/local/lib/docker': Permission denied`. The pod never becomes Ready, so no SCC is recorded.
+
+**Root cause:** The agent injects the docker CLI symlink with `runc exec` and no `--user`. The exec inherits the container uid. `restricted-v2` assigns a random non-root uid, which cannot mkdir under `/usr/local`.
+
+**Fix:** `runc exec --user 0:0`, and `chmod 0666` the guest docker socket so that uid can still talk to dockerd.
+
+**Reference:** none (`crates/agent/src/service.rs`).
+
+**Time lost:** ~40 minutes (the container never reached Ready, so the first failure looked like admission).
+
+---
+
+## 340. `systemctl restart k7d` fails `233/RUNTIME_DIRECTORY` on SELinux
+
+**Symptom:** After `install.sh --with-crio` on single-node OKD (SCOS, SELinux enforcing), `systemctl restart k7d` exits `233/RUNTIME_DIRECTORY`. The audit log is `init_t` `setattr` denied on `/run/k7d/cpu_profile.json` (`var_run_t`, `tclass=file`). `chown` of `/run/k7d` back to `root:root` lets the same unit start. Ubuntu CI never showed this.
+
+**Root cause:** The unit sets `RuntimeDirectory=k7d`. The daemon then chowns `/run/k7d` to uid `k7d` so the VM broker can bind the socket. On the next restart systemd tries to chown that directory back to root and touches the files left in it. Directory setattr is allowed; setattr on the file is not, and the unit fails before `ExecStart`. `install.sh` restarts k7d before it writes the CRI-O drop-in, so a failed restart also skips `50-k7.conf`.
+
+**Fix:** Drop `RuntimeDirectory=`, `RuntimeDirectoryMode=`, and `RuntimeDirectoryPreserve=` from `packaging/k7d.service.in`. The daemon already creates and chowns `/run/k7d`. The packaging test asserts those keys are absent.
+
+**Reference:** none (`packaging/k7d.service.in`, `crates/k7d/src/broker/node.rs`).
+
+**Time lost:** ~1 hour (the first restart after a fresh install succeeded, because `cpu_profile.json` did not exist yet).
+
+---
+
+## 341. An empty `k7d-mount-disks` is a successful script, then `203/EXEC`
+
+**Symptom:** `k7d.service` fails `203/EXEC` (`Exec format error`). `/usr/local/libexec/k7d-mount-disks` is 0 bytes. A fresh extract of the same tarball is 3732 bytes. The OKD qemu, started with `setsid`, also disappears within about a minute.
+
+**Root cause:** The host timer `k7-vmm-reaper` SIGKILLs any qemu whose parent is init. The proof disk is opened `cache=unsafe`, so that kill truncated a guest file. `bash` treats an empty file as a successful script, which hides the missing shebang; systemd then reports the format error and hits the start limit.
+
+**Fix:** `install.sh` refuses an empty `k7d-mount-disks`. The CRI-O test starts qemu under a `nohup` shell so the reaper does not see a reparented qemu. Power the guest off instead of killing it.
+
+**Reference:** none (`packaging/install.sh`, `crates/k7d/tests/test_crio_docker_okd.rs`).
+
+**Time lost:** ~45 minutes (the zero-byte file kept its old mtime, so it looked like the extract had installed it).
+
+---
+
+## 342. Docker bridge ping dies, then the short name does not resolve
+
+**Symptom:** On `main`, a `k7-fc` pod admitted as `restricted-v2` starts dockerd (parent pid 1) and `docker run` of ten `alpine:3.20` containers reports them `running`. `docker exec c1 ping c2` returns `ping: bad address 'c2'`. Ping of `c2`'s IP (`172.18.0.3`) is 100% loss. `iptables -S` shows `FORWARD` policy DROP and ACCEPT rules for `docker0` only. Inserting `-i br-… -o br-… -j ACCEPT` makes the IP ping work. Rewriting the container resolv.conf to `nameserver 127.0.0.11` and `options ndots:0` makes the name ping work. No guest kernel option was missing (`CONFIG_BRIDGE`, `CONFIG_VETH`, `CONFIG_BRIDGE_NETFILTER`, and the iptables/nft set are already `=y`).
+
+**Root cause:** Two separate Docker 27 behaviours on this guest. The daemon does not install per-bridge FORWARD rules when ICC is enabled; it relies on `net.bridge.bridge-nf-call-iptables=0`. The guest kernel builds bridge netfilter in, so that sysctl defaults to 1 and the DROP policy blackholes the ping. Separately, the shim's cluster `resolv.conf` (`ndots:5` plus the pod search list) is copied into every container. Alpine's musl looks up `c2.<namespace>.svc…` at the upstream resolver, which never answers on this pod network, and reports a bad address before the short name is queried.
+
+**Fix:** Before each dockerd spawn, set `bridge-nf-call-iptables`, `bridge-nf-call-ip6tables`, and `bridge-nf-call-arptables` to 0. Pass `--dns-opt ndots:0` so the short name is the first query. The guest kernel config is unchanged.
+
+**Reference:** moby PR 48511 (only load `br_netfilter` when ICC is off; a built-in `CONFIG_BRIDGE_NETFILTER` keeps the sysctl at 1 anyway).
+
+**Time lost:** ~2 hours (the containers were Running, so it looked like DNS alone).
+
+---
+
+## 343. CRI-O sandbox Kill leaves the Firecracker VM running
+
+**Symptom:** `oc delete` of a `k7-fc` pod returns, and ninety seconds later the host still has `firecracker --id vm-…` (parent pid 1) and `scratch-*-docker.img`. The k7d journal shows `create_vm` and never `stopped`. CRI-O logged `Kill: id=<sandbox> signal=15`, `Stopped pod sandbox` about 200 ms later, then `Removed pod sandbox`. It never logged `Shutdown` or `Delete` for that sandbox id.
+
+**Root cause:** The shim stops the daemon VM from `Delete` and `Shutdown`. CRI-O's vm runtime does not call either. `Kill` of the sandbox only marks the containers exited and closes stdio. The VM is the daemon's child, so tearing down the shim's cgroup cannot reap it, and the graph disk stays because `ScratchDisk`'s `Drop` never runs.
+
+**Fix:** Sandbox `Kill` takes `vm_id` and calls `stop_vm`. A later `Delete` sees an empty `vm_id` and does not stop twice.
+
+**Reference:** none (`crates/shim/src/task.rs`).
+
+**Time lost:** ~40 minutes (the functional asserts had already passed).
+
+---
+
+## 344. Kathará 3.8.4 has no console script and crashes on an OpenShift uid
+
+**Symptom:** `pip install kathara==3.8.4` prints `Successfully installed kathara-3.8.4`, `/tmp/.local/bin` has no `kathara`, and `python kathara.py` dies with `KeyError: 'getpwuid(): uid not found: 1000740000'`. The pod was admitted as `restricted-v2`.
+
+**Root cause:** That wheel ships `kathara.py` and no `entry_points.txt`, so pip does not install a command. On Linux the package calls `pwd.getpwuid` while importing `Setting`. `restricted-v2` assigns a uid that is not in the image's `/etc/passwd`, and the container cannot write that file.
+
+**Fix:** The test writes a `/tmp/.local/bin/kathara` wrapper that substitutes a passwd entry for an unknown uid and then runs `kathara.py`. No guest kernel change. The pod stays `restricted-v2`.
+
+**Reference:** none (`crates/k7d/tests/test_crio_docker_okd.rs`).
+
+**Time lost:** ~30 minutes.
+
+---
+
+## 345. Kathará's network plugin cannot enable without `/dev/net/tun`
+
+**Symptom:** `kathara lstart` installs `kathara/katharanp_vde` and then fails: `error gathering device information while adding custom device "/dev/net/tun": no such file or directory`. The lab never starts. `CONFIG_BRIDGE` and `CONFIG_VETH` were already `=y`.
+
+**Root cause:** `guest/kernel/config-minimal` did not set `CONFIG_TUN`. The guest has no TUN device node, and the plugin's enable path opens that node.
+
+**Fix:** `CONFIG_TUN=y` in `guest/kernel/config-minimal`. devtmpfs creates `/dev/net/tun`. No other guest kernel option changed.
+
+**Reference:** none (`guest/kernel/config-minimal`).
+
+**Time lost:** ~20 minutes (the plugin install itself succeeded).
+
+---
+
+## 346. Kathará's plugin mount looks for `/var/run/docker`
+
+**Symptom:** After `CONFIG_TUN=y`, `kathara lstart` installs `kathara/katharanp_vde` and fails to enable it: `open /var/run/docker: no such file or directory`. Creating that directory moved the failure to `open /var/run/docker.sock: no such file or directory`. The workload's own `docker info` already worked through `/run/k7d/docker/docker.sock`.
+
+**Root cause:** The plugin bind-mounts both `/var/run/docker` and the classic socket `/var/run/docker.sock` from the guest. dockerd was only listening on `/run/k7d/docker/docker.sock`, and the minimal guest's initramfs never creates `/var/run`.
+
+**Fix:** When docker is enabled, symlink `/var/run` to `/run` if it is missing, create `/run/docker`, and pass dockerd extra `--host` listeners at `unix:///run/docker.sock` and `unix:///run/docker/docker.sock`. The workload socket is unchanged.
+
+**Reference:** none (`crates/agent/src/service.rs`).
+
+**Time lost:** ~15 minutes.
+
+---
+
+## 347. Kathará's thread pool needs `/dev/shm`
+
+**Symptom:** After the plugin enabled, `kathara lstart` died while deploying collision domains with `FileNotFoundError: [Errno 2] No such file or directory` and no path. The same call to `multiprocessing.SimpleQueue()` in the container reproduced it. `/dev/shm` was absent. The container's `/dev` had the usual device nodes and `/dev/pts` only.
+
+**Root cause:** CRI bind-mounts the node's `/dev/shm`. `fix_oci_config` drops that bind because the source is a host path, not an in-guest path. Python's `SemLock` (what `multiprocessing.Pool` uses) needs the tmpfs.
+
+**Fix:** When the fixed spec has no `/dev/shm` mount, add a private tmpfs there (`nosuid,noexec,nodev,mode=1777,size=65536k`). A tmpfs CRI already sent is left as it is.
+
+**Reference:** none (`crates/shim/src/task.rs`).
+
+**Time lost:** ~25 minutes.
+
+---
+
+## 348. Kathará treats a null registry platform list as fatal
+
+**Symptom:** With `/dev/shm` present, `kathara lstart` created the three collision domains and then died: `TypeError: 'NoneType' object is not iterable`. The same lab without digest-pinned images started.
+
+**Root cause:** Kathará 3.8.4's `DockerImage._check_image_architecture` does `for platform in image.attrs['Platforms']` on the registry descriptor. Docker Hub returns `Platforms: null` for these digest-pinned refs. A local image is checked via `Architecture` instead, which is a string.
+
+**Fix:** The Part A test pulls the pinned Kathará images before `lstart`. No k7d change. The digest pin is unchanged.
+
+**Reference:** Kathará `src/Kathara/manager/docker/DockerImage.py` (`_check_image_architecture`).
+
+**Time lost:** ~20 minutes.
+
+---
+
+## 349. Kathará refuses to start without xterm
+
+**Symptom:** After the images were local, `kathara lstart` deployed the collision domains and the four devices, then exited: `Settings file is not valid: Terminal Emulator /usr/bin/xterm not valid`.
+
+**Root cause:** Kathará's default settings set `terminal` to `/usr/bin/xterm` and `open_terminals` to true. `python:3.12.8-slim` has no xterm. The check runs even though the lab is driven by `kathara exec`.
+
+**Fix:** The test writes `/tmp/.config/kathara.conf` with `terminal` `TMUX` (that value skips the path check) and `open_terminals` false before `lstart`.
+
+**Reference:** Kathará `src/Kathara/setting/Setting.py` (`check_terminal`).
+
+**Time lost:** ~10 minutes.
+
+---
+
+## 350. `kathara exec` ate `-c`
+
+**Symptom:** `lstart` returned success and `OSPF_PING` stayed 0 for the whole wait. The same lab answered ping when the command was `docker exec`.
+
+**Root cause:** `kathara exec r1 vtysh -c 'show ip route'` and `kathara exec h1 ping -c 1` pass `-c` to Kathará's argparse, which rejects it. The flag has to follow `--`.
+
+**Fix:** The test runs `kathara exec <device> -- <command>`.
+
+**Reference:** Kathará `src/Kathara/cli/command/ExecCommand.py`.
+
+**Time lost:** ~15 minutes.
+
+---
+
+## 351. pybatfish's pip did not see the CONNECT proxy
+
+**Symptom:** Batfish answered on port 9996 (`PORT_OK`, 29 GiB limit, 25600 MiB heap). The following `pip install pybatfish` failed with a read timeout to `pypi.org`.
+
+**Root cause:** The pod has `https_proxy` set, and dockerd uses the annotation proxy for image pulls. `docker run` does not copy that environment into the new container. The container's own TLS to the public internet times out on this user-net disk, the same failure the proxy was added for.
+
+**Fix:** The test passes `http_proxy`, `https_proxy`, and `no_proxy=localhost,127.0.0.1` on that `docker run`. pybatfish still talks to `127.0.0.1:9996` directly.
+
+**Reference:** none (`crates/k7d/tests/test_crio_docker_okd.rs`).
+
+**Time lost:** ~10 minutes.
+
+---
+
+## 352. The Batfish example snapshot has fifteen nodes
+
+**Symptom:** `nodeProperties()` returned `ROWS 15`, including `host1` and `host2`. The test expected 13 and failed after Batfish and pybatfish had both worked.
+
+**Root cause:** Tag `v2026.08.27` of Batfish's example network has thirteen router configs plus two hosts. `nodeProperties()` returns a row per node, hosts included.
+
+**Fix:** The test expects 15 rows for that tag.
+
+**Reference:** Batfish `networks/example` at tag `v2026.08.27`.
+
+**Time lost:** ~5 minutes.
+
+---
+
 ## Reference projects and what each taught us
 
 | Project | What we learned |

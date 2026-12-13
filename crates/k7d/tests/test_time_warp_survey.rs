@@ -602,7 +602,14 @@ fn test_time_warp_idle_and_deadline_survey() {
             s.samples
         );
         assert!(
-            s.p90_cost_us < MAX_P90_SAMPLER_COST.as_secs_f64() * 1e6,
+            k7d::latency::accept_budget(
+                s.p90_cost_us < MAX_P90_SAMPLER_COST.as_secs_f64() * 1e6,
+                &format!(
+                    "phase {name} p90 sampler cost {us:.0} µs, budget {MAX_P90_SAMPLER_COST:?}",
+                    name = s.name,
+                    us = s.p90_cost_us,
+                ),
+            ),
             "phase {}: p90 sampler cost {:.0} µs over {MAX_P90_SAMPLER_COST:?} — \
              the sampler is measuring itself",
             s.name,

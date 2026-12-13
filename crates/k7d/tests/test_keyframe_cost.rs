@@ -124,7 +124,7 @@ fn test_keyframe_cost_ubuntu_divergence_levels() {
         let took = Duration::from_secs_f64(row["prepare_latency_s"].as_f64().expect("latency"));
         let budget = k7d::latency::PREPARE_KEYFRAME_INCREMENTAL_CLUSTER_3VM;
         assert!(
-            took <= budget,
+            k7d::latency::within_budget_inclusive(took, budget, "incremental keyframe"),
             "{workload}: incremental keyframe took {took:?}, budget is {budget:?} \
              — see LATENCY_BUDGETS.md"
         );

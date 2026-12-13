@@ -6,6 +6,12 @@ After=network.target
 # the daemon performs would be invisible on the host.
 RequiresMountsFor=/var/lib/k7d/disks
 
+# The daemon creates /run/k7d and chowns it to uid k7d (the VM
+# broker binds the socket there). Do not set RuntimeDirectory=:
+# on a restart systemd chowns that directory back to root, and on
+# SELinux (OKD / SCOS) init_t is denied setattr on the files the
+# daemon left in it (cpu_profile.json). The unit then fails
+# 233/RUNTIME_DIRECTORY before ExecStart.
 [Service]
 # `+` = host execution context, not the service sandbox.
 ExecStartPre=+/usr/local/libexec/k7d-mount-disks
@@ -36,13 +42,9 @@ Environment=K7D_PRIVSEP=on
 # off is the §9.2 behaviour (release everything, exit non-zero, systemd
 # starts a clean pair), and the only thing that turns it on today is
 # the integration test.
-# systemd creates /run/k7d root-owned (no `User=`); the node broker
-# chowns it to k7d so the VM broker can bind k7d.sock in it. Preserve it
-# across a restart so a live socket directory is not the thing that makes
-# an upgrade a reconnect storm.
-RuntimeDirectory=k7d
-RuntimeDirectoryMode=0750
-RuntimeDirectoryPreserve=yes
+# The node broker chowns /run/k7d to uid k7d so the VM broker can
+# bind k7d.sock. There is no RuntimeDirectory= (see above): systemd
+# must not reclaim that directory on restart.
 # The node broker creates <this cgroup>/vm and hands it to uid k7d, so
 # the VM broker's per-VM and per-tree cgroups are plain unprivileged
 # mkdirs and the fork hot path needs no round trip. Without

@@ -5,7 +5,115 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.11.0] — 2026-12-04
+
+### Breaking
+
+- A Firecracker snapshot records the Firecracker version that wrote it
+  (`firecracker_version` in `fc.json`). Load refuses a snapshot whose
+  version is not the running Firecracker, and a snapshot with no
+  stamp. The error names both versions (a missing stamp is the word
+  `missing`) and says the snapshot must be re-created. Snapshots
+  written by k7d 0.10.x have no stamp, so they do not load on 0.11.0.
+  A v1.16.2 vmstate does not load on v1.18.0 (`PUT /snapshot/load`
+  returns HTTP 400, `bitcode error`); this check refuses it first.
+
+### Fixed
+
+- CRI-O docker on OpenShift `restricted-v2`. v0.10.0 A1 never became
+  Ready: `runc exec` inherited the container uid and could not create
+  `/usr/local/lib/docker` (CHALLENGES #339). The guest kernel also sets
+  `CONFIG_TUN=y`, which Kathará's vde plugin needs.
+
+### Added
+
+- In-guest Docker on CRI-O, for A1, A2, A3, and A4 only. Tested on
+  single-node OKD 4.22 in a VM with nested QEMU KVM, 48 GiB and
+  12 vCPU, not bare metal. Each pod was admitted with SCC
+  `restricted-v2`. A2 ran Kathará 3.8.4. A3 ran Batfish with a 29Gi
+  limit and a 25600 MiB heap, not 32 GiB. The guest Docker engine was
+  29.10.1. The 0.11.0 tarball is
+  `k7d-v0.11.0-x86_64-linux.tar.gz`, sha256
+  `1c7f38b3491f63645164c93f46c1ca8e487470ee5ab82958170d60941bc738a4`.
+  On that tarball, the same nested disk: A1 passed in 186s
+  (`restricted-v2`, guest MemTotal 4098160 KiB), A2 passed in 135s,
+  A3 passed in 135s, and A4 is that same `restricted-v2` admission.
+- `post_fork` agent op and `AgentClient::post_fork`.
+  Each fix-up runs only when asked, so RL forks stay byte-identical:
+  - It credits 64 bytes of host entropy and re-keys the guest CRNG
+    (`RNDADDENTROPY` + `RNDRESEEDCRNG`). Without this, two forks of one
+    VM read the same `/dev/urandom` bytes. Measured on both backends.
+  - It sets the hostname.
+  - It writes a fresh `/etc/machine-id`.
+  - It regenerates every `/etc/ssh/ssh_host_*_key`, and fails loudly
+    without `ssh-keygen`.
+
+  Every call runs the executables in `/etc/k7d/post-fork.d/` and sends a
+  gratuitous ARP for each IPv4 address on an up interface.
+  `PostFork::tenant` asks for everything.
+- Agent token. A guest booted with `k7d.agent_token=<hex>` on its kernel
+  cmdline refuses any connection whose first line is not
+  `{"type":"auth","token":…}`. `AgentClient::authenticate` presents the
+  token and presents it again after a Firecracker vsock reset.
+  `k7d::api::new_agent_token` makes one. Every native VM gets one at
+  `Vm::build` when the cmdline does not already carry one. The agent
+  accepts only the host's vsock CID, hides the token from
+  `/proc/cmdline`, and `post_fork` calls `rotate_token` so a fork does
+  not keep its source's token. The host copy is
+  `/run/k7d/agent-tokens/<cid>` mode `0600`, which `connect_vsock` reads.
+
+### Changed
+
+- Guest pins for 0.11.0. Each digest is the one the upstream release
+  publishes.
+  - Guest kernel stays 6.12.10. 6.12.120 is deferred to 0.11.1.
+    On AMD-0, `test_fork_creates_independent_copy` reconnected to the
+    source on 6.12.10 (5/5) and timed out on 6.12.120 (5/5,
+    `Agent(Timeout)`). The tarball sha256 recorded for 6.12.10 is
+    `4a516e5ed748537a73cb42ec47fbbeb6df8b1298e8892c29c0e91de79095b297`.
+  - Firecracker and jailer default to v1.18.0 (was v1.16.2). Archive
+    sha256
+    `1ac8eec866dd5eea14efecf6323e22b23eea24054545338a5b34bc5bca6623cd`,
+    firecracker
+    `b33f46cd6d88834cf6a4f8d184f08f219809c636236bffd286d233a60602a2ba`,
+    jailer
+    `ddadbaa15b5c942271a83b7040ca7259c8ccf92a9e08d44cce0b86fa407ba460`.
+    A Full snapshot written by v1.16.2 does not load on v1.18.0:
+    `PUT /snapshot/load` returns HTTP 400 (`bitcode error`). v1.18.0
+    does not migrate that snapshot.
+  - Guest runc 1.6.0. sha256
+    `84da88622bbfa6dcccf52262ef52e81847ff5831190be71fdc7db1358bd199a4`
+    (was 1.2.5).
+  - Docker static engine 29.10.1 (was 27.5.1), tarball sha256
+    `061642059fa7f2ed9b2f04a327a951cff4249585cf04b2661c2a6539197c9962`.
+    Compose 5.8.1 (was 2.32.4), sha256
+    `cf2713394ca63900da5d00e0be12045634cea93a504e1ab2f2ae24eed7f2d359`.
+    buildx 0.39.1 (was 0.20.0), sha256
+    `903090816da68f8bc1a2ff5346dd163a5adacfce4548d003c75df42cd47a9bf4`.
+    iptables stays 1.8.11 nft.
+- The release tarball ships the pinned Firecracker and jailer next to
+  `fc-pins.env` (a copy of `guest/fc/pins.env`). `install.sh` checks
+  those digests and installs the binaries. `--with-crio` and
+  `--with-k3s` stop if either binary is missing or does not match the pin.
+- Live forks keep the clock they were captured at (`frozen`): native
+  warm and batch forks, and Firecracker batch and cluster forks.
+  Restores of a stored snapshot, `tree_resume`, and rollbacks to an old
+  point stay `wall`. A Firecracker child of a source that stayed paused
+  since its last point is `wall`, so it does not wake behind its source.
+- Firecracker v1.18.0 is the default backend for sandboxes
+  (`docs/backends.md`). It gives each VM its own jail, its code has been
+  audited, and only the jail can open its vsock socket. A snapshot
+  written by v1.16.2 does not load on v1.18.0 (`PUT /snapshot/load`
+  returns HTTP 400, `bitcode error`). Native stays the
+  backend for trusted fleets. The `VmConfig.backend` serde default is
+  unchanged.
+
+### Security
+
+- Bug #67 is closed on the native backend. The daemon passes an agent
+  token to every native VM, and the agent refuses a vsock connection
+  that does not present it. Firecracker guests were not in this bug:
+  their vsock is a socket inside the jail.
 
 ## [0.10.0] — 2026-11-22
 

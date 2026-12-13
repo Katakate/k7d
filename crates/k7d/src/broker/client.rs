@@ -728,6 +728,31 @@ pub fn fc_connect(vm_id: &str, which: super::FcSocket) -> io::Result<OwnedFd> {
     Ok(fds(&verb, 1)?.remove(0))
 }
 
+/// A copy of a jail's KVM VM fd, through the node broker (`fc.vm_fd`).
+pub fn fc_vm_fd(vm_id: &str) -> io::Result<OwnedFd> {
+    let verb = Verb::FcVmFd {
+        vm_id: vm_id.to_string(),
+    };
+    Ok(fds(&verb, 1)?.remove(0))
+}
+
+/// Copies of a jail's KVM vCPU fds `0..count`, in index order, through
+/// the node broker (`fc.vcpu_fds`), [`super::FDS_MAX`] per round trip.
+pub fn fc_vcpu_fds(vm_id: &str, count: u32) -> io::Result<Vec<OwnedFd>> {
+    let mut out = Vec::with_capacity(count as usize);
+    let page = super::FDS_MAX as u32;
+    for first in (0..count).step_by(page as usize) {
+        let n = page.min(count - first);
+        let verb = Verb::FcVcpuFds {
+            vm_id: vm_id.to_string(),
+            first,
+            count: n,
+        };
+        out.extend(fds(&verb, n as usize)?);
+    }
+    Ok(out)
+}
+
 /// One verb whose reply is [`Reply::Ok`] and nothing else.
 pub fn ok(verb: &Verb) -> io::Result<()> {
     let (reply, fds) = call(verb, &[])?;

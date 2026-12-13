@@ -57,7 +57,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -73,6 +73,11 @@ use crate::fc::{spawn, stage};
 /// image is unlinked), then the uid returns to the allocator.
 struct Jail {
     pid: u32,
+    /// Opened as the jailer returns. Every later act on the VMM goes
+    /// through it, never through `pid`: the jailer exits right after
+    /// `clone`, so a VMM that dies is reaped by init and its pid can be
+    /// reused, by another jail's VMM as readily as anything else.
+    pidfd: OwnedFd,
     cgroup_dir: PathBuf,
     /// Writable drives, as `(jail name, host source)` — what a snapshot
     /// export has to clone, and what a re-adopting VM broker points its
@@ -101,6 +106,8 @@ struct Jail {
     initrd: Option<PathBuf>,
     /// Whether the jail was given a TAP, for `fc.list` (§9.3).
     tap: bool,
+    /// `--enable-pci`, for `fc.list`.
+    pci: bool,
     chroot: stage::Chroot,
     uid: stage::UidLease,
 }
@@ -174,6 +181,8 @@ pub struct SpawnRequest<'a> {
     pub images: &'a [ImageRef],
     /// Guest state to load, for a fork child or a resume.
     pub restore_from: Option<&'a FcRestore>,
+    /// `--enable-pci`.
+    pub pci: bool,
 }
 
 /// `fc.spawn`: stage a jail, load a point into it when there is one, and
@@ -230,6 +239,7 @@ fn spawn_jail_inner(
             cpu_quota_us: req.cpu.map(|(q, _)| q),
             cpu_period_us: req.cpu.map(|(_, p)| p),
             netns: req.netns,
+            pci: req.pci,
         },
         &chroot,
     )
@@ -241,8 +251,14 @@ fn spawn_jail_inner(
         pid: spawned.pid,
         cgroup_dir: spawned.cgroup_dir,
     };
-    let fds = match finish_spawn(vm_id, &chroot, &started, owner.1) {
-        Ok(fds) => fds,
+    let held = finish_spawn(vm_id, &chroot, &started, owner.1).and_then(|fds| {
+        let pidfd = fds[0]
+            .try_clone()
+            .map_err(|e| io_failed(&format!("dup the pidfd of firecracker {}", started.pid), &e))?;
+        Ok((fds, pidfd))
+    });
+    let (fds, pidfd) = match held {
+        Ok(held) => held,
         Err(reply) => {
             crate::fc::kill_and_wait(started.pid);
             crate::fc::remove_cgroup(&started.cgroup_dir);
@@ -269,6 +285,7 @@ fn spawn_jail_inner(
             vm_id.to_string(),
             Jail {
                 pid: started.pid,
+                pidfd,
                 cgroup_dir: started.cgroup_dir.clone(),
                 writable,
                 vcpus: req.vcpus,
@@ -283,6 +300,7 @@ fn spawn_jail_inner(
                 kernel: images.kernel,
                 initrd: images.initrd,
                 tap: req.tap,
+                pci: req.pci,
                 chroot,
                 uid: lease,
             },
@@ -526,9 +544,21 @@ fn stage_restore(
     let jail_load = jail_snap.join("load.mem");
     let own_load = own_snap.join("load.mem");
     let named = |what: &str| format!("fc.spawn({vm_id}) {what}");
-    match crate::fc::snapshot::reflink(&mem, &jail_load, 0o444) {
+    let shared = matches!(restore, FcRestore::Point { shared: true, .. });
+    let staged = if shared {
+        // `restore-N.mem` is already `0444` and owned by uid `k7d`, so
+        // the jail can read the link and cannot write or re-mode it.
+        std::fs::hard_link(&mem, &jail_load).map_err(|e| crate::fc::FcError::Stage {
+            path: jail_load.clone(),
+            message: format!("hard link {}: {e}", mem.display()),
+        })
+    } else {
+        crate::fc::snapshot::reflink(&mem, &jail_load, 0o444)
+    };
+    match staged {
         Ok(()) => crate::fc::snapshot::reflink(&mem, &own_load, 0o400)
             .map_err(|e| staging_failed(&named("load.mem"), &e))?,
+        Err(e) if shared => return Err(staging_failed(&named("load.mem"), &e)),
         Err(e) if crate::fc::is_exdev(&e) => {
             let imported = own_snap.join("imported.mem");
             log::warn!(
@@ -575,6 +605,7 @@ fn restore_sources(
         FcRestore::Point {
             source_vm_id,
             generation,
+            ..
         } => {
             let source = jails(|j| {
                 j.get(source_vm_id).map(|jail| {
@@ -671,6 +702,69 @@ pub fn connect(vm_id: &str, which: FcSocket) -> (Reply, Vec<OwnedFd>) {
     match std::os::unix::net::UnixStream::connect(&path) {
         Ok(stream) => (Reply::Fds, vec![OwnedFd::from(stream)]),
         Err(e) => (io_failed(&named, &e), Vec::new()),
+    }
+}
+
+/// `fc.vm_fd`: a copy of the jail's KVM VM fd, for time dilation.
+#[must_use]
+pub fn vm_fd(vm_id: &str) -> (Reply, Vec<OwnedFd>) {
+    let Some((pid, pidfd)) = jails(|j| j.get(vm_id).map(|jail| (jail.pid, jail.pidfd.try_clone())))
+    else {
+        return (unknown_jail(vm_id), Vec::new());
+    };
+    let pidfd = match pidfd {
+        Ok(fd) => fd,
+        Err(e) => {
+            return (
+                io_failed(&format!("fc.vm_fd({vm_id}): dup pidfd"), &e),
+                Vec::new(),
+            )
+        }
+    };
+    match crate::fc::take_vm_fd(pidfd.as_fd(), pid) {
+        Ok(fd) => (Reply::Fds, vec![fd]),
+        Err(e) => (
+            io_failed(&format!("fc.vm_fd({vm_id}) pid {pid}"), &e),
+            Vec::new(),
+        ),
+    }
+}
+
+/// `fc.vcpu_fds`: copies of the jail's KVM vCPU fds `first..first +
+/// count`, for an in-place clock warp.
+#[must_use]
+pub fn vcpu_fds(vm_id: &str, first: u32, count: u32) -> (Reply, Vec<OwnedFd>) {
+    if count == 0 || count as usize > super::FDS_MAX {
+        return (
+            Reply::failed(
+                libc::EINVAL,
+                format!(
+                    "fc.vcpu_fds({vm_id}): count {count} is outside 1..={}",
+                    super::FDS_MAX
+                ),
+            ),
+            Vec::new(),
+        );
+    }
+    let Some((pid, pidfd)) = jails(|j| j.get(vm_id).map(|jail| (jail.pid, jail.pidfd.try_clone())))
+    else {
+        return (unknown_jail(vm_id), Vec::new());
+    };
+    let pidfd = match pidfd {
+        Ok(fd) => fd,
+        Err(e) => {
+            return (
+                io_failed(&format!("fc.vcpu_fds({vm_id}): dup pidfd"), &e),
+                Vec::new(),
+            )
+        }
+    };
+    match crate::fc::take_vcpu_fds(pidfd.as_fd(), pid, first, count) {
+        Ok(fds) => (Reply::Fds, fds),
+        Err(e) => (
+            io_failed(&format!("fc.vcpu_fds({vm_id}) pid {pid}"), &e),
+            Vec::new(),
+        ),
     }
 }
 
@@ -793,7 +887,7 @@ pub fn kill(vm_id: &str) -> Reply {
     let Some(jail) = jails(|j| j.remove(vm_id)) else {
         return Reply::Ok;
     };
-    crate::fc::kill_and_wait(jail.pid);
+    crate::fc::kill_and_wait_pidfd(jail.pidfd.as_fd(), jail.pid);
     crate::fc::remove_cgroup(&jail.cgroup_dir);
     // The chroot's hard links go before the uid returns to the
     // allocator, which is what the field order in `Jail` buys.
@@ -808,23 +902,12 @@ pub fn kill(vm_id: &str) -> Reply {
 /// Firecracker died with it has nothing to re-adopt.
 #[must_use]
 pub fn is_live(vm_id: &str) -> bool {
-    let pid = jails(|j| j.get(vm_id).map(|jail| jail.pid));
-    let Some(pid) = pid else {
-        return false;
-    };
-    // The jailed process is this process's child and stays unreaped
-    // until `kill_and_wait`, so the pid cannot have been reused — but a
-    // dead child is a zombie that still has a `/proc` entry, so the
-    // state field (the token after the last `)` of the comm) is what
-    // says whether anything is running.
-    std::fs::read_to_string(format!("/proc/{pid}/stat"))
-        .ok()
-        .and_then(|stat| {
-            let after = stat.rsplit(')').next()?;
-            let state = after.split_whitespace().next()?;
-            Some(state != "Z" && state != "X")
-        })
-        .unwrap_or(false)
+    // The pidfd, not `/proc/<pid>`: the VMM is init's child once the
+    // jailer exits, so a dead one is reaped and its pid may be reused.
+    jails(|j| {
+        j.get(vm_id)
+            .is_some_and(|jail| !crate::seqmsg::pidfd_exited(jail.pidfd.as_fd(), 0).unwrap_or(true))
+    })
 }
 
 /// The jail uid of `vm_id`, when a jail is held for it.
@@ -866,6 +949,7 @@ fn record_of(vm_id: &str, jail: &Jail) -> super::FcJailRecord {
             .chain(jail.writable.iter().map(|d| drive(d, false)))
             .collect(),
         restored_from: jail.restored_from,
+        pci: jail.pci,
     }
 }
 
@@ -887,20 +971,25 @@ pub fn list(page: u32) -> (Reply, Vec<OwnedFd>) {
     let mut fds = Vec::new();
     for vm_id in ids.iter().skip(start).take(super::FC_LIST_PAGE) {
         let found = jails(|j| {
-            j.get(vm_id)
-                .map(|jail| (record_of(vm_id, jail), jail.chroot.vm_dir().to_path_buf()))
+            j.get(vm_id).map(|jail| {
+                (
+                    record_of(vm_id, jail),
+                    jail.chroot.vm_dir().to_path_buf(),
+                    jail.pidfd.try_clone(),
+                )
+            })
         });
-        let Some((record, vm_dir)) = found else {
+        let Some((record, vm_dir, pidfd)) = found else {
             // Killed between the key snapshot and now; the next page
             // will not have it either.
             continue;
         };
-        let pidfd = match crate::seqmsg::pidfd_open(record.pid) {
+        let pidfd = match pidfd {
             Ok(fd) => fd,
             Err(e) => {
                 return (
                     io_failed(
-                        &format!("fc.list: pidfd_open on firecracker {}", record.pid),
+                        &format!("fc.list: dup the pidfd of firecracker {}", record.pid),
                         &e,
                     ),
                     Vec::new(),
@@ -1015,6 +1104,7 @@ mod tests {
                     name: "d0".into(),
                 }],
                 restore_from: None,
+                pci: false,
             },
             &|_| Ok(PathBuf::from("/dev/null")),
         );

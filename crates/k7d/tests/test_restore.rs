@@ -296,7 +296,7 @@ fn test_restore_latency_under_budget() {
 
     println!("restore latency (mmap + KVM + start): {elapsed:?}");
     assert!(
-        elapsed < Duration::from_millis(10),
+        k7d::latency::within_budget(elapsed, k7d::latency::RESTORE_COW, "RESTORE_COW"),
         "restore should be <10ms, was {elapsed:?}"
     );
 

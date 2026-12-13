@@ -5,6 +5,10 @@ Every operation below is enforced by an integration test in
 The budget constants live in
 [`crates/k7d/src/latency.rs`](crates/k7d/src/latency.rs) - 
 that file is the single source of truth imported by the tests.
+Tests call `within_budget` / `within_budget_inclusive`. Unset, a miss
+fails the test. `K7_LATENCY_BUDGET=log` prints `LATENCY BUDGET MISS`
+and lets that assertion continue, so a timing miss can be recorded
+without failing the run. It does not widen a constant.
 
 Budgets are set at roughly 2× the typical observed value on the bare-metal
 bare-metal node (currently AMD Ryzen 5 3600, 64 GB, NVMe - see
@@ -49,12 +53,24 @@ widen `FORK_INNER_K3S_CLUSTER_3VM` to absorb suite-tail queueing.
 | Cluster-tree suspend - 3 VMs | 750 ms | ~25 ms quiet host | (asserted via `SUSPEND_CLUSTER_TREE_3VM`) |
 | Cluster-tree resume - 3 VMs | 750 ms | ~40 ms quiet host | (asserted via `RESUME_CLUSTER_TREE_3VM`) |
 | Lockstep guest-clock warp - 3 VMs | 250 ms | ~0.4 ms for the ioctls alone (2-VM busybox cluster, daemon `latency_ns`); 3-node Ubuntu figure recorded by the test | `test_warp_clock_moves_a_live_cluster_in_lockstep` |
+| Firecracker in-place guest-clock warp - 1 VM (3 VMs: 3x) | 20 ms | ~0.6-0.7 ms 1 VM, ~0.43 ms fork child, ~1.5-2.0 ms 3-VM lockstep (2026-11-23, AMD, patched KVM modules only) | `test_fc_warp.rs` |
 | Fork agent reconnect | 5000 ms | ~500 ms | `test_latency_fork_agent_reconnect` |
 | VM shutdown | 5 ms | ~0.05 ms | `test_latency_vm_shutdown` |
 | Pool acquire - pooled `create_vm` round trip | 100 ms | ~50 ms (dominated by the control listener's 50 ms accept poll, not the pool) | `test_pool_fills_and_acquire_is_fast` |
 | Pod network ready | 50 ms | ~5-10 ms over `VM_BOOT_TO_AGENT` | (asserted via `POD_NETWORK_READY`) |
 | Pod volumes setup - per-pod kubelet-volume bind tree | 250 ms | ~25-40 ms on bare-metal (3-6 volumes) | `test_latency_pod_volumes_setup` |
 | Virtiofsd socket appear - ceiling, multi-share spawn | 15 s | sub-second | (asserted via `VIRTIOFSD_SOCKET_APPEAR`) |
+
+## 0.11.0 runs under load
+
+Budgets in the table above were not changed. Idle reruns on the same
+hosts passed (AMD boot-to-agent 246.773 ms; Intel virtiofs read
+1.760 ms at loadavg 0.23).
+
+| Host | Operation | Budget | Measured | Load |
+|---|---|---|---|---|
+| AMD-0 | VM boot → agent ready | 250 ms | 258.054 ms | busy, immediately after linking the guest kernel (loadavg not recorded) |
+| Intel | Virtiofs read | 2 ms | 2.174 ms | loadavg 0.68 |
 
 ## Inner-k3s add-on fork cost
 

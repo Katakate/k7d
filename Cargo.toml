@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "crates/k7d",
+    "crates/k7d-proto",
+    "crates/k7d-bundle",
     "crates/shim",
     "crates/agent",
     "crates/replicate",
@@ -9,7 +11,7 @@ members = [
 exclude = ["fuzz"]
 
 [workspace.package]
-version = "0.10.0"
+version = "0.11.0"
 edition = "2021"
 license = "Apache-2.0"
 

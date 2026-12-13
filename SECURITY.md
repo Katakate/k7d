@@ -36,6 +36,20 @@ Additional limits:
 - Single host, Linux x86_64 + KVM only; no cross-node fork yet
 - Young codebase (~13k-line VMM, ~45k with daemon, shim and guest agent; `make loc`); no third-party security audit yet
 - Control socket `/run/k7d/k7d.sock` is local Unix — see the section below
+- Guest agent on vsock: the agent runs commands as root in the guest.
+  Every native VM is booted with `k7d.agent_token=<hex>`. The agent
+  accepts a vsock connection only from the host (CID 2) and only after
+  `{"type":"auth","token":…}`. The token is removed from `/proc/cmdline`
+  before the agent listens, and `post_fork` rotates it. The host copy
+  is `/run/k7d/agent-tokens/<cid>`, mode `0600`.
+  `test_nobody_is_refused_by_a_daemon_native_guest` is the check that
+  uid 65534 is refused (bug-candidates #67). A Firecracker guest's
+  vsock is a `0770` Unix socket in its
+  jail, which only the jail uid and the `k7d` group can open. Use
+  `k7-fc` for sandboxes (`docs/backends.md`)
+- A fork is a copy of its source, secrets included: CRNG state,
+  `/etc/machine-id`, SSH host keys. `post_fork` (`AgentClient::post_fork`)
+  re-keys and regenerates them on request. Nothing calls it by default
 - `k7d` is **two processes** (privilege separation, below). The one that parses
   guest and shim input is uid `k7d` with an empty capability set; the one
   that holds the root-equivalent `CAP_SYS_ADMIN` has no listening socket

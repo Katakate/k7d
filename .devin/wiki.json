@@ -2,13 +2,13 @@
   "repo_notes": [
     {
       "author": "k7d maintainers",
-      "content": "k7d is a Rust microVM runtime (VMM + containerd shim + guest agent) that warm-forks live Kubernetes environments. Two clocks, always together: ~105 ms for the minimal CI guest (1 s test-enforced budget) and ~1.1 s for Ubuntu k3s+Cilium+Tetragon (48 s source bring-up). Architecture: long-running k7d daemon owns KVM VMs, vsock, virtio devices, cluster bridges, the snapshot tree, and the guest clock; containerd-shim-k7-v1 is a thin client over /run/k7d/k7d.sock; guest k7-agent speaks JSON over vsock. Start with README.md and https://docs.katakate.org/k7d (architecture + CoW fork + snapshot tree). Latency claims are CI-enforced via crates/k7d/src/latency.rs + LATENCY_BUDGETS.md. Five-minute try path: sudo ./scripts/quickstart.sh (or k7d doctor + k7d quickstart). Debugging war stories live in CHALLENGES.md. Formal methods: Kani harnesses beside unsafe code; Aeneas→Lean proofs for crates/k7d/src/tree_model.rs under verif/. Sibling project Katakate/k7 orchestrates sandboxes with Python SDKs. Product docs live in Katakate/docs (k7d/); do not recreate architecture/concepts guides in this repo."
+      "content": "k7d is a Rust microVM runtime (VMM + containerd shim + guest agent) that warm-forks live Kubernetes environments. Two clocks, always together: ~105 ms for the minimal CI guest (1 s test-enforced budget) and ~1.1 s for Ubuntu k3s+Cilium+Tetragon (48 s source bring-up). Architecture: long-running k7d daemon owns KVM VMs, vsock, virtio devices, cluster bridges, the snapshot tree, and the guest clock; containerd-shim-k7-v1 is a thin client over /run/k7d/k7d.sock; guest k7-agent speaks JSON over vsock. Start with README.md and https://k7d.org/k7d (architecture + CoW fork + snapshot tree). Latency claims are CI-enforced via crates/k7d/src/latency.rs + LATENCY_BUDGETS.md. Five-minute try path: sudo ./scripts/quickstart.sh (or k7d doctor + k7d quickstart). Debugging war stories live in CHALLENGES.md. Formal methods: Kani harnesses beside unsafe code; Aeneas→Lean proofs for crates/k7d/src/tree_model.rs under verif/. Sibling project Katakate/k7 orchestrates sandboxes with Python SDKs. Product docs live in Katakate/docs (k7d/); do not recreate architecture/concepts guides in this repo."
     }
   ],
   "pages": [
     {
       "title": "Architecture overview",
-      "purpose": "Explain the daemon/shim/agent split, the Unix control socket (/run/k7d/k7d.sock), and how a kubectl pod with runtimeClassName k7 becomes a microVM. Anchor on https://docs.katakate.org/k7d/concepts/architecture and https://docs.katakate.org/k7d/concepts/cow-fork. README mermaid diagrams are the in-repo map.",
+      "purpose": "Explain the daemon/shim/agent split, the Unix control socket (/run/k7d/k7d.sock), and how a kubectl pod with runtimeClassName k7 becomes a microVM. Anchor on https://k7d.org/k7d/concepts/architecture and https://k7d.org/k7d/concepts/cow-fork. README mermaid diagrams are the in-repo map.",
       "parent": null
     },
     {
@@ -38,7 +38,7 @@
     },
     {
       "title": "containerd / k3s integration",
-      "purpose": "Document RuntimeClass k7 registration, pod_annotations for k7d.katakate.org/*, why BinaryName must not be set, multi-container pods, and multi-vCPU sizing from pod CPU limits. Anchors: crates/shim/src/task.rs, packaging/install.sh, HACKING.md, https://docs.katakate.org/k7d/guides/runtime-class.",
+      "purpose": "Document RuntimeClass k7 registration, pod_annotations for k7d.katakate.org/*, why BinaryName must not be set, multi-container pods, and multi-vCPU sizing from pod CPU limits. Anchors: crates/shim/src/task.rs, packaging/install.sh, HACKING.md, https://k7d.org/k7d/guides/runtime-class.",
       "parent": "Architecture overview"
     },
     {

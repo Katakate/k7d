@@ -1,0 +1,599 @@
+control=3
+agent=2
+# agent.rs
+pub const AGENT_VSOCK_PORT: u32 = 1024;
+pub struct ServiceInfo {
+pub name: String,
+#[serde(default)]
+pub pid: u32,
+#[serde(default)]
+pub ready: bool,
+#[serde(default)]
+pub restarts: u32,
+#[serde(tag = "type")]
+pub enum Request {
+#[serde(rename = "ping")]
+#[serde(rename = "exec")]
+#[serde(rename = "write_file")]
+#[serde(rename = "read_file")]
+#[serde(rename = "container_start")]
+#[serde(rename = "container_exec")]
+#[serde(rename = "container_exec_pty")]
+#[serde(rename = "container_wait_exec")]
+#[serde(rename = "container_stop")]
+#[serde(rename = "container_list")]
+#[serde(rename = "container_output")]
+#[serde(default)]
+#[serde(default)]
+#[serde(rename = "container_wait")]
+#[serde(rename = "container_wait_poll")]
+#[serde(rename = "container_signal")]
+#[serde(rename = "container_usage")]
+#[serde(rename = "mount_blk")]
+#[serde(rename = "auth")]
+#[serde(rename = "rotate_token")]
+#[serde(rename = "post_fork")]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(tag = "type")]
+pub enum Response {
+#[serde(rename = "pong")]
+#[serde(default)]
+#[serde(default)]
+#[serde(rename = "exec_result")]
+#[serde(rename = "write_file_result")]
+#[serde(rename = "read_file_result")]
+#[serde(rename = "container_start_result")]
+#[serde(rename = "container_exec_result")]
+#[serde(rename = "container_exec_pty_result")]
+#[serde(rename = "container_wait_exec_result")]
+#[serde(rename = "container_stop_result")]
+#[serde(rename = "container_list_result")]
+#[serde(rename = "container_output_result")]
+#[serde(rename = "container_wait_result")]
+#[serde(rename = "container_wait_poll_result")]
+#[serde(rename = "container_signal_result")]
+#[serde(rename = "container_usage_result")]
+#[serde(rename = "mount_blk_result")]
+#[serde(rename = "auth_result")]
+#[serde(rename = "post_fork_result")]
+#[serde(rename = "rotate_token_result")]
+#[serde(tag = "type")]
+pub enum PtyClientMsg {
+#[serde(rename = "stdin")]
+#[serde(rename = "winch")]
+#[serde(rename = "eof")]
+#[serde(tag = "type")]
+pub enum PtyServerMsg {
+#[serde(rename = "stdout")]
+#[serde(rename = "exit")]
+pub const fn agent_proto_version() -> u32 {
+# autowarp.rs
+#[serde(rename_all = "lowercase")]
+pub enum AutoWarpMode {
+pub struct AutoWarpStats {
+pub cycles: u64,
+pub warps: u64,
+pub guest_ns_added: u64,
+pub wall_ns_paused: u64,
+#[serde(default)]
+pub pause_ns: u64,
+#[serde(default)]
+pub freeze_ns: u64,
+#[serde(default)]
+pub stop_vcpus_ns: u64,
+#[serde(default)]
+pub stop_signal_rounds: u64,
+#[serde(default)]
+pub quiesce_ns: u64,
+#[serde(default)]
+pub decide_ns: u64,
+#[serde(default)]
+pub warp_ns: u64,
+#[serde(default)]
+pub resume_ns: u64,
+#[serde(default)]
+pub resume_failures: u64,
+#[serde(default)]
+pub apic_bus_cycle_fs: Option<u64>,
+#[serde(default)]
+pub declines: BTreeMap<String, u64>,
+# bundle.rs
+pub const ARTIFACT_TYPE: &str = "application/vnd.katakate.k7d.snapshot.v1";
+pub const SCHEMA_VERSION: u32 = 1;
+pub const DEFAULT_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
+pub const MIN_CHUNK_SIZE: u64 = 4 * 1024 * 1024;
+pub const MAX_CHUNK_SIZE: u64 = 16 * 1024 * 1024;
+pub const EXPORT_ROOT: &str = "/var/lib/k7d/exports";
+pub const CHUNK_CACHE_ROOT: &str = "/var/lib/k7d/chunks";
+pub const IMAGES_DIR: &str = "/var/lib/k7d/images";
+pub const CPU_PROFILE_PATH: &str = "/run/k7d/cpu_profile.json";
+pub const ZSTD_LEVEL: i32 = 3;
+pub const MEDIA_TYPE_CHUNK: &str = "application/vnd.k7d.chunk.v1";
+pub const MEDIA_TYPE_CHUNK_ZSTD: &str = "application/vnd.k7d.chunk.v1+zstd";
+pub const HMAC_ANNOTATION: &str = "org.k7d.bundle.hmac";
+pub const MEDIA_TYPE_CONFIG: &str = "application/vnd.oci.image.config.v1+json";
+pub const CACHE_CAP_PERCENT: u64 = 20;
+#[serde(rename_all = "snake_case")]
+pub enum Virt {
+pub struct CpuProfile {
+pub vendor: String,
+pub family: u32,
+pub model: u32,
+pub stepping: u32,
+pub cpuid_hash: String,
+pub kvm_capabilities: Vec<u32>,
+pub virt: Virt,
+#[serde(rename_all = "snake_case")]
+pub enum BundleFileKind {
+pub struct ChunkRecord {
+pub offset: u64,
+pub len: u64,
+pub hole: bool,
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub uncompressed_sha256: Option<String>,
+pub struct BundleFile {
+pub kind: BundleFileKind,
+pub path: String,
+pub digest: String,
+pub chunks: Vec<ChunkRecord>,
+pub struct BundleManifest {
+pub schema_version: u32,
+pub snapshot_id: String,
+pub chunk_size: u64,
+pub cpu_profile: CpuProfile,
+pub backend: Backend,
+pub record: SnapshotRecord,
+pub files: Vec<BundleFile>,
+pub zstd_level: i32,
+pub media_type_raw: String,
+pub media_type_zstd: String,
+pub hmac_annotation: String,
+pub media_type_config: String,
+# capabilities.rs
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+pub const fn as_str(self) -> &'static str {
+pub struct Capabilities {
+pub pause: bool,
+pub snapshot: bool,
+pub rollback: bool,
+#[serde(rename = "fork-live")]
+pub fork_live: bool,
+#[serde(rename = "fork-snapshot")]
+pub fork_snapshot: bool,
+#[serde(rename = "fork-cross-node")]
+pub fork_cross_node: bool,
+pub replicate: bool,
+pub migrate: bool,
+#[serde(rename = "snapshot-export")]
+pub snapshot_export: bool,
+#[serde(rename = "group-fork")]
+pub group_fork: bool,
+#[serde(rename = "clock-warp")]
+pub clock_warp: bool,
+#[serde(rename = "egress-fqdn")]
+pub egress_fqdn: bool,
+pub docker: bool,
+#[serde(rename = "vm-isolation")]
+pub vm_isolation: bool,
+#[serde(rename = "share-memory")]
+pub share_memory: bool,
+pub dilation: bool,
+pub dilation_kvm_patch: bool,
+pub pci: bool,
+pub ksm: bool,
+pub virtio_fs: bool,
+pub guest_debug: bool,
+pub struct BackendCapabilities {
+pub kind: Backend,
+pub capabilities: Capabilities,
+# clock.rs
+#[serde(rename_all = "lowercase")]
+pub enum ClockMode {
+pub const fn as_str(self) -> &'static str {
+# control.rs
+pub const DEFAULT_SOCKET: &str = "/run/k7d/k7d.sock";
+pub struct TreeUsageInfo {
+pub live_vm_count: usize,
+pub live_ram_bytes: u64,
+pub disk_bytes: u64,
+pub total_nodes: usize,
+pub live_node_count: usize,
+pub struct TreeEvent {
+pub tree_id: String,
+pub op: String,
+#[serde(default)]
+pub node_id: Option<String>,
+#[serde(default)]
+pub latency_ns: Option<u64>,
+#[serde(default)]
+pub pause_skew_ns: Option<u64>,
+pub struct TreeWatchSnapshot {
+pub tree_id: String,
+pub kind: String,
+pub nodes: Vec<NodeInfo>,
+pub usage: TreeUsageInfo,
+pub budget: TreeBudget,
+#[serde(default)]
+pub live_guest_cids: HashMap<String, Vec<u64>>,
+#[serde(default)]
+pub pause_skew_ns: Option<u64>,
+pub struct ShareConfig {
+pub host_dir: String,
+pub guest_mount: String,
+#[serde(default)]
+pub readonly: bool,
+pub struct BlockDeviceConfig {
+pub host_path: String,
+#[serde(default)]
+pub readonly: bool,
+#[serde(default)]
+pub guest_mount: Option<String>,
+#[serde(default)]
+pub fstype: Option<String>,
+pub struct NetConfig {
+pub cluster_id: String,
+#[serde(default)]
+pub vm_index: Option<u32>,
+#[serde(default)]
+pub pod_netns: Option<String>,
+pub struct VmConfig {
+#[serde(default)]
+pub kernel: Option<String>,
+#[serde(default)]
+pub initrd: Option<String>,
+#[serde(default)]
+pub cmdline: Option<String>,
+#[serde(default = "default_memory_mb")]
+pub memory_mb: u64,
+#[serde(default = "default_vcpus")]
+pub vcpus: u32,
+#[serde(default)]
+pub cpu_quota: Option<u64>,
+#[serde(default)]
+pub cpu_period: Option<u64>,
+#[serde(default = "default_true")]
+pub vsock: bool,
+#[serde(default)]
+pub virtiofs: Vec<ShareConfig>,
+#[serde(default)]
+pub block_devices: Vec<BlockDeviceConfig>,
+#[serde(default)]
+pub guest_dirs: Vec<String>,
+#[serde(default)]
+pub scratch_size_bytes: Option<u64>,
+#[serde(default)]
+pub container_scratch: Vec<ContainerScratchConfig>,
+#[serde(default)]
+pub data_disks: Vec<DataDiskConfig>,
+#[serde(default)]
+pub docker: Option<DockerConfig>,
+#[serde(default)]
+pub sandbox_id: Option<String>,
+#[serde(default)]
+pub pod_uid: Option<String>,
+#[serde(default)]
+pub pod_namespace: Option<String>,
+#[serde(default)]
+pub network: Option<NetConfig>,
+#[serde(default)]
+pub dilation: Option<u32>,
+#[serde(default)]
+pub backend: Backend,
+#[serde(default)]
+pub fc_shared_load_mem: bool,
+#[serde(default)]
+pub transport: Transport,
+pub struct DataDiskConfig {
+pub id: String,
+pub size_bytes: u64,
+pub guest_mount: String,
+pub struct DockerConfig {
+pub graph_size_bytes: u64,
+pub struct ContainerScratchConfig {
+pub name: String,
+pub size_bytes: u64,
+pub struct SandboxRecord {
+pub sandbox_id: String,
+#[serde(default)]
+pub pod_uid: Option<String>,
+#[serde(default)]
+pub pod_namespace: Option<String>,
+pub vm_id: String,
+pub guest_cid: u64,
+#[serde(default = "default_vcpus")]
+pub vcpus: u32,
+#[serde(default)]
+pub cpu_quota: Option<u64>,
+#[serde(default)]
+pub cpu_period: Option<u64>,
+#[serde(default)]
+pub vm_index: Option<u32>,
+#[serde(default)]
+pub cluster_id: Option<String>,
+#[serde(default)]
+pub pod_netns: Option<String>,
+#[serde(default)]
+pub agent_endpoint: Option<AgentEndpoint>,
+#[serde(default)]
+pub backend: Backend,
+pub created_at_unix: u64,
+#[serde(default)]
+pub agent_token: Option<String>,
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum Request {
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+pub struct TreeForkedBranch {
+pub node_id: String,
+pub guest_cids: Vec<u64>,
+#[serde(default)]
+pub agent_endpoints: Vec<AgentEndpoint>,
+#[serde(default)]
+pub fork_memory_full_copy: Vec<bool>,
+#[serde(default)]
+pub latency_ns: u64,
+#[serde(default = "default_dilation_one")]
+pub dilation: u32,
+#[serde(default)]
+pub pause_skew_ns: Option<u64>,
+pub struct VmInfo {
+pub vm_id: String,
+pub guest_cid: u64,
+pub state: String,
+pub sandbox_id: Option<String>,
+#[serde(default)]
+pub backend: Backend,
+#[serde(default)]
+pub jail: Option<JailInfo>,
+pub struct JailInfo {
+pub pid: u32,
+pub uid: u32,
+pub chroot: String,
+pub struct CpuMember {
+pub member: u32,
+pub vcpus: u32,
+#[serde(default)]
+pub cpu_percent: Option<f64>,
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Response {
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default = "default_vcpus")]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default = "default_dilation_one")]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default = "default_dilation_one")]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default = "default_tree_budget")]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+#[serde(default)]
+pub struct TreeSummary {
+pub tree_id: String,
+pub kind: String,
+pub nodes: usize,
+#[serde(default)]
+pub usage: TreeUsageInfo,
+#[serde(default = "default_tree_budget")]
+pub budget: TreeBudget,
+pub struct Client {
+# dilation.rs
+#[serde(rename_all = "snake_case")]
+pub enum DilationPolicyMode {
+pub struct DilationPolicyConfig {
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub window: Option<usize>,
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub saturated: Option<f64>,
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub quiet: Option<f64>,
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub cadence_ms: Option<u64>,
+#[serde(default, skip_serializing_if = "Option::is_none")]
+pub ladder: Option<Vec<u32>>,
+# guest.rs
+#[serde(rename_all = "snake_case")]
+pub enum Backend {
+#[serde(rename_all = "snake_case")]
+pub enum AgentEndpoint {
+# ksm.rs
+pub struct KsmProcStat {
+pub ksm_rmap_items: u64,
+pub ksm_merging_pages: u64,
+pub ksm_process_profit: i64,
+#[serde(default)]
+pub ksm_merge_any: String,
+pub struct KsmMember {
+pub ksm_merging_pages: u64,
+pub ksm_stat: KsmProcStat,
+# lib.rs
+# netjail.rs
+#[serde(rename_all = "snake_case")]
+pub enum EgressMode {
+pub struct CidrPort {
+pub cidr: String,
+pub port: u16,
+pub struct EgressPolicy {
+#[serde(default)]
+pub mode: EgressMode,
+#[serde(default)]
+pub allow: Vec<CidrPort>,
+#[serde(default)]
+pub allow_dns: Option<Ipv4Addr>,
+# snapshot.rs
+pub struct SnapshotNet {
+pub vm_index: u32,
+pub in_pod: bool,
+pub egress: crate::netjail::EgressPolicy,
+pub struct SnapshotDisk {
+pub index: usize,
+pub live_path: PathBuf,
+#[serde(default)]
+pub file: String,
+pub struct SnapshotRecord {
+pub snapshot_id: String,
+pub keyframe_uuid: String,
+#[serde(default)]
+pub content_digest: String,
+pub sandbox_id: String,
+#[serde(default)]
+pub pod_uid: Option<String>,
+#[serde(default)]
+pub pod_namespace: Option<String>,
+pub vm_id: String,
+pub name: String,
+#[serde(default)]
+pub labels: BTreeMap<String, String>,
+pub backend: Backend,
+pub created_at_unix: u64,
+pub bytes_mem: u64,
+pub bytes_disk: u64,
+pub incremental: bool,
+pub memory_mb: u64,
+pub vcpus: u32,
+#[serde(default)]
+pub cpu_quota: Option<u64>,
+#[serde(default)]
+pub cpu_period: Option<u64>,
+#[serde(default)]
+pub disks: Vec<SnapshotDisk>,
+#[serde(default)]
+pub net: Option<SnapshotNet>,
+# transport.rs
+#[serde(rename_all = "lowercase")]
+pub enum Transport {
+# tree.rs
+#[serde(rename_all = "lowercase")]
+pub enum NodeState {
+#[serde(rename_all = "lowercase")]
+pub enum PayloadKind {
+pub struct TreeBudget {
+pub max_live_vms: usize,
+pub max_live_ram_bytes: u64,
+pub max_disk_bytes: u64,
+pub max_chain_depth: usize,
+pub type NodeId = String;
+pub struct NodeInfo {
+pub id: NodeId,
+pub parent: Option<NodeId>,
+pub children: Vec<NodeId>,
+pub state: NodeState,
+pub dirty_page_count: u32,
+pub has_base_snapshot: bool,
+pub label: String,
+pub created_at_unix: u64,
+pub last_active_at_unix: u64,
+pub protected: bool,
+#[serde(default)]
+pub kind: PayloadKind,
+#[serde(default = "default_vm_count")]
+pub vm_count: u32,
+#[serde(default)]
+pub parked_disk_dirs: Vec<PathBuf>,
+#[serde(default)]
+pub auto_suspended: bool,
+#[serde(default)]
+pub base_identity: u64,
+#[serde(default)]
+pub retained_keyframes: Vec<RetainedKeyframe>,
+#[serde(default)]
+pub base_disk_bytes: Option<u64>,
+pub struct RetainedKeyframe {
+pub identity: u64,
+pub disk_bytes: u64,
+# version.rs
+pub const CONTROL_PROTO_NAME: &str = "k7d-control";
+pub const CONTROL_PROTO_VERSION: u32 = 3;
+pub const AGENT_PROTO_VERSION: u32 = 2;

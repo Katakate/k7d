@@ -433,6 +433,17 @@ pub fn is_cow(path: &Path) -> Result<bool, FcError> {
     Ok(shared > 0 && exclusive == 0)
 }
 
+/// Whether `a` and `b` are one file (same `st_dev` and `st_ino`): what a
+/// hard-linked `load.mem` must be to its point. [`is_cow`] cannot say
+/// it: a hard link of a reflinked `restore-N.mem` reports shared
+/// extents exactly as a fresh reflink does.
+pub fn same_inode(a: &Path, b: &Path) -> Result<bool, FcError> {
+    use std::os::unix::fs::MetadataExt;
+    let ma = std::fs::metadata(a).map_err(|e| stage_err(a, format!("stat: {e}")))?;
+    let mb = std::fs::metadata(b).map_err(|e| stage_err(b, format!("stat: {e}")))?;
+    Ok(ma.dev() == mb.dev() && ma.ino() == mb.ino())
+}
+
 fn stage_err(path: &Path, message: String) -> FcError {
     FcError::Stage {
         path: path.to_path_buf(),
@@ -513,6 +524,26 @@ mod tests {
         assert!(body.get("mem_file_path").is_none());
         assert!(body.get("network_overrides").is_none());
         assert_eq!(body["clock_realtime"], true);
+    }
+
+    /// A hard link is the point; a byte copy is not, whatever its bytes.
+    #[test]
+    fn same_inode_tells_a_hard_link_from_a_copy() {
+        let point = scratch("point.mem");
+        let link = scratch("link.mem");
+        let copy = scratch("copy.mem");
+        for p in [&point, &link, &copy] {
+            let _ = std::fs::remove_file(p);
+        }
+        std::fs::write(&point, [7u8; 4096]).expect("point");
+        std::fs::hard_link(&point, &link).expect("link");
+        std::fs::copy(&point, &copy).expect("copy");
+        assert!(same_inode(&link, &point).expect("stat"));
+        assert!(!same_inode(&copy, &point).expect("stat"));
+        assert!(same_inode(&point, &scratch("absent.mem")).is_err());
+        for p in [&point, &link, &copy] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     #[test]

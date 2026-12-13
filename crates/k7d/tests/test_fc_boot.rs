@@ -605,6 +605,8 @@ fn in_process_fc_config(vm_id: &str) -> FcConfig {
         drives: Vec::new(),
         net: None,
         track_dirty_pages: false,
+        share_load_mem: false,
+        pci: false,
     }
 }
 
@@ -772,6 +774,8 @@ fn test_fc_unsupported_operations_name_the_backend() {
             drives: Vec::new(),
             net: None,
             track_dirty_pages: false,
+            share_load_mem: false,
+            pci: false,
         },
         None,
     )
@@ -782,18 +786,11 @@ fn test_fc_unsupported_operations_name_the_backend() {
 
     // `.err()` rather than `.unwrap_err()`: several of these return a
     // `Vm` or a `Vec<Guest>` on the success side, and neither is
-    // `Debug`. `snapshot`, `prepare_fork_source` and an undilated
-    // `fork_batch` are supported (`test_fc_tree.rs`);
-    // a *dilated* fork is the refusal that remains on that path.
-    for (label, err) in [
-        ("warp_clock", guest.warp_clock(Duration::from_secs(1)).err()),
-        ("set_dilation", guest.set_dilation(4).err()),
-        (
-            "fork_batch(dilation)",
-            guest.fork_batch(&["a"], Some(4)).err(),
-        ),
-        ("as_native", guest.as_native().err()),
-    ] {
+    // `Debug`. `snapshot`, `prepare_fork_source` and `fork_batch` are
+    // supported (`test_fc_tree.rs`), and so are dilation and the clock
+    // warp on a host with the KVM patch (`test_dilation.rs`,
+    // `test_fc_warp.rs`).
+    for (label, err) in [("as_native", guest.as_native().err())] {
         let text = err
             .unwrap_or_else(|| panic!("{label} must fail on Firecracker, it succeeded"))
             .to_string();
@@ -802,6 +799,30 @@ fn test_fc_unsupported_operations_name_the_backend() {
             "{label} must return Unsupported naming the backend, got {text:?}"
         );
     }
+    // Same contract as the native live set, on any host: the kernel
+    // answers EBUSY to a runnable vCPU, so it is refused before the fd.
+    let running = guest
+        .set_dilation(4)
+        .expect_err("set_dilation on a running FC guest must be refused")
+        .to_string();
+    assert!(running.contains("pause it first"), "{running}");
+    let running = guest
+        .warp_clock(Duration::from_secs(1))
+        .expect_err("warp_clock on a running FC guest must be refused")
+        .to_string();
+    assert!(running.contains("pause it first"), "{running}");
+    // Paused, it needs the patch: stock modules refuse it by name.
+    guest.pause().expect("pause firecracker vm");
+    let warped = guest.warp_clock(Duration::from_secs(1));
+    if k7d::vm::host_supports_foreign_warp().expect("probe /dev/kvm") {
+        warped.expect("warp a paused FC guest on the patched host");
+    } else {
+        let stock = warped
+            .expect_err("warp_clock needs the KVM patch")
+            .to_string();
+        assert!(stock.contains("utils/kvm-dilation"), "{stock}");
+    }
+    guest.resume().expect("resume firecracker vm");
     assert!(
         guest.virtiofs_shares().is_empty(),
         "Firecracker has no vhost-user-fs device"
@@ -943,8 +964,11 @@ fn test_fc_fork_vm_child_answers_on_uds() {
     let (fork_id, fork_uds) = match call(
         &d,
         &Request::ForkVm {
-            vm_id: src_id.clone(),
+            vm_id: Some(src_id.clone()),
+            snapshot_id: None,
             sandbox_id: None,
+            pod_uid: None,
+            pod_namespace: None,
             pod_netns: None,
             dilation: None,
         },
@@ -1023,4 +1047,30 @@ fn test_fc_dump_serial_by_vm_id_cid_zero_is_not_a_match() {
         other => panic!("DumpSerial cid 0 must not dump the FC VM, got {other:?}"),
     }
     stop_vm(&d, &vm_id);
+}
+
+/// `take_vm_fd` goes through the spawn-time pidfd, never through the
+/// pid. A jailed VMM is init's child once the jailer exits, so a dead
+/// one is reaped and its pid may come back as another process that
+/// holds a VM fd: here, this test process, which holds exactly one.
+/// The same `/proc` listing through a live pidfd yields that fd; through
+/// the dead VMM's pidfd it must be `ESRCH`.
+#[test]
+fn test_fc_vm_fd_of_a_dead_vmm_is_esrch_not_another_process_fd() {
+    use std::os::fd::AsFd;
+    let kvm = kvm_ioctls::Kvm::new().expect("/dev/kvm");
+    let vm = kvm.create_vm().expect("KVM_CREATE_VM");
+    let me = std::process::id();
+
+    let live = k7d::seqmsg::pidfd_open(me).unwrap();
+    drop(k7d::fc::take_vm_fd(live.as_fd(), me).expect("this process holds exactly one VM fd"));
+
+    let mut vmm = Command::new("sleep").arg("60").spawn().unwrap();
+    let dead = k7d::seqmsg::pidfd_open(vmm.id()).unwrap();
+    vmm.kill().unwrap();
+    vmm.wait().unwrap();
+    let err = k7d::fc::take_vm_fd(dead.as_fd(), me)
+        .expect_err("a dead VMM's pidfd must not hand back this process's VM fd");
+    assert_eq!(err.raw_os_error(), Some(libc::ESRCH), "{err}");
+    drop(vm);
 }

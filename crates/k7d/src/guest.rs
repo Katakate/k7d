@@ -1,20 +1,16 @@
 //! Engine-agnostic guest handle (`enum Guest`).
 //!
-//! Today it ships a single arm, [`Guest::Native`], wrapping the in-process
-//! KVM [`Vm`](crate::vm::Vm); `Firecracker(FcVm)` follows. The control
-//! plane, tree, cluster tree and pool hold this type instead of `Vm` so
-//! those modules do not grow a second engine later.
+//! [`Guest::Native`] wraps the in-process KVM [`Vm`](crate::vm::Vm).
+//! [`Guest::Firecracker`] wraps a stock Firecracker microVM. The control
+//! plane, tree, cluster tree and pool hold this type instead of `Vm`.
 //!
 //! Coarse operations the daemon needs live on [`Guest`]. Fine-grained
 //! fork internals (`mem_span`, dirty bitmaps, `prepare_fork_source_in`,
 //! …) go through [`Guest::as_native`] / [`Guest::as_native_mut`], which
-//! cannot fail today and return [`GuestError::Unsupported`] once a
-//! non-native arm exists.
+//! return [`GuestError::Unsupported`] for a Firecracker guest.
 
 use std::path::Path;
 use std::time::{Duration, Instant};
-
-use serde::{Deserialize, Serialize};
 
 use crate::api::AgentClient;
 use crate::fc::{FcError, FcVm};
@@ -22,40 +18,7 @@ use crate::fork::ForkError;
 use crate::snapshot::SnapshotError;
 use crate::vm::{VirtiofsConfig, Vm, VmError};
 
-/// VMM engine a VM is created on.
-///
-/// Serde names are `"native"` and `"firecracker"`. Omitted fields
-/// deserialise as [`Backend::Native`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum Backend {
-    /// In-process KVM VMM (`crates/k7d/src/vm.rs`).
-    #[default]
-    Native,
-    /// Stock Firecracker + jailer. The arm does not exist yet —
-    /// `CreateVm` with this backend returns [`GuestError::Unsupported`].
-    Firecracker,
-}
-
-/// How a host-side client reaches the guest agent.
-///
-/// Native guests listen on vsock. Firecracker adds a vsock-UDS variant.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AgentEndpoint {
-    /// `AF_VSOCK` connect to `cid` on the host.
-    Vsock {
-        /// Guest vsock CID.
-        cid: u64,
-    },
-    /// Firecracker's vsock Unix-socket proxy: connect to `path`, send
-    /// `CONNECT <agent port>\n`, expect `OK <port>\n`
-    /// ([`AgentClient::connect_fc_uds`]).
-    FcUds {
-        /// Host path of the microVM's `run/v.sock`.
-        path: String,
-    },
-}
+pub use k7d_proto::{AgentEndpoint, Backend};
 
 /// A running (or paused) guest, regardless of VMM engine.
 ///
@@ -249,6 +212,16 @@ impl Guest {
         }
     }
 
+    /// Token a native agent is checking now. Firecracker has no
+    /// host-side token file; its vsock is the jail socket.
+    #[must_use]
+    pub fn current_agent_token(&self) -> Option<String> {
+        match self {
+            Self::Native(vm) => vm.current_agent_token(),
+            Self::Firecracker(_) => None,
+        }
+    }
+
     /// How a host client should reach the guest agent.
     #[must_use]
     pub fn agent_endpoint(&self) -> AgentEndpoint {
@@ -291,6 +264,16 @@ impl Guest {
     pub fn guest_cid(&self) -> Option<u64> {
         match self {
             Self::Native(vm) => Some(vm.guest_cid()),
+            Self::Firecracker(_) => None,
+        }
+    }
+
+    /// Agent token a native VM issued. Firecracker guests are not given
+    /// one by this path; their vsock is the jail socket.
+    #[must_use]
+    pub fn agent_token(&self) -> Option<String> {
+        match self {
+            Self::Native(vm) => vm.current_agent_token(),
             Self::Firecracker(_) => None,
         }
     }
@@ -366,7 +349,8 @@ impl Guest {
 
     /// Batched warm fork. Native: wraps [`Vm::fork_warm_batch`].
     /// Firecracker: a point plus one `LoadSnapshot` per child
-    /// ([`FcVm::fork_batch`]); `dilation` is refused by name.
+    /// ([`FcVm::fork_batch`]); children load paused and resume at
+    /// `dilation`, or at the point's factor when `None`.
     pub fn fork_batch(
         &mut self,
         fork_ids: &[&str],
@@ -378,10 +362,7 @@ impl Guest {
                 Ok(vms.into_iter().map(Guest::from).collect())
             }
             Self::Firecracker(vm) => {
-                if dilation.is_some() {
-                    return fc_unsupported("fork_batch with dilation");
-                }
-                let (_, children) = vm.fork_batch(fork_ids.len())?;
+                let (_, children) = vm.fork_batch(fork_ids.len(), dilation)?;
                 Ok(children.into_iter().map(Guest::from).collect())
             }
         }
@@ -429,28 +410,36 @@ impl Guest {
         }
     }
 
-    /// Advance the guest-visible clock. Native: [`Vm::warp_clock`].
-    ///
-    /// Firecracker: unsupported, permanently. Time warp is an RL-only
-    /// feature built on k7d owning the guest's kvmclock; Firecracker
-    /// exposes no API for it.
+    /// Advance the paused guest's clock. Native: [`Vm::warp_clock`].
+    /// Firecracker: the same warp on fds taken from the jailed VMM
+    /// ([`FcVm::warp_clock`]); needs the carried KVM patch.
     pub fn warp_clock(&self, delta: Duration) -> Result<(), GuestError> {
         match self {
             Self::Native(vm) => vm.warp_clock(delta)?,
-            Self::Firecracker(_) => return fc_unsupported("warp_clock"),
+            Self::Firecracker(vm) => vm.warp_clock(&vm.kvm_fds()?, delta)?,
         }
         Ok(())
     }
 
-    /// Change the live dilation factor. Native:
-    /// [`Vm::set_dilation_live`]. Firecracker: unsupported,
-    /// permanently — same reason as [`Self::warp_clock`].
+    /// Change the dilation factor of a **paused** guest. Native:
+    /// [`Vm::set_dilation_live`]. Firecracker: [`FcVm::set_dilation`],
+    /// through a copy of the jailed VMM's VM fd; needs the carried KVM
+    /// patch's foreign-caller attribute and is refused without it.
     pub fn set_dilation(&mut self, factor: u32) -> Result<(), GuestError> {
         match self {
             Self::Native(vm) => vm.set_dilation_live(factor)?,
-            Self::Firecracker(_) => return fc_unsupported("set_dilation"),
+            Self::Firecracker(vm) => vm.set_dilation(factor)?,
         }
         Ok(())
+    }
+
+    /// Time dilation factor now (1 = wall-clock rate).
+    #[must_use]
+    pub fn dilation(&self) -> u32 {
+        match self {
+            Self::Native(vm) => vm.dilation(),
+            Self::Firecracker(vm) => vm.dilation(),
+        }
     }
 
     /// Kernel TIDs of running vCPU threads. Native: [`Vm::vcpu_kernel_tids`].
@@ -478,6 +467,68 @@ pub fn native_vms_mut(guests: &mut [Guest]) -> Result<Vec<&mut Vm>, GuestError> 
 /// Unwrap a slice of [`Guest::Firecracker`].
 pub fn fc_vms_mut(guests: &mut [Guest]) -> Result<Vec<&mut FcVm>, GuestError> {
     guests.iter_mut().map(Guest::as_fc_mut).collect()
+}
+
+/// [`crate::vm::set_dilation_lockstep`] over guests of either backend:
+/// pause all, set every factor, resume all, putting members already
+/// switched back if one refuses. An all-native set goes to the native
+/// function unchanged.
+pub fn set_dilation_lockstep(
+    guests: &mut [&mut Guest],
+    factor: u32,
+) -> Result<Duration, GuestError> {
+    if guests.iter().all(|g| g.backend() == Backend::Native) {
+        let mut natives: Vec<&mut Vm> = guests
+            .iter_mut()
+            .map(|g| g.as_native_mut())
+            .collect::<Result<_, _>>()?;
+        return Ok(crate::vm::set_dilation_lockstep(&mut natives, factor)?);
+    }
+    if factor == 0 || factor > crate::vm::MAX_DILATION {
+        return Err(VmError::DilationFactor(factor).into());
+    }
+    let started = Instant::now();
+    let resume_failures = std::cell::RefCell::new(Vec::<String>::new());
+    let mut guard = scopeguard::guard(guests, |guests| {
+        for (i, g) in guests.iter_mut().enumerate() {
+            if g.paused() {
+                if let Err(e) = g.resume() {
+                    log::error!("set_dilation_lockstep: VM {i} did not resume: {e}");
+                    resume_failures.borrow_mut().push(format!("VM {i} ({e})"));
+                }
+            }
+        }
+    });
+    let before: Vec<u32> = guard.iter().map(|g| g.dilation()).collect();
+    for g in guard.iter_mut() {
+        g.pause()?;
+    }
+    for i in 0..guard.len() {
+        if let Err(e) = guard[i].set_dilation(factor) {
+            let undone: Vec<String> = (0..i)
+                .filter_map(|j| {
+                    let back = guard[j].set_dilation(before[j]);
+                    back.err()
+                        .map(|e| format!("VM {j} stuck at x{factor} ({e})"))
+                })
+                .collect();
+            drop(guard);
+            if undone.is_empty() {
+                return Err(e);
+            }
+            return Err(VmError::SetDilation {
+                factor,
+                reason: format!("{e}; rolling the cluster back left {}", undone.join(", ")),
+            }
+            .into());
+        }
+    }
+    drop(guard);
+    let failures = resume_failures.into_inner();
+    if !failures.is_empty() {
+        return Err(VmError::DilationResume(failures.join(", ")).into());
+    }
+    Ok(started.elapsed())
 }
 
 /// `max − min` of pause-completion timestamps, in nanoseconds.

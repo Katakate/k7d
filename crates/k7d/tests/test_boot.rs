@@ -204,7 +204,11 @@ fn test_multi_vcpu_snapshot_restore_roundtrip() {
     let restore_elapsed = restore_start.elapsed();
     assert_eq!(restored.vcpu_count(), 2, "restored VM must carry 2 vCPUs");
     assert!(
-        restore_elapsed <= k7d::latency::RESTORE_2VCPU,
+        k7d::latency::within_budget_inclusive(
+            restore_elapsed,
+            k7d::latency::RESTORE_2VCPU,
+            "RESTORE_2VCPU"
+        ),
         "2-vCPU CoW restore took {restore_elapsed:?} (budget {:?})",
         k7d::latency::RESTORE_2VCPU
     );

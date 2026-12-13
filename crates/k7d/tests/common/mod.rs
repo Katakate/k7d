@@ -16,6 +16,7 @@
 
 pub mod coreos;
 pub mod ml_platform;
+pub mod okd;
 pub mod tree_fork_budget;
 pub mod ubuntu;
 pub mod ubuntu_helm;
@@ -706,41 +707,39 @@ pub fn wait_for_k3s_ready() {
 
 /// Make containerd forward `k7d.katakate.org/*` pod
 /// annotations into the sandbox OCI spec (`pod_annotations` in the k7
-/// runtime config). Without it the shim never sees `cluster-id` /
-/// `image-slots` / `fork-vm-index` on kubectl-deployed pods.
+/// and, when registered, k7-fc runtime config). Without it the shim
+/// never sees `cluster-id` / `tree-*` / `backend` / `fork-vm-index` on
+/// kubectl-deployed pods. A narrower key list counts as missing.
 /// Idempotent: patches the k3s containerd config template only when
-/// the line is missing, then restarts k3s and waits for full
+/// the wildcard is missing, then restarts k3s and waits for full
 /// convergence (apiserver + coredns Ready).
 pub fn ensure_pod_annotations_forwarded() {
     const CANDIDATES: [&str; 2] = [
         "/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.tmpl",
         "/var/lib/rancher/k3s/agent/etc/containerd/config.toml.tmpl",
     ];
-    const MARKER: &str = "runtime_type = \"io.containerd.k7.v1\"";
     let mut found = false;
     let mut patched = false;
     for path in CANDIDATES {
-        let Ok(text) = std::fs::read_to_string(path) else {
+        let Ok(mut text) = std::fs::read_to_string(path) else {
             continue;
         };
         if !text.contains("runtimes.k7]") {
             continue;
         }
         found = true;
-        if text.contains("pod_annotations") {
-            continue;
+        let mut changed = false;
+        for table in ["k7", "k7-fc"] {
+            if let Some(new) = forward_all_annotations(&text, table, path) {
+                text = new;
+                changed = true;
+            }
         }
-        assert!(
-            text.contains(MARKER),
-            "k7 runtime block in {path} has no `{MARKER}` line to anchor the patch"
-        );
-        let new = text.replace(
-            MARKER,
-            &format!("{MARKER}\n  pod_annotations = [\"k7d.katakate.org/*\"]"),
-        );
-        std::fs::write(path, new).unwrap_or_else(|e| panic!("write {path}: {e}"));
-        eprintln!("  patched {path} with pod_annotations forwarding");
-        patched = true;
+        if changed {
+            std::fs::write(path, &text).unwrap_or_else(|e| panic!("write {path}: {e}"));
+            eprintln!("  patched {path} with pod_annotations forwarding");
+            patched = true;
+        }
     }
     assert!(
         found,
@@ -753,6 +752,35 @@ pub fn ensure_pod_annotations_forwarded() {
         // reprogrammed the host dataplane.
         wait_for_k3s_ready();
     }
+}
+
+/// `text` with the `[...runtimes.<table>]` table forwarding
+/// `k7d.katakate.org/*`, or `None` when it already does or the table is
+/// absent. Only that table is read or edited: the k7 and k7-fc blocks
+/// share a `runtime_type` line, and one node had a docker-only list.
+fn forward_all_annotations(text: &str, table: &str, path: &str) -> Option<String> {
+    const LINE: &str = "pod_annotations = [\"k7d.katakate.org/*\"]";
+    let header = format!("runtimes.{table}]");
+    let start = text.find(&header)?;
+    let body = start + header.len();
+    let end = text[body..]
+        .match_indices('\n')
+        .find(|(i, _)| text[body + i + 1..].trim_start().starts_with('['))
+        .map_or(text.len(), |(i, _)| body + i);
+    let block = &text[start..end];
+    if block.contains("\"k7d.katakate.org/*\"") {
+        return None;
+    }
+    let line_end = |i: usize| start + block[i..].find('\n').map_or(block.len(), |n| i + n);
+    Some(if let Some(i) = block.find("pod_annotations") {
+        format!("{}{LINE}{}", &text[..start + i], &text[line_end(i)..])
+    } else {
+        let i = block.find("runtime_type").unwrap_or_else(|| {
+            panic!("{table} runtime block in {path} has no `runtime_type` line to anchor the patch")
+        });
+        let at = line_end(i);
+        format!("{}\n  {LINE}{}", &text[..at], &text[at..])
+    })
 }
 
 /// Shim toml the `k7-fc` containerd runtime's `ConfigPath` points at.

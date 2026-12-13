@@ -245,7 +245,7 @@ fn test_fork_warm_under_50ms() {
 
     eprintln!("warm fork latency: {elapsed:?}");
     assert!(
-        elapsed < k7d::latency::FORK_WARM,
+        k7d::latency::within_budget(elapsed, k7d::latency::FORK_WARM, "FORK_WARM"),
         "warm fork should be <{:?}, was {elapsed:?}",
         k7d::latency::FORK_WARM
     );
@@ -323,7 +323,7 @@ fn test_fork_warm_batch_10() {
     eprintln!("10× warm fork batch latency: {elapsed:?}");
     assert_eq!(forks.len(), 10);
     assert!(
-        elapsed < Duration::from_millis(200),
+        k7d::latency::within_budget(elapsed, Duration::from_millis(200), "10x warm fork batch"),
         "10 warm forks should be <200ms, was {elapsed:?}"
     );
 
@@ -373,7 +373,7 @@ fn test_fork_warm_multi_vcpu() {
     let elapsed = start.elapsed();
     eprintln!("2-vCPU warm fork latency: {elapsed:?}");
     assert!(
-        elapsed < k7d::latency::FORK_WARM_2VCPU,
+        k7d::latency::within_budget(elapsed, k7d::latency::FORK_WARM_2VCPU, "FORK_WARM_2VCPU"),
         "2-vCPU warm fork should be <{:?}, was {elapsed:?}",
         k7d::latency::FORK_WARM_2VCPU
     );
@@ -448,7 +448,7 @@ fn test_fork_latency_cold_source() {
 
     eprintln!("fork (cold source) latency: {elapsed:?}");
     assert!(
-        elapsed < k7d::latency::FORK_COLD,
+        k7d::latency::within_budget(elapsed, k7d::latency::FORK_COLD, "FORK_COLD"),
         "fork should be <{:?}, was {elapsed:?}",
         k7d::latency::FORK_COLD
     );

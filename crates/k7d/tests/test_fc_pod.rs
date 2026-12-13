@@ -8,8 +8,8 @@
 //! writable disks, its network, `kubectl exec`, and `kubectl logs`
 //! working" — and every one of those crosses the shim.
 //!
-//! The negative half matters as much: virtiofs, time warp and dilation
-//! have no Firecracker implementation, and each must fail by name
+//! The negative half matters as much: virtiofs and time warp have no
+//! Firecracker implementation, and each must fail by name
 //! rather than degrade into a pod that boots without the thing it
 //! asked for.
 
@@ -563,8 +563,11 @@ spec:
 // ── 5. Everything Firecracker cannot do, refused by name ─────────────
 
 /// A hostPath volume has no Firecracker implementation (virtiofs is
-/// native-only, forever), and a `WarpClock` against an FC VM has none
-/// either. Both must say so.
+/// native-only, forever). A `WarpClock` against an FC VM needs the
+/// carried KVM patch, which `make check` never has loaded, so there it
+/// must fail naming the patch — after the node broker handed over the
+/// VMM's KVM fds (`fc.vm_fd`, `fc.vcpu_fds`) and with the VM resumed.
+/// `test_fc_warp.rs` is the patched half.
 #[test]
 fn test_fc_pod_hostpath_and_warp_are_refused() {
     let _guard = ensure_fc_node();
@@ -630,7 +633,7 @@ spec:
         pod_diagnosis(&pod)
     );
 
-    // And the time-warp verbs, against a live FC VM.
+    // And the time warp, against a live FC VM on stock modules.
     let live = common::unique_name("test-fc-warp");
     kubectl_delete_pod(&live);
     let _live_guard = PodGuard(live.clone());
@@ -664,11 +667,20 @@ spec:
         .expect("warp_clock")
     {
         k7d::control::Response::Error { message } => assert!(
-            message.contains("warp_clock") && message.contains("Firecracker"),
-            "warp_clock on Firecracker must name the op and the backend: {message}"
+            message.contains("warp_clock") && message.contains("utils/kvm-dilation"),
+            "warp_clock on Firecracker over stock KVM must name the op and the patch: {message}"
         ),
-        other => panic!("warp_clock must be Unsupported on Firecracker: {other:?}"),
+        other => panic!("warp_clock on Firecracker over stock KVM must fail: {other:?}"),
     }
+    let phase = Command::new("kubectl")
+        .args(["exec", &live, "--", "echo", "alive"])
+        .output()
+        .expect("kubectl exec");
+    assert!(
+        phase.status.success(),
+        "a refused warp must leave the VM resumed: {}",
+        String::from_utf8_lossy(&phase.stderr)
+    );
 }
 
 // ── 6. The jail, audited from the host ───────────────────────────────

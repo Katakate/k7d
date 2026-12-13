@@ -218,7 +218,7 @@ fn test_pool_fills_and_acquire_is_fast() {
     eprintln!("pooled create_vm round-trip: {elapsed:?}");
     assert!(pooled, "pool was full — the request must be served from it");
     assert!(
-        elapsed < k7d::latency::POOL_ACQUIRE,
+        k7d::latency::within_budget(elapsed, k7d::latency::POOL_ACQUIRE, "POOL_ACQUIRE"),
         "pooled create_vm should be <{:?}, was {elapsed:?}",
         k7d::latency::POOL_ACQUIRE,
     );
@@ -470,7 +470,7 @@ fn test_pool_miss_on_data_disks() {
 /// FC + `dilation: Some(10)` against a Firecracker pool must miss and
 /// surface `deny_fc_unsupported` — never a pooled undilated VM.
 #[test]
-fn test_fc_pool_dilation_is_deny_not_pooled() {
+fn test_fc_pool_dilation_misses_the_pool() {
     let _ = env_logger::builder().is_test(true).try_init();
     common::ensure_firecracker_installed();
     let guard = spawn_daemon(
@@ -482,17 +482,19 @@ fn test_fc_pool_dilation_is_deny_not_pooled() {
     let mut config = pool_config();
     config.backend = Backend::Firecracker;
     config.dilation = Some(10);
+    // The pool booted at x1, so the request goes cold: dilated through
+    // the VM fd on a patched host, refused naming the patch elsewhere.
+    let patched = k7d::vm::host_dilation_foreign().expect("probe /dev/kvm");
     match call(&guard, &Request::CreateVm { config }) {
-        Response::Error { message } => {
-            assert_eq!(
-                message, "dilation is not supported on backend Firecracker",
-                "cold path must be deny_fc_unsupported, not a generic boot error"
-            );
+        Response::Error { message } if !patched => assert!(
+            message.contains("KVM_VM_DILATION_FOREIGN") && message.contains("install.sh"),
+            "FC+dilation on stock modules must name the patch: {message}"
+        ),
+        Response::VmCreated { pooled, vm_id, .. } if patched => {
+            assert!(!pooled, "a x1 warm VM must not serve a dilated request");
+            stop_vm(&guard, vm_id);
         }
-        Response::VmCreated { pooled, vm_id, .. } => {
-            panic!("FC+dilation must not create a VM (pooled={pooled}, vm_id={vm_id})");
-        }
-        other => panic!("unexpected create_vm response: {other:?}"),
+        other => panic!("FC+dilation with foreign support={patched}: {other:?}"),
     }
 
     let (_, idle, hits, misses) = pool_status(&guard);

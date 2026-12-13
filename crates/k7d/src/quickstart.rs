@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use crate::control::{Client, Request, Response, TreeForkedBranch, VmConfig};
-use crate::tree::TreeBudget;
+use k7d_proto::TreeBudget;
 
 /// Wall-clocks from one quickstart run.
 #[derive(Debug, Clone)]

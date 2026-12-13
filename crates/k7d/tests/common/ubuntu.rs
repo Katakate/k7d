@@ -180,12 +180,24 @@ pub fn node_cmdline(guest_ip: Ipv4Addr) -> String {
 pub struct NodeCmdlineExtra<'a> {
     pub k3s: Option<&'a str>,
     pub cni: Option<&'a str>,
+    /// `(pod CIDR, service CIDR, cluster DNS)` written as
+    /// `k7d.podcidr=` / `k7d.svccidr=` / `k7d.clusterdns=`.
+    /// `None` leaves the tokens off, which is the baked-in
+    /// `10.244.0.0/16`, `10.245.0.0/16`, `10.245.0.10`.
+    pub cidrs: Option<(&'a str, &'a str, &'a str)>,
 }
 
 /// Like [`node_cmdline`], with an optional `k7d.k3s=` spec
 /// (`server|agent,<server-ip>,<token>`).
 pub fn node_cmdline_ex(guest_ip: Ipv4Addr, k3s: Option<&str>) -> String {
-    node_cmdline_with(guest_ip, NodeCmdlineExtra { k3s, cni: None })
+    node_cmdline_with(
+        guest_ip,
+        NodeCmdlineExtra {
+            k3s,
+            cni: None,
+            cidrs: None,
+        },
+    )
 }
 
 /// Like [`node_cmdline_ex`], with an optional `k7d.cni=` token.
@@ -207,6 +219,19 @@ pub fn node_cmdline_with(guest_ip: Ipv4Addr, extra: NodeCmdlineExtra<'_>) -> Str
             other => panic!("k7d.cni must be flannel or none, got {other:?}"),
         }
     }
+    if let Some((pod, svc, dns)) = extra.cidrs {
+        for (name, value) in [
+            ("k7d.podcidr", pod),
+            ("k7d.svccidr", svc),
+            ("k7d.clusterdns", dns),
+        ] {
+            assert!(
+                !value.is_empty() && !value.contains(char::is_whitespace),
+                "{name}={value:?} is empty or has whitespace"
+            );
+            cmd.push_str(&format!(" {name}={value}"));
+        }
+    }
     cmd
 }
 
@@ -215,7 +240,16 @@ pub fn build_node_vm(image: &NodeImage, disk: &VmDisk, tap: TapDevice) -> Vm {
 }
 
 pub fn build_node_vm_ex(image: &NodeImage, disk: &VmDisk, tap: TapDevice, k3s: Option<&str>) -> Vm {
-    build_node_vm_with(image, disk, tap, NodeCmdlineExtra { k3s, cni: None })
+    build_node_vm_with(
+        image,
+        disk,
+        tap,
+        NodeCmdlineExtra {
+            k3s,
+            cni: None,
+            cidrs: None,
+        },
+    )
 }
 
 pub fn build_node_vm_with(

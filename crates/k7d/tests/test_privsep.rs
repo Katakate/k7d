@@ -1548,8 +1548,11 @@ fn test_a_firecracker_vm_boots_and_forks_under_the_split() {
     let (child_id, child_uds) = match call(
         &pair,
         &Request::ForkVm {
-            vm_id: vm_id.clone(),
+            vm_id: Some(vm_id.clone()),
+            snapshot_id: None,
             sandbox_id: None,
+            pod_uid: None,
+            pod_namespace: None,
             pod_netns: None,
             dilation: None,
         },
@@ -1579,6 +1582,120 @@ fn test_a_firecracker_vm_boots_and_forks_under_the_split() {
     );
 
     for id in [child_id, vm_id] {
+        match call(&pair, &Request::StopVm { vm_id: id.clone() }) {
+            Response::Ok => {}
+            other => panic!("stop {id}: {other:?}"),
+        }
+    }
+}
+
+/// `fc_shared_load_mem` under the split: the node broker stages each
+/// fork child's jailed `load.mem` as a hard link of the parent's
+/// `restore-N.mem`, so siblings fault one page cache, and the child
+/// still boots from it.
+///
+/// The inode is the assertion. A reflink would boot just as well and
+/// differ only in that every sibling gets its own page cache, which no
+/// guest-side check can see.
+#[test]
+fn test_a_shared_load_mem_fork_child_maps_the_parents_point_under_the_split() {
+    use std::os::unix::fs::MetadataExt;
+    let pair = start_pair();
+    let (vm_id, uds) = match call(
+        &pair,
+        &Request::CreateVm {
+            config: VmConfig {
+                memory_mb: 512,
+                vcpus: 1,
+                backend: k7d::guest::Backend::Firecracker,
+                fc_shared_load_mem: true,
+                ..VmConfig::default()
+            },
+        },
+    ) {
+        Response::VmCreated {
+            vm_id,
+            agent_endpoint: Some(k7d::guest::AgentEndpoint::FcUds { path }),
+            ..
+        } => (vm_id, PathBuf::from(path)),
+        other => panic!("create a shared-load-mem FC VM: {other:?}\n{}", journal()),
+    };
+    k7d::api::AgentClient::connect_fc_uds(&uds, 1024, Duration::from_secs(90))
+        .unwrap_or_else(|e| panic!("dial the parent at {}: {e}\n{}", uds.display(), journal()));
+    // `<vm_dir>/root/run/v.sock`: points live in `<vm_dir>/snap`, the
+    // child's jailed copy in `<vm_dir>/root/snap/load.mem`.
+    let vm_dir = |uds: &Path| uds.ancestors().nth(3).expect("vm_dir").to_path_buf();
+    let parent_snap = vm_dir(&uds).join("snap");
+
+    let mut children = Vec::new();
+    for round in 0..2 {
+        let (child_id, child_uds) = match call(
+            &pair,
+            &Request::ForkVm {
+                vm_id: Some(vm_id.clone()),
+                snapshot_id: None,
+                sandbox_id: None,
+                pod_uid: None,
+                pod_namespace: None,
+                pod_netns: None,
+                dilation: None,
+            },
+        ) {
+            Response::VmForked {
+                vm_id,
+                agent_endpoint: Some(k7d::guest::AgentEndpoint::FcUds { path }),
+                ..
+            } => (vm_id, PathBuf::from(path)),
+            other => panic!("fork {round} under the split: {other:?}\n{}", journal()),
+        };
+        let load = vm_dir(&child_uds).join("root/snap/load.mem");
+        let meta =
+            std::fs::metadata(&load).unwrap_or_else(|e| panic!("stat {}: {e}", load.display()));
+        let points: Vec<_> = std::fs::read_dir(&parent_snap)
+            .unwrap_or_else(|e| panic!("read {}: {e}", parent_snap.display()))
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("restore-") && name.ends_with(".mem")
+            })
+            .map(|e| e.path())
+            .collect();
+        assert!(
+            points.iter().any(|p| std::fs::metadata(p)
+                .is_ok_and(|m| m.dev() == meta.dev() && m.ino() == meta.ino())),
+            "child {round}'s {} (ino {}, nlink {}) is not a hard link of any of {points:?}",
+            load.display(),
+            meta.ino(),
+            meta.nlink()
+        );
+        assert!(
+            meta.nlink() >= 2,
+            "{} has nlink {}",
+            load.display(),
+            meta.nlink()
+        );
+        assert_eq!(
+            meta.mode() & 0o777,
+            0o444,
+            "{} must stay read-only",
+            load.display()
+        );
+        let mut agent =
+            k7d::api::AgentClient::connect_fc_uds(&child_uds, 1024, Duration::from_secs(90))
+                .unwrap_or_else(|e| {
+                    panic!(
+                        "dial child {round} at {}: {e}\n{}",
+                        child_uds.display(),
+                        journal()
+                    )
+                });
+        agent
+            .exec(&["true"])
+            .expect("exec in the shared-load-mem child");
+        children.push(child_id);
+    }
+
+    for id in children.into_iter().chain([vm_id]) {
         match call(&pair, &Request::StopVm { vm_id: id.clone() }) {
             Response::Ok => {}
             other => panic!("stop {id}: {other:?}"),

@@ -36,7 +36,7 @@ pub fn new_sessions() -> PtySessions {
 /// Everything the bridge thread needs, captured at `Start` time.
 pub struct PtyBridgeParams {
     /// How to reach the sandbox VM's guest agent.
-    pub endpoint: k7d::guest::AgentEndpoint,
+    pub endpoint: k7d_proto::AgentEndpoint,
     /// Container name inside the guest.
     pub container: String,
     /// containerd exec id (registry key).

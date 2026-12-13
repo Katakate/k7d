@@ -10,183 +10,28 @@
 
 mod container;
 mod exec;
+mod fixup;
 mod health;
 mod service;
 
+use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader};
 use std::os::unix::io::FromRawFd;
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 
 use container::ContainerManager;
-use serde::{Deserialize, Serialize};
+use k7d_proto::agent::{Request, Response, ServiceInfo};
+use k7d_proto::AGENT_VSOCK_PORT as VSOCK_PORT;
 use service::{ServiceStatus, Supervisor};
 
 const AGENT_VERSION: &str = "0.1.0";
 const SERIAL_DEVICE: &str = "/dev/ttyS1";
-const VSOCK_PORT: u32 = 1024;
 const DEFAULT_OUTPUT_LIMIT: usize = 1024 * 1024; // 1 MiB
 
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type")]
-enum Request {
-    #[serde(rename = "ping")]
-    Ping,
-    #[serde(rename = "exec")]
-    Exec { id: String, args: Vec<String> },
-    #[serde(rename = "write_file")]
-    WriteFile { path: String, data: String },
-    #[serde(rename = "read_file")]
-    ReadFile { path: String },
-    #[serde(rename = "container_start")]
-    ContainerStart { name: String, bundle: String },
-    #[serde(rename = "container_exec")]
-    ContainerExec {
-        name: String,
-        id: String,
-        args: Vec<String>,
-    },
-    /// Interactive PTY exec. Handled by the connection loop
-    /// (not `handle_request`) — after the handshake the connection is
-    /// consumed by [`exec::run_pty_session`] for streaming.
-    #[serde(rename = "container_exec_pty")]
-    ContainerExecPty {
-        name: String,
-        id: String,
-        args: Vec<String>,
-        term: String,
-        rows: u16,
-        cols: u16,
-    },
-    #[serde(rename = "container_wait_exec")]
-    ContainerWaitExec { id: String },
-    #[serde(rename = "container_stop")]
-    ContainerStop { name: String },
-    #[serde(rename = "container_list")]
-    ContainerList,
-    #[serde(rename = "container_output")]
-    ContainerOutput {
-        name: String,
-        #[serde(default)]
-        offset: u64,
-        #[serde(default)]
-        limit: usize,
-    },
-    #[serde(rename = "container_wait")]
-    ContainerWait { name: String },
-    /// Non-blocking exit probe. The shim's per-container
-    /// exit watcher polls this over its own vsock connection (the
-    /// blocking `container_wait` would outlive the client's 30s read
-    /// deadline for any long-running container).
-    #[serde(rename = "container_wait_poll")]
-    ContainerWaitPoll { name: String },
-    #[serde(rename = "container_signal")]
-    ContainerSignal { name: String, signal: i32 },
-    /// How much writable space this container is using, and
-    /// out of what capacity. Measured in the guest because the host
-    /// sees only the sparse image's allocated blocks, which never
-    /// shrink on delete and say nothing per container.
-    #[serde(rename = "container_usage")]
-    ContainerUsage { name: String },
-    /// Mount a virtio-blk device whose backing file
-    /// the host filled AFTER boot (spare image slot). `BLKFLSBUF`
-    /// first — the kernel partition-scanned a few sectors of the
-    /// then-empty device at probe time and those stale cached pages
-    /// must be dropped before the filesystem mounts.
-    #[serde(rename = "mount_blk")]
-    MountBlk {
-        device: String,
-        fstype: String,
-        mountpoint: String,
-        ro: bool,
-    },
-}
-
-#[derive(Debug, Serialize)]
-#[serde(tag = "type")]
-enum Response {
-    #[serde(rename = "pong")]
-    Pong {
-        version: String,
-        services: Vec<PongService>,
-    },
-    #[serde(rename = "exec_result")]
-    ExecResult {
-        id: String,
-        exit_code: i32,
-        stdout: String,
-        stderr: String,
-    },
-    #[serde(rename = "write_file_result")]
-    WriteFileResult { ok: bool, error: String },
-    #[serde(rename = "read_file_result")]
-    ReadFileResult {
-        ok: bool,
-        data: String,
-        error: String,
-    },
-    #[serde(rename = "container_start_result")]
-    ContainerStartResult { ok: bool, error: String },
-    #[serde(rename = "container_exec_result")]
-    ContainerExecResult { ok: bool, id: String, error: String },
-    #[serde(rename = "container_wait_exec_result")]
-    ContainerWaitExecResult {
-        id: String,
-        done: bool,
-        exit_code: i32,
-        stdout: String,
-        stderr: String,
-    },
-    #[serde(rename = "container_stop_result")]
-    ContainerStopResult { ok: bool, error: String },
-    #[serde(rename = "container_list_result")]
-    ContainerListResult { containers: Vec<String> },
-    #[serde(rename = "container_output_result")]
-    ContainerOutputResult {
-        ok: bool,
-        stdout: String,
-        stderr: String,
-        error: String,
-    },
-    #[serde(rename = "container_wait_result")]
-    ContainerWaitResult {
-        ok: bool,
-        exit_code: i32,
-        error: String,
-    },
-    #[serde(rename = "container_wait_poll_result")]
-    ContainerWaitPollResult {
-        ok: bool,
-        done: bool,
-        exit_code: i32,
-        error: String,
-    },
-    #[serde(rename = "container_signal_result")]
-    ContainerSignalResult { ok: bool, error: String },
-    #[serde(rename = "container_usage_result")]
-    ContainerUsageResult {
-        ok: bool,
-        used_bytes: u64,
-        capacity_bytes: u64,
-        /// The capacity is this container's alone, i.e. a real limit.
-        dedicated: bool,
-        error: String,
-    },
-    #[serde(rename = "mount_blk_result")]
-    MountBlkResult { ok: bool, error: String },
-}
-
-#[derive(Debug, Serialize)]
-struct PongService {
-    name: String,
-    pid: u32,
-    ready: bool,
-    restarts: u32,
-}
-
-impl From<ServiceStatus> for PongService {
+impl From<ServiceStatus> for ServiceInfo {
     fn from(s: ServiceStatus) -> Self {
         Self {
             name: s.name,
@@ -268,8 +113,9 @@ fn handle_request(
             services: supervisor
                 .status()
                 .into_iter()
-                .map(PongService::from)
+                .map(ServiceInfo::from)
                 .collect(),
+            proto_version: k7d_proto::AGENT_PROTO_VERSION,
         },
         Request::Exec { id, args } => {
             if args.is_empty() {
@@ -490,6 +336,265 @@ fn handle_request(
                 error: e,
             },
         },
+        Request::Auth { .. } => Response::AuthResult {
+            ok: false,
+            error: match agent_token() {
+                AgentToken::Open => "this agent was booted without k7d.agent_token; \
+                                     a token means nothing to it"
+                    .to_string(),
+                _ => "auth is only accepted as the first line of a connection".to_string(),
+            },
+        },
+        Request::RotateToken { mut token } => {
+            let result = install_rotated_token(&token);
+            zero_string(&mut token);
+            match result {
+                Ok(()) => Response::RotateTokenResult {
+                    ok: true,
+                    error: String::new(),
+                },
+                Err(e) => Response::RotateTokenResult {
+                    ok: false,
+                    error: e,
+                },
+            }
+        }
+        Request::PostFork {
+            entropy,
+            hostname,
+            machine_id,
+            ssh_host_keys,
+        } => {
+            let req = fixup::PostForkRequest {
+                entropy,
+                hostname,
+                machine_id,
+                ssh_host_keys,
+            };
+            let report = fixup::post_fork(&req);
+            eprintln!(
+                "k7-agent: post_fork ok={} reseeded={} hostname={:?} machine_id={} \
+                 ssh_host_keys={} hooks={} garp={:?} {}",
+                report.ok,
+                report.reseeded,
+                report.hostname,
+                !report.machine_id.is_empty(),
+                report.ssh_host_keys.len(),
+                report.hooks.len(),
+                report.garp,
+                report.error
+            );
+            Response::PostForkResult {
+                ok: report.ok,
+                error: report.error,
+                reseeded: report.reseeded,
+                hostname: report.hostname,
+                machine_id: report.machine_id,
+                ssh_host_keys: report.ssh_host_keys,
+                hooks: report.hooks,
+                garp: report.garp,
+            }
+        }
+    }
+}
+
+/// Whether vsock connections must present a token.
+///
+/// vhost-vsock lets any host process connect to any guest CID — the
+/// boundary is the host's uid table, not the VMM. A host that boots the
+/// guest with `k7d.agent_token=<hex>` closes that: every vsock
+/// connection must open with `{"type":"auth","token":…}`. The secret is
+/// raw bytes, not the hex ASCII, so a later scan of guest RAM for the
+/// cmdline spelling does not wipe the copy the agent checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum AgentToken {
+    /// No `k7d.agent_token=` on the cmdline. Logged at startup.
+    Open,
+    Required(Vec<u8>),
+    /// Present but not 32–128 even hex digits: every connection is refused
+    /// rather than guessing what the host meant.
+    Malformed,
+}
+
+fn parse_agent_token(cmdline: &str) -> AgentToken {
+    let Some(raw) = cmdline
+        .split_ascii_whitespace()
+        .find_map(|tok| tok.strip_prefix("k7d.agent_token="))
+    else {
+        return AgentToken::Open;
+    };
+    let mut lower = raw.to_ascii_lowercase();
+    let token = if (32..=128).contains(&lower.len())
+        && lower.len() % 2 == 0
+        && lower.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        match decode_token_hex(&lower) {
+            Ok(bytes) => AgentToken::Required(bytes),
+            Err(_) => AgentToken::Malformed,
+        }
+    } else {
+        AgentToken::Malformed
+    };
+    zero_string(&mut lower);
+    token
+}
+
+fn token_slot() -> &'static Mutex<AgentToken> {
+    static TOKEN: OnceLock<Mutex<AgentToken>> = OnceLock::new();
+    TOKEN.get_or_init(|| Mutex::new(load_agent_token()))
+}
+
+fn load_agent_token() -> AgentToken {
+    let mut cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
+    let token = parse_agent_token(&cmdline);
+    zero_string(&mut cmdline);
+    token
+}
+
+fn agent_token() -> AgentToken {
+    token_slot().lock().unwrap().clone()
+}
+
+/// Overwrite `s` before it is freed. The hex form of the token must not
+/// sit in a freed guest buffer a later snapshot copies to a fork.
+fn zero_string(s: &mut String) {
+    // SAFETY: `as_mut_vec` requires the bytes stay valid UTF-8. Writing
+    // zeroes keeps that, and `clear` drops the length afterwards.
+    unsafe {
+        for b in s.as_mut_vec() {
+            *b = 0;
+        }
+    }
+    s.clear();
+}
+
+fn decode_token_hex(hex: &str) -> Result<Vec<u8>, String> {
+    let hex = hex.trim();
+    if !(32..=128).contains(&hex.len())
+        || hex.len() % 2 != 0
+        || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err("token must be 32-128 even hex digits".to_string());
+    }
+    let bytes = hex.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let mut i = 0;
+    while i < bytes.len() {
+        let h = |c: u8| match c {
+            b'0'..=b'9' => c - b'0',
+            b'a'..=b'f' => c - b'a' + 10,
+            b'A'..=b'F' => c - b'A' + 10,
+            _ => 0,
+        };
+        out.push((h(bytes[i]) << 4) | h(bytes[i + 1]));
+        i += 2;
+    }
+    Ok(out)
+}
+
+fn install_rotated_token(hex: &str) -> Result<(), String> {
+    let raw = decode_token_hex(hex)?;
+    *token_slot().lock().unwrap() = AgentToken::Required(raw);
+    eprintln!("k7-agent: agent token rotated");
+    Ok(())
+}
+
+/// `k7d.agent_token=<hex>` with the same number of `x`s, so
+/// `/proc/cmdline` no longer holds the secret and the other `k7d.*`
+/// parameters stay where the mount parsers look for them.
+pub(crate) fn sanitize_cmdline(cmdline: &str) -> String {
+    let mut parts = Vec::new();
+    for tok in cmdline.split_ascii_whitespace() {
+        if let Some(val) = tok.strip_prefix("k7d.agent_token=") {
+            parts.push(format!("k7d.agent_token={}", "x".repeat(val.len())));
+        } else {
+            parts.push(tok.to_string());
+        }
+    }
+    let mut s = parts.join(" ");
+    if cmdline.ends_with('\n') {
+        s.push('\n');
+    }
+    s
+}
+
+/// Bind-mount a placeholder over `/proc/cmdline` and clear the printk
+/// ring. The kernel's own `saved_command_line` is still in RAM; the host
+/// scrubs that when it snapshots, after this process has read the token.
+fn conceal_agent_token() -> Result<(), String> {
+    if matches!(agent_token(), AgentToken::Open) {
+        return Ok(());
+    }
+    let mut cmdline =
+        fs::read_to_string("/proc/cmdline").map_err(|e| format!("read /proc/cmdline: {e}"))?;
+    let sanitized = sanitize_cmdline(&cmdline);
+    zero_string(&mut cmdline);
+    let path = "/run/k7d.cmdline";
+    fs::write(path, &sanitized).map_err(|e| format!("write {path}: {e}"))?;
+    let src = CString::new(path).map_err(|e| e.to_string())?;
+    let dst = CString::new("/proc/cmdline").map_err(|e| e.to_string())?;
+    // SAFETY: both pointers are NUL-terminated paths that outlive the
+    // call. `MS_BIND` takes no data pointer.
+    let rc = unsafe {
+        libc::mount(
+            src.as_ptr(),
+            dst.as_ptr(),
+            std::ptr::null(),
+            libc::MS_BIND,
+            std::ptr::null(),
+        )
+    };
+    if rc < 0 {
+        return Err(format!(
+            "bind-mount over /proc/cmdline: {}",
+            std::io::Error::last_os_error()
+        ));
+    }
+    // SAFETY: action 5 is `SYSLOG_ACTION_CLEAR`. A null buffer and a
+    // zero length are what that action takes.
+    let cleared = unsafe { libc::klogctl(5, std::ptr::null_mut(), 0) };
+    if cleared < 0 {
+        eprintln!(
+            "k7-agent: klogctl clear failed: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    eprintln!("k7-agent: token consumed");
+    Ok(())
+}
+
+/// Constant-time in the token's length, which is not secret.
+fn token_matches(expected: &[u8], got: &str) -> bool {
+    let Ok(got) = decode_token_hex(got) else {
+        return false;
+    };
+    if expected.len() != got.len() {
+        return false;
+    }
+    let mut acc = 0u8;
+    for (a, b) in expected.iter().zip(got.iter()) {
+        acc |= a ^ b;
+    }
+    acc == 0
+}
+
+/// Check a connection's first request against `token`. `Ok(true)` when
+/// that request was the `auth` itself and has been consumed.
+fn authenticate(token: &AgentToken, first: &Request) -> Result<bool, String> {
+    match (token, first) {
+        (AgentToken::Open, _) => Ok(false),
+        (AgentToken::Malformed, _) => Err(
+            "k7d.agent_token on the kernel cmdline is not 32-128 hex digits; \
+             refusing every connection"
+                .to_string(),
+        ),
+        (AgentToken::Required(want), Request::Auth { token })
+            if token_matches(want.as_slice(), token.as_str()) =>
+        {
+            Ok(true)
+        }
+        (AgentToken::Required(_), Request::Auth { .. }) => Err("wrong agent token".to_string()),
+        (AgentToken::Required(_), _) => Err("authentication required".to_string()),
     }
 }
 
@@ -555,12 +660,14 @@ fn handle_connection<R, W>(
     mut write: W,
     containers: &ContainerManager,
     supervisor: &Supervisor,
+    token: &AgentToken,
 ) where
     R: std::io::Read,
     W: std::io::Write + Send + 'static,
 {
     let mut reader = BufReader::new(read);
     let mut line = String::new();
+    let mut authenticated = false;
     loop {
         line.clear();
         match reader.read_line(&mut line) {
@@ -574,13 +681,52 @@ fn handle_connection<R, W>(
         if line.trim().is_empty() {
             continue;
         }
-        let req: Request = match serde_json::from_str(line.trim()) {
+        let mut req: Request = match serde_json::from_str(line.trim()) {
             Ok(r) => r,
             Err(e) => {
                 eprintln!("k7-agent: bad request: {e}");
+                if !authenticated && *token != AgentToken::Open {
+                    break;
+                }
                 continue;
             }
         };
+        // The request owns its own copy. Wipe the line so the hex does
+        // not sit in this buffer after `clear` keeps the allocation.
+        if line.contains("\"token\"") {
+            zero_string(&mut line);
+        }
+        if !authenticated {
+            let auth_result = authenticate(token, &req);
+            if let Request::Auth { token } = &mut req {
+                zero_string(token);
+            }
+            match auth_result {
+                Ok(consumed) => {
+                    authenticated = true;
+                    if consumed {
+                        let ok = Response::AuthResult {
+                            ok: true,
+                            error: String::new(),
+                        };
+                        let mut json = serde_json::to_string(&ok).unwrap();
+                        json.push('\n');
+                        if write.write_all(json.as_bytes()).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
+                }
+                Err(error) => {
+                    eprintln!("k7-agent: refused a connection: {error}");
+                    let refusal = Response::AuthResult { ok: false, error };
+                    let mut json = serde_json::to_string(&refusal).unwrap();
+                    json.push('\n');
+                    let _ = write.write_all(json.as_bytes());
+                    break;
+                }
+            }
+        }
         // A PTY exec handshake switches this connection into
         // streaming mode — the session consumes reader and writer.
         if let Request::ContainerExecPty {
@@ -657,16 +803,45 @@ fn try_vsock_listener(
         return Err(err);
     }
 
-    eprintln!("k7-agent: listening on vsock port {VSOCK_PORT}");
+    match agent_token() {
+        AgentToken::Open => eprintln!(
+            "k7-agent: listening on vsock port {VSOCK_PORT} WITHOUT authentication: \
+             no k7d.agent_token on the cmdline, so any host process that can open \
+             AF_VSOCK to this CID is root here"
+        ),
+        AgentToken::Required(_) => {
+            eprintln!("k7-agent: listening on vsock port {VSOCK_PORT}; every connection must authenticate");
+        }
+        AgentToken::Malformed => eprintln!(
+            "k7-agent: k7d.agent_token is malformed; port {VSOCK_PORT} refuses every connection"
+        ),
+    }
 
     loop {
-        // SAFETY: fd is a valid listening socket; null args mean we don't need peer address.
-        let client_fd = unsafe { libc::accept(fd, std::ptr::null_mut(), std::ptr::null_mut()) };
+        // SAFETY: `sockaddr_vm` is a plain C struct. The zero bit pattern
+        // is valid, and `accept` overwrites it before we read `svm_cid`.
+        let mut peer: libc::sockaddr_vm = unsafe { std::mem::zeroed() };
+        let mut peer_len = std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+        // SAFETY: fd is a valid listening socket. peer is a sockaddr_vm
+        // and peer_len is its size; accept writes the peer CID there.
+        let client_fd =
+            unsafe { libc::accept(fd, (&raw mut peer).cast::<libc::sockaddr>(), &mut peer_len) };
         if client_fd < 0 {
             eprintln!(
                 "k7-agent: accept failed: {}",
                 std::io::Error::last_os_error()
             );
+            continue;
+        }
+        // Only the host may dial the agent. A guest-local connection
+        // (CID 1) or another VM is not a client of this runtime.
+        if peer.svm_cid != libc::VMADDR_CID_HOST {
+            eprintln!(
+                "k7-agent: refused vsock connection from cid {}",
+                peer.svm_cid
+            );
+            // SAFETY: client_fd is the accepted socket we are dropping.
+            unsafe { libc::close(client_fd) };
             continue;
         }
         eprintln!("k7-agent: vsock connection accepted");
@@ -676,7 +851,8 @@ fn try_vsock_listener(
         let cm = Arc::clone(containers);
         let sup = Arc::clone(supervisor);
         thread::spawn(move || {
-            handle_connection(read_file, write_file, &cm, &sup);
+            let token = agent_token();
+            handle_connection(read_file, write_file, &cm, &sup, &token);
             eprintln!("k7-agent: vsock connection closed");
         });
     }
@@ -691,7 +867,14 @@ fn run_serial_listener(
     let write_file = OpenOptions::new().write(true).open(SERIAL_DEVICE)?;
     eprintln!("k7-agent: listening on {SERIAL_DEVICE}");
 
-    handle_connection(read_file, write_file, containers, supervisor);
+    // Only the VMM holds the other end of the serial pipe.
+    handle_connection(
+        read_file,
+        write_file,
+        containers,
+        supervisor,
+        &AgentToken::Open,
+    );
     Ok(())
 }
 
@@ -977,6 +1160,13 @@ fn bring_lo_up() {
 
 fn main() {
     eprintln!("k7-agent v{AGENT_VERSION} starting");
+    // Read the token before hiding the cmdline. Later reads of
+    // `/proc/cmdline` see the placeholder, which the mount parsers ignore.
+    let _ = token_slot();
+    if let Err(e) = conceal_agent_token() {
+        eprintln!("k7-agent: refusing to start: {e}");
+        std::process::exit(1);
+    }
     let _ = fs::create_dir_all("/mnt/state");
 
     bring_lo_up();
@@ -1018,7 +1208,84 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_blk_mounts, parse_mkdir_dirs, parse_virtiofs_shares};
+    use super::{
+        authenticate, decode_token_hex, parse_agent_token, parse_blk_mounts, parse_mkdir_dirs,
+        parse_virtiofs_shares, sanitize_cmdline, AgentToken, Request,
+    };
+
+    const TOKEN: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
+
+    fn required() -> AgentToken {
+        AgentToken::Required(decode_token_hex(TOKEN).unwrap())
+    }
+
+    #[test]
+    fn agent_token_parse() {
+        assert_eq!(parse_agent_token("console=ttyS0"), AgentToken::Open);
+        assert_eq!(
+            parse_agent_token(&format!("a k7d.agent_token={} b", TOKEN.to_uppercase())),
+            required()
+        );
+        for bad in [
+            "k7d.agent_token=",
+            "k7d.agent_token=abc",
+            "k7d.agent_token=zz",
+        ] {
+            assert_eq!(parse_agent_token(bad), AgentToken::Malformed, "{bad}");
+        }
+        let long = format!("k7d.agent_token={}", "a".repeat(129));
+        assert_eq!(parse_agent_token(&long), AgentToken::Malformed);
+        let odd = format!("k7d.agent_token={}", "ab".repeat(16) + "c");
+        assert_eq!(parse_agent_token(&odd), AgentToken::Malformed);
+    }
+
+    #[test]
+    fn sanitize_cmdline_replaces_only_the_token() {
+        let line = format!("console=ttyS0 k7d.agent_token={TOKEN} k7d.blk=vda:/mnt:ext4:rw\n");
+        let got = sanitize_cmdline(&line);
+        assert!(!got.contains(TOKEN));
+        assert!(got.contains(&format!("k7d.agent_token={}", "x".repeat(TOKEN.len()))));
+        assert!(got.contains("k7d.blk=vda:/mnt:ext4:rw"));
+        assert!(got.ends_with('\n'));
+    }
+
+    #[test]
+    fn authenticate_requires_the_token_first() {
+        let required = required();
+        let auth = |t: &str| Request::Auth {
+            token: t.to_string(),
+        };
+        assert_eq!(authenticate(&required, &auth(TOKEN)), Ok(true));
+        assert_eq!(
+            authenticate(&required, &auth(&TOKEN.to_uppercase())),
+            Ok(true)
+        );
+        assert_eq!(
+            authenticate(&required, &auth(&TOKEN[1..])),
+            Err("wrong agent token".to_string())
+        );
+        assert_eq!(
+            authenticate(&required, &Request::Ping),
+            Err("authentication required".to_string())
+        );
+        assert!(authenticate(&AgentToken::Malformed, &auth(TOKEN)).is_err());
+        assert_eq!(authenticate(&AgentToken::Open, &Request::Ping), Ok(false));
+    }
+
+    #[test]
+    fn post_fork_request_fields_default_off() {
+        let Request::PostFork {
+            entropy,
+            hostname,
+            machine_id,
+            ssh_host_keys,
+        } = serde_json::from_str::<Request>(r#"{"type":"post_fork"}"#).unwrap()
+        else {
+            panic!("not a post_fork");
+        };
+        assert!(entropy.is_empty() && hostname.is_none());
+        assert!(!machine_id && !ssh_host_keys);
+    }
 
     #[test]
     fn parse_mkdir_dirs_absent() {

@@ -164,12 +164,25 @@ pub fn heartbeat_unit() -> String {
 
 /// A heartbeat every `secs` seconds; a long-running install does not
 /// need one per second on its console.
+///
+/// The line is reopened on `/dev/ttyS0` each time, and the shell ignores
+/// SIGHUP. `console=ttyS0` makes systemd start `serial-getty@ttyS0`, and
+/// agetty's `vhangup()` leaves a unit that held the tty with a dead fd
+/// or a dead process (CHALLENGES #306). A loop whose stdout was that fd
+/// prints once and then never again, which is what the installed OKD
+/// node did: exactly one `K7D-HEARTBEAT`, while PID 1 kept writing
+/// status to the console. `Restart=always` covers the window before
+/// `trap` is installed. This unit does not take the tty as its
+/// stdout, so a later vhangup has nothing of ours to hang up.
 pub fn heartbeat_unit_every(secs: u32) -> String {
-    unit(
-        "k7d-heartbeat.service",
-        &format!(
-            "while :; do echo {HEARTBEAT} $(cut -d\\\" \\\" -f1 /proc/uptime); sleep {secs}; done"
-        ),
+    // No single quotes: ExecStart wraps this script in them, and a
+    // `trap ''` would close that quoting. Double quotes survive.
+    let body = format!(
+        "trap \\\"\\\" HUP; while :; do echo {HEARTBEAT} $(cut -d\\\" \\\" -f1 /proc/uptime) > /dev/ttyS0; sleep {secs}; done"
+    );
+    let body = body.replace('$', "$$");
+    format!(
+        r#"{{"name":"k7d-heartbeat.service","enabled":true,"contents":"[Unit]\nDescription=k7d-heartbeat.service\nAfter=network-online.target\n[Service]\nType=simple\nRestart=always\nRestartSec=1\nExecStart=/bin/sh -c '{body}'\n[Install]\nWantedBy=multi-user.target\n"}}"#
     )
 }
 

@@ -373,6 +373,7 @@ impl DaemonCluster {
             NodeCmdlineExtra {
                 k3s: Some(&k3s),
                 cni: None,
+                cidrs: None,
             },
         );
         let disk = &self.disks[vm_index as usize];

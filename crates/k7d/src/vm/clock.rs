@@ -2,10 +2,11 @@
 //! continuous time dilation (`KVM_VM_DILATION`).
 //!
 //! Moved out of `vm/mod.rs` verbatim so the machine core can be counted
-//! apart from the clock (`utils/loc.py`). Native backend only: the
-//! Firecracker backend refuses warp and dilation.
+//! apart from the clock (`utils/loc.py`). The survey is native only.
+//! Dilation and warp also reach a Firecracker VM, through fds taken from
+//! the jailed process ([`set_dilation_foreign`], [`warp_clock_foreign`]).
 
-use super::{AsRawFd, Duration, Instant, Kvm, VcpuFd, Vm, VmError, VmFd};
+use super::{AsRawFd, Duration, Instant, Kvm, VcpuFd, Vm, VmError};
 
 /// APIC register offsets inside the 1 KiB page `KVM_GET_LAPIC` returns.
 /// `KVM_GET_LAPIC` recomputes `TMCCT` from the backing host hrtimer as
@@ -357,7 +358,7 @@ const KVM_HAS_DEVICE_ATTR: libc::c_ulong = kvm_device_attr_ioctl(0xE3);
 
 /// Issue one device-attribute ioctl on a **paused** vCPU.
 fn device_attr_ioctl(
-    vcpu_fd: &VcpuFd,
+    vcpu_fd: &impl AsRawFd,
     request: libc::c_ulong,
     attr: &kvm_bindings::kvm_device_attr,
     what: &str,
@@ -381,6 +382,19 @@ fn device_attr_ioctl(
 const KVM_VM_DILATION: u32 = 0x6469_6c61;
 const KVM_VM_DILATION_FACTOR: u64 = 0;
 const KVM_VM_DILATION_ABI: u64 = 1;
+/// Read-only, 1: the patch answers this group to a caller that holds the
+/// VM fd outside the VM's mm. A separate attribute rather than a new
+/// generation, so tools matching the generation exactly keep working.
+const KVM_VM_DILATION_FOREIGN: u64 = 2;
+/// Read-only, 1: the patch also answers an in-place warp to such a
+/// caller — `KVM_GET_CLOCK`/`KVM_SET_CLOCK` on the VM fd, and on each
+/// vCPU fd the TSC offset, `KVM_GET_TSC_KHZ`, `KVM_KVMCLOCK_CTRL` and
+/// [`KVM_VCPU_DILATION_REARM_DEADLINE`].
+const KVM_VM_DILATION_FOREIGN_WARP: u64 = 3;
+const FOREIGN_WARP_GEN: u32 = 2;
+/// The same group on a vCPU fd: write-only, re-arms `IA32_TSC_DEADLINE`
+/// at the value it holds.
+const KVM_VCPU_DILATION_REARM_DEADLINE: u64 = 0;
 
 /// The patch generation that added a live factor change.
 /// Generation 1 answers `EBUSY` once any vCPU exists.
@@ -431,9 +445,36 @@ pub fn host_dilation_abi() -> Result<u32, String> {
     }
 }
 
+/// Whether the loaded patch answers the dilation group to a process
+/// outside the VM's mm (`KVM_VM_DILATION_FOREIGN`). `false` on stock
+/// modules and on a patch that predates it; both answer a foreign fd
+/// with `EIO` before the attribute is read.
+///
+/// # Errors
+/// `/dev/kvm` is unusable.
+pub fn host_dilation_foreign() -> Result<bool, String> {
+    let kvm = Kvm::new().map_err(|e| format!("open /dev/kvm: {e}"))?;
+    let vm_fd = kvm.create_vm().map_err(|e| format!("KVM_CREATE_VM: {e}"))?;
+    if vm_supports_dilation(&vm_fd).is_err() {
+        return Ok(false);
+    }
+    let mut one: u32 = 0;
+    let attr = kvm_bindings::kvm_device_attr {
+        attr: KVM_VM_DILATION_FOREIGN,
+        ..dilation_attr(std::ptr::from_mut(&mut one) as u64)
+    };
+    let answered = vm_device_attr_ioctl(
+        &vm_fd,
+        KVM_GET_DEVICE_ATTR,
+        &attr,
+        "KVM_GET_DEVICE_ATTR(KVM_VM_DILATION_FOREIGN)",
+    );
+    Ok(answered.is_ok() && one == 1)
+}
+
 /// Issue one device-attribute ioctl on a VM fd.
 fn vm_device_attr_ioctl(
-    vm_fd: &VmFd,
+    vm_fd: &impl AsRawFd,
     request: libc::c_ulong,
     attr: &kvm_bindings::kvm_device_attr,
     what: &str,
@@ -448,7 +489,7 @@ fn vm_device_attr_ioctl(
 }
 
 /// Whether this host runs the carried time-dilation patch.
-fn vm_supports_dilation(vm_fd: &VmFd) -> Result<(), String> {
+fn vm_supports_dilation(vm_fd: &impl AsRawFd) -> Result<(), String> {
     vm_device_attr_ioctl(
         vm_fd,
         KVM_HAS_DEVICE_ATTR,
@@ -481,7 +522,7 @@ pub fn host_supports_dilation() -> Result<(), String> {
 /// the new rate is worse than a refusal. `pub(crate)` so restore
 /// can apply a snapshot's factor before the first vCPU
 /// exists.
-pub(crate) fn set_dilation(vm_fd: &VmFd, factor: u32) -> Result<(), String> {
+pub(crate) fn set_dilation(vm_fd: &impl AsRawFd, factor: u32) -> Result<(), String> {
     vm_supports_dilation(vm_fd).map_err(|e| {
         format!("this host does not expose per-VM time dilation ({e}) — install utils/kvm-dilation")
     })?;
@@ -508,9 +549,57 @@ pub(crate) fn set_dilation(vm_fd: &VmFd, factor: u32) -> Result<(), String> {
     Ok(())
 }
 
+/// Set the dilation factor of a VM whose fd this process did not create
+/// — a jailed Firecracker's, taken with `pidfd_getfd`.
+///
+/// Same contract as the native live set: every vCPU paused, or the
+/// kernel answers `EBUSY`. Refuses a host whose patch predates
+/// [`host_dilation_foreign`] by name, because what that host answers
+/// instead is a bare `EIO`.
+///
+/// # Errors
+/// The host is stock or too old, the factor is out of range, or the
+/// kernel refused or did not keep it.
+pub fn set_dilation_foreign(vm_fd: &impl AsRawFd, factor: u32) -> Result<(), String> {
+    if factor == 0 || factor > MAX_DILATION {
+        return Err(format!("{factor} is not a factor in 1..={MAX_DILATION}"));
+    }
+    if !host_dilation_foreign()? {
+        return Err(
+            "the loaded KVM modules cannot dilate a VM another process owns (stock, or a \
+             utils/kvm-dilation build without KVM_VM_DILATION_FOREIGN) — rebuild and load \
+             them (bash utils/kvm-dilation/install.sh)"
+                .to_string(),
+        );
+    }
+    set_dilation(vm_fd, factor)
+}
+
+/// The dilation factor of a VM whose fd this process did not create.
+///
+/// Stock modules, or a patch without [`host_dilation_foreign`], could
+/// not have dilated such a VM from here at all, so 1 is the answer on
+/// those hosts and not a guess.
+///
+/// # Errors
+/// `/dev/kvm` is unusable, or the kernel refused the read.
+pub fn dilation_foreign(vm_fd: &impl AsRawFd) -> Result<u32, String> {
+    if !host_dilation_foreign()? {
+        return Ok(1);
+    }
+    let mut got: u32 = 0;
+    vm_device_attr_ioctl(
+        vm_fd,
+        KVM_GET_DEVICE_ATTR,
+        &dilation_attr(std::ptr::from_mut(&mut got) as u64),
+        "KVM_GET_DEVICE_ATTR(KVM_VM_DILATION)",
+    )?;
+    Ok(got)
+}
+
 /// Whether this vCPU's kernel knows the TSC-offset attribute at all
 /// (`KVM_CAP_VCPU_ATTRIBUTES`, Linux 5.18+). `addr` is ignored.
-fn has_tsc_offset_attr(vcpu_fd: &VcpuFd) -> Result<(), String> {
+fn has_tsc_offset_attr(vcpu_fd: &impl AsRawFd) -> Result<(), String> {
     device_attr_ioctl(
         vcpu_fd,
         KVM_HAS_DEVICE_ATTR,
@@ -529,7 +618,7 @@ const KVM_KVMCLOCK_CTRL: libc::c_ulong = (0xAE << 8) | 0xAD;
 /// `EINVAL` means this vCPU never registered a pvclock page
 /// (`MSR_KVM_SYSTEM_TIME_NEW`), so there is nowhere to record the
 /// suspend — the honest answer for a guest that has no kvmclock.
-pub(crate) fn kvmclock_ctrl(vcpu_fd: &VcpuFd) -> Result<(), String> {
+pub(crate) fn kvmclock_ctrl(vcpu_fd: &impl AsRawFd) -> Result<(), String> {
     // SAFETY: `vcpu_fd` is a live vCPU fd of a stopped/paused VM;
     // KVM_KVMCLOCK_CTRL takes no argument.
     if unsafe { libc::ioctl(vcpu_fd.as_raw_fd(), KVM_KVMCLOCK_CTRL) } < 0 {
@@ -543,7 +632,7 @@ pub(crate) fn kvmclock_ctrl(vcpu_fd: &VcpuFd) -> Result<(), String> {
 
 /// Read one paused vCPU's TSC offset (guest TSC − host TSC, in that
 /// vCPU's own ticks).
-fn read_tsc_offset(vcpu_fd: &VcpuFd) -> Result<u64, String> {
+fn read_tsc_offset(vcpu_fd: &impl AsRawFd) -> Result<u64, String> {
     let mut offset: u64 = 0;
     let attr = tsc_offset_attr(std::ptr::from_mut(&mut offset) as u64);
     device_attr_ioctl(
@@ -556,7 +645,7 @@ fn read_tsc_offset(vcpu_fd: &VcpuFd) -> Result<u64, String> {
 }
 
 /// Write one paused vCPU's TSC offset.
-fn write_tsc_offset(vcpu_fd: &VcpuFd, offset: u64) -> Result<(), String> {
+fn write_tsc_offset(vcpu_fd: &impl AsRawFd, offset: u64) -> Result<(), String> {
     let attr = tsc_offset_attr(std::ptr::from_ref(&offset) as u64);
     device_attr_ioctl(
         vcpu_fd,
@@ -962,173 +1051,351 @@ impl Vm {
     /// paused, so an agent `exec` waiting on a reply sees its guest
     /// jump forward mid-syscall.
     pub fn warp_clock(&self, delta: Duration) -> Result<(), VmError> {
-        let delta_ns = u64::try_from(delta.as_nanos())
-            .ok()
-            .filter(|ns| *ns > 0)
-            .ok_or(VmError::WarpDelta(delta))?;
+        let delta_ns = warp_delta_ns(delta)?;
         self.require_paused("warp_clock")?;
-        // Probe before the first write: a kernel without the attribute
-        // must fail the whole warp, not the tail of it. `addr` is
-        // ignored by KVM_HAS_DEVICE_ATTR.
-        has_tsc_offset_attr(&self.vcpu_fds[0]).map_err(VmError::WarpNoTscOffsetAttr)?;
+        warp_fds(&self.vm_fd, &self.vcpu_fds, delta_ns, rearm_deadline_msr)
+    }
+}
 
-        // Everything the rollback needs, read before anything moves.
-        let read_at = Instant::now();
-        let clock_before = self.vm_fd.get_clock().map_err(VmError::GetClock)?.clock;
-        let mut offsets = Vec::with_capacity(self.vcpu_fds.len());
-        for (cpu, vcpu_fd) in self.vcpu_fds.iter().enumerate() {
-            offsets.push(
-                read_tsc_offset(vcpu_fd).map_err(|reason| VmError::WarpVcpu {
-                    cpu,
-                    what: "reading the TSC offset",
-                    reason,
-                    rollback: "nothing had been written yet".to_string(),
-                })?,
-            );
-        }
+/// `delta` as a forward, non-zero jump in nanoseconds.
+fn warp_delta_ns(delta: Duration) -> Result<u64, VmError> {
+    u64::try_from(delta.as_nanos())
+        .ok()
+        .filter(|ns| *ns > 0)
+        .ok_or(VmError::WarpDelta(delta))
+}
 
-        // 1. The clock the guest reads. Flags are an input only for
-        //    KVM_CLOCK_REALTIME (see `fork::restore_kvmclock`).
-        let data = kvm_bindings::kvm_clock_data {
-            clock: clock_before.saturating_add(delta_ns),
-            flags: 0,
-            ..Default::default()
-        };
-        self.vm_fd
-            .set_clock(&data)
-            .map_err(|e| VmError::WarpSetClock {
-                delta_ns,
-                reason: e.to_string(),
-            })?;
+/// Re-arm one paused vCPU's TSC-deadline timer through the MSR, which
+/// only the VM's own process may write.
+///
+/// A deadline armed before the warp holds a guest-TSC
+/// value that the advanced offset has just put in the
+/// past; rewriting it *unchanged* makes KVM recompute the
+/// host-side hrtimer (or VMX preemption timer) against the
+/// new offset, so the timer fires on the next entry — the
+/// jump lands ε before it, and it goes off. That is the
+/// semantics `autowarp::EPSILON` is written for.
+///
+/// Never armed under host kernel 6.8, which does not
+/// advertise CPUID.1:ECX[24]: the guest runs the LAPIC
+/// one-shot, not touched here. Its KVM hrtimer is
+/// host-anchored, but on VMX the preemption timer re-reads
+/// a guest-TSC copy of the expiry whenever a pause wakes
+/// the vCPU, so there a jumped one-shot fires at the next
+/// pause and on SVM it never does (CHALLENGES #264). The
+/// live timer of every Ubuntu vCPU under kernel 7.0
+/// (`lapic-deadline`). It is
+/// not shifted along with the offset to mirror the
+/// one-shot's host expiry: measured, that makes every idle
+/// cycle re-jump the same still-armed deadline, fabricating
+/// guest time at up to R²/cycle per host wait — a 160 s
+/// kubelet backoff stamped as 245 s, 5.00× "compression"
+/// past the 3.76× idleness ceiling (CHALLENGES #261).
+fn rearm_deadline_msr(cpu: usize, vcpu_fd: &VcpuFd) -> Result<(), (&'static str, String)> {
+    let deadline = read_msr(vcpu_fd, cpu, MSR_IA32_TSC_DEADLINE)
+        .map_err(|e| ("reading IA32_TSC_DEADLINE", e.to_string()))?;
+    if deadline != 0 {
+        write_msr(vcpu_fd, MSR_IA32_TSC_DEADLINE, deadline)
+            .map_err(|reason| ("rewriting IA32_TSC_DEADLINE", reason))?;
+    }
+    Ok(())
+}
 
-        match self.warp_vcpus(delta_ns, &offsets) {
-            Ok(()) => {
-                // `debug`, not `info`: the auto-warp policy loop calls
-                // this up to 20 times a second per member, and a
-                // per-VM info line at that rate buries
-                // every other line in the daemon's journal.
-                log::debug!(
-                    "warp_clock: +{}ms on {} vCPUs (kvmclock {clock_before} → {})",
-                    delta_ns / 1_000_000,
-                    self.vcpu_fds.len(),
-                    data.clock
-                );
-                Ok(())
-            }
-            Err((cpu, what, reason)) => Err(VmError::WarpVcpu {
+/// Re-arm one paused vCPU's TSC-deadline timer through the carried
+/// patch's `KVM_VCPU_DILATION_REARM_DEADLINE`: the same kernel call
+/// [`rearm_deadline_msr`] ends in, answered to a process outside the
+/// VM's mm, which `KVM_SET_MSRS` is not.
+fn rearm_deadline_attr(_cpu: usize, vcpu_fd: &impl AsRawFd) -> Result<(), (&'static str, String)> {
+    let attr = kvm_bindings::kvm_device_attr {
+        flags: 0,
+        group: KVM_VM_DILATION,
+        attr: KVM_VCPU_DILATION_REARM_DEADLINE,
+        addr: 0,
+    };
+    device_attr_ioctl(
+        vcpu_fd,
+        KVM_SET_DEVICE_ATTR,
+        &attr,
+        "KVM_SET_DEVICE_ATTR(KVM_VCPU_DILATION_REARM_DEADLINE)",
+    )
+    .map_err(|reason| ("re-arming IA32_TSC_DEADLINE", reason))
+}
+
+/// `KVM_GET_CLOCK` / `KVM_SET_CLOCK` (`_IOR`/`_IOW(KVMIO, 0x7c/0x7b,
+/// struct kvm_clock_data)`) and `KVM_GET_TSC_KHZ` (`_IO(KVMIO, 0xa3)`),
+/// raw because a foreign VM or vCPU fd cannot be wrapped in a kvm-ioctls
+/// type: those own the `kvm_run` mapping and the process's VM.
+const KVM_CLOCK_DATA_SIZE: libc::c_ulong =
+    std::mem::size_of::<kvm_bindings::kvm_clock_data>() as libc::c_ulong;
+const KVM_GET_CLOCK: libc::c_ulong = 0x8000_0000 | (KVM_CLOCK_DATA_SIZE << 16) | (0xAE << 8) | 0x7C;
+const KVM_SET_CLOCK: libc::c_ulong = 0x4000_0000 | (KVM_CLOCK_DATA_SIZE << 16) | (0xAE << 8) | 0x7B;
+const KVM_GET_TSC_KHZ: libc::c_ulong = (0xAE << 8) | 0xA3;
+
+fn get_clock(vm_fd: &impl AsRawFd) -> Result<u64, kvm_ioctls::Error> {
+    let mut data = kvm_bindings::kvm_clock_data::default();
+    // SAFETY: `vm_fd` is a live VM fd and `data` is a `kvm_clock_data`
+    // KVM writes exactly `sizeof` bytes of.
+    if unsafe { libc::ioctl(vm_fd.as_raw_fd(), KVM_GET_CLOCK, &mut data) } < 0 {
+        return Err(kvm_ioctls::Error::last());
+    }
+    Ok(data.clock)
+}
+
+fn set_clock(vm_fd: &impl AsRawFd, clock: u64) -> Result<(), kvm_ioctls::Error> {
+    // Flags are an input only for KVM_CLOCK_REALTIME (see
+    // `fork::restore_kvmclock`).
+    let data = kvm_bindings::kvm_clock_data {
+        clock,
+        flags: 0,
+        ..Default::default()
+    };
+    // SAFETY: `vm_fd` is a live VM fd and `data` is a `kvm_clock_data`
+    // KVM reads exactly `sizeof` bytes of.
+    if unsafe { libc::ioctl(vm_fd.as_raw_fd(), KVM_SET_CLOCK, &data) } < 0 {
+        return Err(kvm_ioctls::Error::last());
+    }
+    Ok(())
+}
+
+fn get_tsc_khz(vcpu_fd: &impl AsRawFd) -> Result<u32, kvm_ioctls::Error> {
+    // SAFETY: `vcpu_fd` is a live vCPU fd; KVM_GET_TSC_KHZ takes no
+    // argument and returns the frequency.
+    let r = unsafe { libc::ioctl(vcpu_fd.as_raw_fd(), KVM_GET_TSC_KHZ) };
+    u32::try_from(r).map_err(|_| kvm_ioctls::Error::last())
+}
+
+/// The warp itself, on fds of a VM the caller has paused: the guest
+/// clock (`KVM_SET_CLOCK`) and each vCPU's TSC offset move together,
+/// `rearm` re-arms its TSC-deadline timer against the new offset, and
+/// `KVM_KVMCLOCK_CTRL` tells the guest it was suspended. See
+/// [`Vm::warp_clock`] for the contract; an error rolls back.
+fn warp_fds<T: AsRawFd>(
+    vm_fd: &impl AsRawFd,
+    vcpu_fds: &[T],
+    delta_ns: u64,
+    rearm: impl Fn(usize, &T) -> Result<(), (&'static str, String)>,
+) -> Result<(), VmError> {
+    let first = vcpu_fds
+        .first()
+        .ok_or_else(|| VmError::WarpForeign("a VM with no vCPU fds has no clock to warp".into()))?;
+    // Probe before the first write: a kernel without the attribute
+    // must fail the whole warp, not the tail of it. `addr` is
+    // ignored by KVM_HAS_DEVICE_ATTR.
+    has_tsc_offset_attr(first).map_err(VmError::WarpNoTscOffsetAttr)?;
+
+    // Everything the rollback needs, read before anything moves.
+    let read_at = Instant::now();
+    let clock_before = get_clock(vm_fd).map_err(VmError::GetClock)?;
+    let mut offsets = Vec::with_capacity(vcpu_fds.len());
+    for (cpu, vcpu_fd) in vcpu_fds.iter().enumerate() {
+        offsets.push(
+            read_tsc_offset(vcpu_fd).map_err(|reason| VmError::WarpVcpu {
                 cpu,
-                what,
+                what: "reading the TSC offset",
                 reason,
-                rollback: self.unwarp(clock_before, read_at, &offsets),
-            }),
-        }
+                rollback: "nothing had been written yet".to_string(),
+            })?,
+        );
     }
 
-    /// Per-vCPU half of [`Self::warp_clock`]. `Err` names the vCPU, the
-    /// step, and the reason; the caller rolls back.
-    fn warp_vcpus(
-        &self,
-        delta_ns: u64,
-        offsets: &[u64],
-    ) -> Result<(), (usize, &'static str, String)> {
-        for ((cpu, vcpu_fd), before) in self.vcpu_fds.iter().enumerate().zip(offsets) {
-            // 2. What this vCPU's armed timers compare against, in
-            //    *this* vCPU's tick units — never a constant frequency.
-            let tsc_khz = vcpu_fd
-                .get_tsc_khz()
-                .map_err(|e| (cpu, "reading tsc_khz", e.to_string()))?;
-            let ticks = u64::try_from(u128::from(delta_ns) * u128::from(tsc_khz) / 1_000_000)
-                .map_err(|_| {
-                    (
-                        cpu,
-                        "converting the delta to TSC ticks",
-                        format!("{delta_ns}ns at {tsc_khz}kHz overflows a u64"),
-                    )
-                })?;
-            write_tsc_offset(vcpu_fd, before.wrapping_add(ticks))
-                .map_err(|reason| (cpu, "writing the TSC offset", reason))?;
+    // 1. The clock the guest reads.
+    let clock = clock_before.saturating_add(delta_ns);
+    set_clock(vm_fd, clock).map_err(|e| VmError::WarpSetClock {
+        delta_ns,
+        reason: e.to_string(),
+    })?;
 
-            // 3. A deadline armed before the warp holds a guest-TSC
-            //    value that the advanced offset has just put in the
-            //    past; rewriting it *unchanged* makes KVM recompute the
-            //    host-side hrtimer (or VMX preemption timer) against the
-            //    new offset, so the timer fires on the next entry — the
-            //    jump lands ε before it, and it goes off. That is the
-            //    semantics `autowarp::EPSILON` is written for.
-            //
-            //    Never armed under host kernel 6.8, which does not
-            //    advertise CPUID.1:ECX[24]: the guest runs the LAPIC
-            //    one-shot, not touched here. Its KVM hrtimer is
-            //    host-anchored, but on VMX the preemption timer re-reads
-            //    a guest-TSC copy of the expiry whenever a pause wakes
-            //    the vCPU, so there a jumped one-shot fires at the next
-            //    pause and on SVM it never does (CHALLENGES #264). The
-            //    live timer of every Ubuntu vCPU under kernel 7.0
-            //    (`lapic-deadline`). It is
-            //    not shifted along with the offset to mirror the
-            //    one-shot's host expiry: measured, that makes every idle
-            //    cycle re-jump the same still-armed deadline, fabricating
-            //    guest time at up to R²/cycle per host wait — a 160 s
-            //    kubelet backoff stamped as 245 s, 5.00× "compression"
-            //    past the 3.76× idleness ceiling (CHALLENGES #261).
-            let deadline = read_msr(vcpu_fd, cpu, MSR_IA32_TSC_DEADLINE)
-                .map_err(|e| (cpu, "reading IA32_TSC_DEADLINE", e.to_string()))?;
-            if deadline != 0 {
-                write_msr(vcpu_fd, MSR_IA32_TSC_DEADLINE, deadline)
-                    .map_err(|reason| (cpu, "rewriting IA32_TSC_DEADLINE", reason))?;
-            }
+    match warp_vcpus(vcpu_fds, delta_ns, &offsets, &rearm) {
+        Ok(()) => {
+            // `debug`, not `info`: the auto-warp policy loop calls
+            // this up to 20 times a second per member, and a
+            // per-VM info line at that rate buries
+            // every other line in the daemon's journal.
+            log::debug!(
+                "warp_clock: +{}ms on {} vCPUs (kvmclock {clock_before} → {clock})",
+                delta_ns / 1_000_000,
+                vcpu_fds.len(),
+            );
+            Ok(())
+        }
+        Err((cpu, what, reason)) => Err(VmError::WarpVcpu {
+            cpu,
+            what,
+            reason,
+            rollback: unwarp(vm_fd, vcpu_fds, clock_before, read_at, &offsets),
+        }),
+    }
+}
 
-            // 4. Tell the guest it was suspended, not stalled.
-            kvmclock_ctrl(vcpu_fd).map_err(|reason| {
+/// Per-vCPU half of [`warp_fds`]. `Err` names the vCPU, the step, and
+/// the reason; the caller rolls back.
+fn warp_vcpus<T: AsRawFd>(
+    vcpu_fds: &[T],
+    delta_ns: u64,
+    offsets: &[u64],
+    rearm: &impl Fn(usize, &T) -> Result<(), (&'static str, String)>,
+) -> Result<(), (usize, &'static str, String)> {
+    for ((cpu, vcpu_fd), before) in vcpu_fds.iter().enumerate().zip(offsets) {
+        // 2. What this vCPU's armed timers compare against, in
+        //    *this* vCPU's tick units — never a constant frequency.
+        let tsc_khz = get_tsc_khz(vcpu_fd).map_err(|e| (cpu, "reading tsc_khz", e.to_string()))?;
+        let ticks = u64::try_from(u128::from(delta_ns) * u128::from(tsc_khz) / 1_000_000).map_err(
+            |_| {
                 (
                     cpu,
-                    "KVM_KVMCLOCK_CTRL",
-                    format!(
-                        "{reason} — this guest has no kvmclock page registered, so it \
-                         cannot be told the jump was a suspend"
-                    ),
+                    "converting the delta to TSC ticks",
+                    format!("{delta_ns}ns at {tsc_khz}kHz overflows a u64"),
                 )
-            })?;
-        }
-        Ok(())
-    }
+            },
+        )?;
+        write_tsc_offset(vcpu_fd, before.wrapping_add(ticks))
+            .map_err(|reason| (cpu, "writing the TSC offset", reason))?;
 
-    /// Undo a failed warp: original TSC offsets back, kvmclock back to
-    /// where it was plus the wall time the attempt took (forward-only
-    /// holds even on the error path). Returns what was restored, for
-    /// the error message.
-    fn unwarp(&self, clock_before: u64, read_at: Instant, offsets: &[u64]) -> String {
-        let mut failures = Vec::new();
-        // Forward-only holds on the error path too: put the clock back
-        // where it was *plus* what the attempt cost, so a failed warp is
-        // a few microseconds of stall and never a step backwards.
-        // `read_at` is microseconds old, so the conversion cannot fail
-        // short of 584 years of elapsed time — and 0 would cost only
-        // those microseconds, which is why it is not worth a second
-        // failure mode inside a rollback.
-        let elapsed_ns = u64::try_from(read_at.elapsed().as_nanos()).unwrap_or(0);
-        let data = kvm_bindings::kvm_clock_data {
-            clock: clock_before.saturating_add(elapsed_ns),
-            flags: 0,
-            ..Default::default()
-        };
-        if let Err(e) = self.vm_fd.set_clock(&data) {
-            failures.push(format!("kvmclock: {e}"));
-        }
-        for ((cpu, vcpu_fd), before) in self.vcpu_fds.iter().enumerate().zip(offsets) {
-            if let Err(e) = write_tsc_offset(vcpu_fd, *before) {
-                failures.push(format!("vCPU {cpu} TSC offset: {e}"));
-            }
-        }
-        if failures.is_empty() {
-            "the original TSC offsets and kvmclock were restored".to_string()
-        } else {
-            format!(
-                "ROLLBACK INCOMPLETE, this VM's clock is now inconsistent: {}",
-                failures.join("; ")
+        // 3. A deadline armed before the warp fires against the new
+        //    offset (see `rearm_deadline_msr`).
+        rearm(cpu, vcpu_fd).map_err(|(what, reason)| (cpu, what, reason))?;
+
+        // 4. Tell the guest it was suspended, not stalled.
+        kvmclock_ctrl(vcpu_fd).map_err(|reason| {
+            (
+                cpu,
+                "KVM_KVMCLOCK_CTRL",
+                format!(
+                    "{reason} — this guest has no kvmclock page registered, so it \
+                     cannot be told the jump was a suspend"
+                ),
             )
+        })?;
+    }
+    Ok(())
+}
+
+/// Undo a failed warp: original TSC offsets back, kvmclock back to
+/// where it was plus the wall time the attempt took (forward-only
+/// holds even on the error path). Returns what was restored, for
+/// the error message.
+fn unwarp(
+    vm_fd: &impl AsRawFd,
+    vcpu_fds: &[impl AsRawFd],
+    clock_before: u64,
+    read_at: Instant,
+    offsets: &[u64],
+) -> String {
+    let mut failures = Vec::new();
+    // Forward-only holds on the error path too: put the clock back
+    // where it was *plus* what the attempt cost, so a failed warp is
+    // a few microseconds of stall and never a step backwards.
+    // `read_at` is microseconds old, so the conversion cannot fail
+    // short of 584 years of elapsed time — and 0 would cost only
+    // those microseconds, which is why it is not worth a second
+    // failure mode inside a rollback.
+    let elapsed_ns = u64::try_from(read_at.elapsed().as_nanos()).unwrap_or(0);
+    if let Err(e) = set_clock(vm_fd, clock_before.saturating_add(elapsed_ns)) {
+        failures.push(format!("kvmclock: {e}"));
+    }
+    for ((cpu, vcpu_fd), before) in vcpu_fds.iter().enumerate().zip(offsets) {
+        if let Err(e) = write_tsc_offset(vcpu_fd, *before) {
+            failures.push(format!("vCPU {cpu} TSC offset: {e}"));
         }
     }
+    if failures.is_empty() {
+        "the original TSC offsets and kvmclock were restored".to_string()
+    } else {
+        format!(
+            "ROLLBACK INCOMPLETE, this VM's clock is now inconsistent: {}",
+            failures.join("; ")
+        )
+    }
+}
+
+/// Whether the carried patch answers an in-place warp to a process
+/// outside `vm_fd`'s mm (`KVM_VM_DILATION_FOREIGN_WARP`), asked of the
+/// VM itself: one ioctl, where a throwaway `KVM_CREATE_VM` would cost
+/// more than the warp. Stock modules answer a foreign fd `EIO`, and a
+/// patch without the attribute `ENXIO`. It must read 2: a 1 is a build
+/// that still lets the holder of a vCPU fd copy map that vCPU's
+/// `kvm_run` and forge the exits the VMM reads.
+fn foreign_warp_supported(vm_fd: &impl AsRawFd) -> Result<(), String> {
+    let mut generation: u32 = 0;
+    let attr = kvm_bindings::kvm_device_attr {
+        attr: KVM_VM_DILATION_FOREIGN_WARP,
+        ..dilation_attr(std::ptr::from_mut(&mut generation) as u64)
+    };
+    vm_device_attr_ioctl(
+        vm_fd,
+        KVM_GET_DEVICE_ATTR,
+        &attr,
+        "KVM_GET_DEVICE_ATTR(KVM_VM_DILATION_FOREIGN_WARP)",
+    )?;
+    if generation != FOREIGN_WARP_GEN {
+        return Err(format!(
+            "KVM_VM_DILATION_FOREIGN_WARP reads {generation}, want {FOREIGN_WARP_GEN} (foreign vCPU mmap refused)"
+        ));
+    }
+    Ok(())
+}
+
+/// Whether this host's loaded KVM modules can warp a VM another process
+/// owns ([`warp_clock_foreign`]), asked of a throwaway VM. For tests
+/// and `doctor`; the warp itself asks the VM it is about to move.
+///
+/// # Errors
+/// `/dev/kvm` is unusable.
+pub fn host_supports_foreign_warp() -> Result<bool, String> {
+    let kvm = Kvm::new().map_err(|e| format!("open /dev/kvm: {e}"))?;
+    let vm_fd = kvm.create_vm().map_err(|e| format!("KVM_CREATE_VM: {e}"))?;
+    Ok(foreign_warp_supported(&vm_fd).is_ok())
+}
+
+/// Advance the guest-visible clock of a **paused** VM whose fds this
+/// process did not create — a jailed Firecracker's, taken with
+/// `pidfd_getfd` — by `delta`. Same steps, same rollback and the same
+/// semantics as [`Vm::warp_clock`]; only the deadline re-arm goes
+/// through the carried patch's vCPU attribute instead of the MSR.
+///
+/// The kernel enforces the pause: a foreign vCPU ioctl on a vCPU whose
+/// mutex is held (inside `KVM_RUN`) is `EBUSY`, never a wait.
+///
+/// # Errors
+/// The jump is zero, the loaded modules cannot warp a foreign VM, a
+/// vCPU is running, or a step failed (and was rolled back).
+pub fn warp_clock_foreign(
+    vm_fd: &impl AsRawFd,
+    vcpu_fds: &[impl AsRawFd],
+    delta: Duration,
+) -> Result<(), VmError> {
+    let delta_ns = warp_delta_ns(delta)?;
+    foreign_warp_supported(vm_fd).map_err(|e| {
+        VmError::WarpForeign(format!(
+            "the loaded KVM modules cannot warp a VM another process owns ({e}) — \
+             rebuild and load utils/kvm-dilation (bash utils/kvm-dilation/install.sh)"
+        ))
+    })?;
+    warp_fds(vm_fd, vcpu_fds, delta_ns, rearm_deadline_attr)
+}
+
+/// Move kvmclock alone on by `by` on a **paused**, freshly restored VM
+/// another process owns. A restore's `KVM_SET_CLOCK`, not a warp: the
+/// TSC and its deadline stay where the restore put them, exactly as
+/// `fork::restore_kvmclock` leaves them on a native restore. Used to
+/// scale a Firecracker `clock_realtime` restore's at-rest gap by the
+/// dilation factor.
+///
+/// # Errors
+/// The loaded KVM modules lack the foreign-mm exemption, or the ioctls
+/// fail.
+pub fn advance_kvmclock_foreign(vm_fd: &impl AsRawFd, by: Duration) -> Result<(), VmError> {
+    let by_ns = warp_delta_ns(by)?;
+    foreign_warp_supported(vm_fd).map_err(|e| {
+        VmError::WarpForeign(format!(
+            "the loaded KVM modules cannot move the clock of a VM another process owns ({e}) — \
+             rebuild and load utils/kvm-dilation (bash utils/kvm-dilation/install.sh)"
+        ))
+    })?;
+    let clock =
+        get_clock(vm_fd).map_err(|e| VmError::WarpForeign(format!("KVM_GET_CLOCK: {e}")))?;
+    set_clock(vm_fd, clock.saturating_add(by_ns))
+        .map_err(|e| VmError::WarpForeign(format!("KVM_SET_CLOCK: {e}")))
 }
 
 /// Advance the guest-visible clock of every VM in `vms` by the same

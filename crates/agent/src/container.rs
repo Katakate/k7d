@@ -635,13 +635,18 @@ fn export_container_paths(merged: &Path) -> Result<Vec<PathBuf>, String> {
 
 /// After `runc run`, the container's `/run` is a fresh tmpfs, so the
 /// docker socket/CLI have to be planted via `runc exec`.
+///
+/// `--user 0:0` is required. CRI-O on `OpenShift` admits the pod as
+/// `restricted-v2`, so the container user is a random non-root UID and
+/// cannot `mkdir /usr/local/lib/docker`. The planted process is only
+/// the symlink setup; the container's own process stays non-root.
 fn install_docker_symlinks(name: &str) -> Result<(), String> {
     let script = "mkdir -p /usr/local/bin /usr/local/lib/docker \
 && ln -sfn /run/k7d/docker/docker.sock /run/docker.sock \
 && ln -sfn /run/k7d/docker-tools/bin/docker /usr/local/bin/docker \
 && ln -sfn /run/k7d/docker-tools/cli-plugins /usr/local/lib/docker/cli-plugins";
     let output = Command::new(runc_path())
-        .args(["exec", name, "sh", "-c", script])
+        .args(["exec", "--user", "0:0", name, "sh", "-c", script])
         .output()
         .map_err(|e| format!("runc exec docker symlinks: {e}"))?;
     if !output.status.success() {

@@ -78,8 +78,7 @@ fn cid_seed_pid() -> u64 {
     pid
 }
 
-/// Default agent vsock port.
-pub const AGENT_VSOCK_PORT: u32 = 1024;
+pub use k7d_proto::AGENT_VSOCK_PORT;
 
 const VSOCK_NUM_QUEUES: usize = 3;
 

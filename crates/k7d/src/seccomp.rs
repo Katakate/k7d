@@ -366,13 +366,19 @@ const HELPER_SYSCALLS: &[libc::c_long] = &[
 /// than merely refused by DAC.
 ///
 /// `chown`/`fchownat` go because `fc::stage` is the node broker's;
-/// `mount`/`umount2` because `remount_share_readonly` is a verb.
+/// `mount`/`umount2` because `remount_share_readonly` is a verb;
 const VM_BROKER_REMOVED: &[libc::c_long] = &[
     libc::SYS_mount,
     libc::SYS_umount2,
     libc::SYS_chown,
     libc::SYS_fchownat,
 ];
+
+/// `pidfd_getfd` for `fc::take_vm_fd` (a jailed Firecracker's VM fd,
+/// for time dilation), in the two processes that take it: the un-split
+/// daemon and the node broker (`fc.vm_fd`). Not in `DAEMON_SYSCALLS`,
+/// because that list is also the spawner's and so every helper's.
+const TAKES_VM_FD: &[libc::c_long] = &[libc::SYS_pidfd_getfd];
 
 /// What the node broker needs on top of the union it inherits from the
 /// daemon's and the helpers' lists.
@@ -384,12 +390,15 @@ const VM_BROKER_REMOVED: &[libc::c_long] = &[
 /// process that execs a privileged helper, so it pays for what that
 /// helper needs, exactly as the single-process daemon that exec'd
 /// helpers itself did.
-const NODE_BROKER_EXTRA: &[libc::c_long] = &[libc::SYS_openat2, libc::SYS_fchown];
+/// `pidfd_getfd` is [`TAKES_VM_FD`].
+const NODE_BROKER_EXTRA: &[libc::c_long] =
+    &[libc::SYS_openat2, libc::SYS_fchown, libc::SYS_pidfd_getfd];
 
 /// Which process a filter is being built for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Scope {
-    /// The daemon, un-split (`K7D_PRIVSEP` off): `DAEMON_SYSCALLS` only.
+    /// The daemon, un-split (`K7D_PRIVSEP` off): `DAEMON_SYSCALLS` and
+    /// [`TAKES_VM_FD`].
     Daemon,
     /// The spawner, and by `execve` inheritance every helper: the union.
     Spawner,
@@ -404,7 +413,7 @@ enum Scope {
 impl Scope {
     fn syscalls(self) -> Vec<libc::c_long> {
         match self {
-            Self::Daemon => DAEMON_SYSCALLS.to_vec(),
+            Self::Daemon => DAEMON_SYSCALLS.iter().chain(TAKES_VM_FD).copied().collect(),
             Self::Spawner => DAEMON_SYSCALLS
                 .iter()
                 .chain(HELPER_SYSCALLS)
@@ -710,6 +719,7 @@ mod tests {
             ("sethostname", libc::SYS_sethostname),
             ("chown", libc::SYS_chown),
             ("fchownat", libc::SYS_fchownat),
+            ("pidfd_getfd", libc::SYS_pidfd_getfd),
         ];
         let leaked: Vec<&str> = forbidden
             .iter()
@@ -751,6 +761,7 @@ mod tests {
             libc::SYS_openat2,
             libc::SYS_fchown,
             libc::SYS_pidfd_open,
+            libc::SYS_pidfd_getfd,
             libc::SYS_clone3,
             libc::SYS_kill,
         ] {
@@ -765,6 +776,27 @@ mod tests {
         for nr in Scope::VmBroker.syscalls() {
             assert!(node.contains(&nr), "syscall {nr} is the VM broker's only");
         }
+    }
+
+    /// `pidfd_getfd` copies a descriptor out of any process the caller
+    /// may ptrace. Only the two processes that take a jail's VM fd have
+    /// it; the spawner's list is inherited by every helper it execs.
+    #[test]
+    fn only_the_vm_fd_takers_have_pidfd_getfd() {
+        for (scope, has) in [
+            (Scope::Daemon, true),
+            (Scope::NodeBroker, true),
+            (Scope::Spawner, false),
+            (Scope::VmBroker, false),
+        ] {
+            assert_eq!(
+                scope.syscalls().contains(&libc::SYS_pidfd_getfd),
+                has,
+                "{scope:?}"
+            );
+        }
+        assert!(!DAEMON_SYSCALLS.contains(&libc::SYS_pidfd_getfd));
+        assert!(!HELPER_SYSCALLS.contains(&libc::SYS_pidfd_getfd));
     }
 
     /// Every removal has to be something the daemon actually had, or the

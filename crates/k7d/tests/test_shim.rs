@@ -1303,8 +1303,11 @@ spec:
     let mut daemon = k7d::control::Client::connect_env().expect("connect k7d daemon");
     let forked = daemon
         .call(&k7d::control::Request::ForkVm {
-            vm_id: src.vm_id.clone(),
+            vm_id: Some(src.vm_id.clone()),
+            snapshot_id: None,
             sandbox_id: None,
+            pod_uid: None,
+            pod_namespace: None,
             pod_netns: None,
             dilation: None,
         })
@@ -1563,8 +1566,11 @@ spec:
     let mut daemon = k7d::control::Client::connect_env().expect("connect k7d daemon");
     let forked = daemon
         .call(&k7d::control::Request::ForkVm {
-            vm_id: src.vm_id.clone(),
+            vm_id: Some(src.vm_id.clone()),
+            snapshot_id: None,
             sandbox_id: None,
+            pod_uid: None,
+            pod_namespace: None,
             pod_netns: None,
             dilation: None,
         })
@@ -2597,8 +2603,11 @@ spec:
     let mut daemon = k7d::control::Client::connect_env().expect("connect k7d daemon");
     let forked = daemon
         .call(&k7d::control::Request::ForkVm {
-            vm_id: src.vm_id.clone(),
+            vm_id: Some(src.vm_id.clone()),
+            snapshot_id: None,
             sandbox_id: None,
+            pod_uid: None,
+            pod_namespace: None,
             pod_netns: None,
             dilation: None,
         })
@@ -3456,6 +3465,12 @@ spec:
         "expected builder's rootfs overlay to write into its own image at {mount}, got:\n{mounts}"
     );
 
+    // Offset taken before the fill: kubelet's own Stats polls can log
+    // builder's over-high-water reading while the sidecar is still
+    // writing, and that line is logged once.
+    let log = std::path::Path::new("/tmp/k7-shim.log");
+    let before = std::fs::metadata(log).map_or(0, |m| m.len());
+
     // 256 MiB is 4x builder's limit and a quarter of the pod's shared
     // disk: it must fail for builder and succeed for the sidecar.
     // `; echo rc=` so the exec itself succeeds and dd's own complaint
@@ -3494,8 +3509,6 @@ spec:
     // high-water mark, having just filled its image), and the aggregate
     // call still works for every container on the node — including the
     // ones that were there before this pod.
-    let log = std::path::Path::new("/tmp/k7-shim.log");
-    let before = std::fs::metadata(log).map_or(0, |m| m.len());
     let deadline = Instant::now() + Duration::from_secs(90);
     let mut saw_usage = false;
     while Instant::now() < deadline && !saw_usage {

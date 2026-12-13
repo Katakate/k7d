@@ -305,6 +305,11 @@ pub struct SnapshotMetadata {
     /// else), which is what the serde default says.
     #[serde(default = "one")]
     pub dilation: u32,
+    /// Agent token the guest was checking at capture. Absent in
+    /// snapshots taken before native VMs issued one. Restore writes it
+    /// to `/run/k7d/agent-tokens/<new cid>`.
+    #[serde(default)]
+    pub agent_token: Option<String>,
 }
 
 const fn one() -> u32 {
@@ -395,6 +400,11 @@ pub struct VmState {
     /// [`SnapshotMetadata::dilation`].
     #[serde(default = "one")]
     pub dilation: u32,
+    /// Agent token the guest was checking at capture. Absent in
+    /// snapshots taken before native VMs issued one. Restore writes it
+    /// to `/run/k7d/agent-tokens/<new cid>`.
+    #[serde(default)]
+    pub agent_token: Option<String>,
 }
 
 /// Capture the full in-memory VM state for warm fork.
@@ -419,6 +429,7 @@ pub fn capture_vm_state(vm: &Vm) -> Result<VmState, SnapshotError> {
         block_devices: vm.block_devices().to_vec(),
         kvmclock: Some(capture_kvmclock(vm)?),
         dilation: vm.dilation(),
+        agent_token: vm.current_agent_token(),
     })
 }
 
@@ -460,6 +471,7 @@ pub fn load_vm_state(snapshot_dir: &Path) -> Result<VmState, SnapshotError> {
         block_devices: meta.block_devices,
         kvmclock: meta.kvmclock,
         dilation: meta.dilation,
+        agent_token: meta.agent_token,
     })
 }
 
@@ -1167,6 +1179,83 @@ fn dump_host_addr(vm: &Vm) -> Result<*const u8, SnapshotError> {
     }
 }
 
+/// Replace the ASCII token in guest RAM with `x`s and return the pages
+/// that changed. A fork is a copy of this RAM; leaving the cmdline hex
+/// in it hands the token to every child.
+///
+/// Skipped until the agent has printed `token consumed`, so a snapshot
+/// taken during boot still carries the cmdline the agent has not read.
+/// A restored VM's serial buffer is new and empty; its agent already
+/// read the token in the ancestor, so the scrub runs.
+fn scrub_agent_token(vm: &Vm) -> Result<Vec<u64>, SnapshotError> {
+    let Some(token) = vm.current_agent_token() else {
+        return Ok(Vec::new());
+    };
+    if !vm.is_restored()
+        && !vm
+            .serial_output(std::time::Duration::ZERO)
+            .contains("token consumed")
+    {
+        log::info!(
+            "snapshot: leaving the agent token in guest RAM; the agent has not consumed it yet"
+        );
+        return Ok(Vec::new());
+    }
+    let start = Instant::now();
+    let host = dump_host_addr(vm)?;
+    let len = vm.mem_span() as usize;
+    // SAFETY: the VM is paused. `host` points at `len` bytes of guest
+    // RAM, the same mapping `dump_memory` reads, and this slice is the
+    // only one live for the call.
+    let mem = unsafe { std::slice::from_raw_parts_mut(host.cast_mut(), len) };
+    let pages = scrub_token_bytes(mem, token.as_bytes());
+    log::info!(
+        "snapshot: scrubbed the agent token from {} guest page(s) in {:?}",
+        pages.len(),
+        start.elapsed()
+    );
+    Ok(pages)
+}
+
+fn scrub_token_bytes(mem: &mut [u8], token: &[u8]) -> Vec<u64> {
+    let mut pages = Vec::new();
+    if token.len() < 32 || mem.len() < token.len() {
+        return pages;
+    }
+    let mut offset = 0usize;
+    while offset + token.len() <= mem.len() {
+        // SAFETY: the haystack is the tail of `mem` and the needle is
+        // `token`. Both live for this call. `memmem` returns a pointer
+        // inside the haystack, or null.
+        let found = unsafe {
+            libc::memmem(
+                mem[offset..].as_ptr().cast(),
+                mem.len() - offset,
+                token.as_ptr().cast(),
+                token.len(),
+            )
+        };
+        if found.is_null() {
+            break;
+        }
+        let found_addr = found as usize;
+        let base = mem.as_ptr() as usize;
+        if found_addr < base || found_addr - base + token.len() > mem.len() {
+            break;
+        }
+        let idx = found_addr - base;
+        let start_page = (idx as u64) / 4096;
+        let end_page = ((idx + token.len() - 1) as u64) / 4096;
+        mem[idx..idx + token.len()].fill(b'x');
+        pages.push(start_page);
+        if end_page != start_page {
+            pages.push(end_page);
+        }
+        offset = idx + token.len();
+    }
+    pages
+}
+
 /// A reflink clone of an ancestor keyframe, opened for writing, that has
 /// not been published under its final name yet.
 ///
@@ -1765,9 +1854,12 @@ fn write_state_files(vm: &Vm, snapshot_dir: &Path) -> Result<(), SnapshotError> 
         block_devices: vm.block_devices().to_vec(),
         kvmclock: Some(capture_kvmclock(vm)?),
         dilation: vm.dilation(),
+        agent_token: vm.current_agent_token(),
     };
     let metadata_json = serde_json::to_string_pretty(&metadata)?;
-    fs::write(snapshot_dir.join("metadata.json"), metadata_json)?;
+    let metadata_path = snapshot_dir.join("metadata.json");
+    fs::write(&metadata_path, metadata_json)?;
+    restrict_token_file(&metadata_path)?;
 
     // `ClusterSnapshotTree::resume` reads `vm_state.json`. Suspend
     // writes it; a live prepare/snapshot did not, so a kill -9 of a
@@ -1776,7 +1868,17 @@ fn write_state_files(vm: &Vm, snapshot_dir: &Path) -> Result<(), SnapshotError> 
     // as `capture_vm_state`.
     let vm_state = capture_vm_state(vm)?;
     let vm_state_json = serde_json::to_string(&vm_state)?;
-    fs::write(snapshot_dir.join("vm_state.json"), vm_state_json)?;
+    let state_path = snapshot_dir.join("vm_state.json");
+    fs::write(&state_path, vm_state_json)?;
+    restrict_token_file(&state_path)?;
+    Ok(())
+}
+
+fn restrict_token_file(path: &Path) -> Result<(), SnapshotError> {
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = fs::metadata(path)?.permissions();
+    perms.set_mode(0o600);
+    fs::set_permissions(path, perms)?;
     Ok(())
 }
 
@@ -1837,6 +1939,17 @@ pub(crate) fn snapshot_vm_incremental(
         }
         dirty_bitmap[word] |= 1u64 << (page % 64);
     }
+    for page in scrub_agent_token(vm)? {
+        let word = (page / 64) as usize;
+        if word >= dirty_bitmap.len() {
+            return Err(SnapshotError::Kvm(format!(
+                "agent-token scrub wrote page {page}, outside the \
+                 {}-word dirty bitmap of this VM",
+                dirty_bitmap.len()
+            )));
+        }
+        dirty_bitmap[word] |= 1u64 << (page % 64);
+    }
 
     let written = clone.patch_and_publish(dirty_bitmap, host_addr, mem_span)?;
     log::info!(
@@ -1883,6 +1996,7 @@ pub fn snapshot_vm(vm: &Vm, snapshot_dir: &Path) -> Result<(), SnapshotError> {
     };
     inject_vsock_transport_reset_into(vm.mem_span(), &device_states_for_reset, vm.mem_host_addr());
 
+    scrub_agent_token(vm)?;
     dump_memory(vm, snapshot_dir)?;
     log::info!(
         "snapshot: memory dump {}MB in {:?}",
@@ -2012,5 +2126,23 @@ mod dirty_run_tests {
         assert_eq!(highest_dirty_page(&[0b101, 0]), Some(2));
         assert_eq!(highest_dirty_page(&[u64::MAX, 1]), Some(64));
         assert_eq!(highest_dirty_page(&[1, 1 << 63]), Some(127));
+    }
+}
+
+#[cfg(test)]
+mod scrub_tests {
+    use super::scrub_token_bytes;
+
+    #[test]
+    fn scrub_replaces_every_copy_and_names_the_pages() {
+        let token = b"0123456789abcdef0123456789abcdef";
+        let mut mem = vec![0u8; 9000];
+        mem[100..132].copy_from_slice(token);
+        mem[5000..5032].copy_from_slice(token);
+        let pages = scrub_token_bytes(&mut mem, token);
+        assert_eq!(pages, vec![0, 1]);
+        assert!(!mem.windows(token.len()).any(|w| w == token));
+        assert!(mem[100..132].iter().all(|b| *b == b'x'));
+        assert!(mem[5000..5032].iter().all(|b| *b == b'x'));
     }
 }

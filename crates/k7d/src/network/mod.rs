@@ -2044,15 +2044,50 @@ pub fn install_guest_overlay_routes(bridge: &str, routes: &[(&str, &str)]) -> Re
     Ok(())
 }
 
+/// Delete overlay routes inside `bridge`'s namespace: any `via 10.200.`
+/// prefix. The connected `10.200.0.0/24` route has no via and stays.
+/// No-op when the namespace is already gone.
+fn flush_netns_guest_via_routes(bridge: &str) {
+    if bridge.is_empty() || !is_mounted_netns(&netns_path(bridge)) {
+        return;
+    }
+    let Ok((_, stdout, _)) =
+        crate::netns::run_capture("ip", &["-n", bridge, "-4", "route", "show"])
+    else {
+        return;
+    };
+    for line in stdout.lines() {
+        if !line.contains("via 10.200.") {
+            continue;
+        }
+        let Some(prefix) = line.split_whitespace().next() else {
+            continue;
+        };
+        if prefix.is_empty() {
+            continue;
+        }
+        let _ = run_cmd("ip", &["-n", bridge, "route", "del", prefix]);
+    }
+}
+
 /// Drop host policy rules and table-200 routes that name `bridge` —
 /// what overlay routes were before they moved into the network's
 /// namespace — including the pre-#121 prefixes (`10.42/16`,
 /// `10.43/16`), so long-lived nodes come clean.
 fn remove_guest_overlay_routes(bridge: &str) {
+    // Routes installed for this network live in its namespace, not in
+    // the host policy table. Drop every via-10.200 prefix still there
+    // — including a second cluster's pod and service CIDRs — before
+    // the namespace itself is deleted.
+    flush_netns_guest_via_routes(bridge);
     let table = GUEST_OVERLAY_TABLE.to_string();
     for (pref, dest) in [
         (GUEST_OVERLAY_POD_PREF, GUEST_POD_OVERLAY),
         (GUEST_OVERLAY_SVC_PREF, GUEST_SERVICE_OVERLAY),
+        // Second cluster on the same network. A crashed
+        // run must not leave either pair behind.
+        (GUEST_OVERLAY_POD_PREF, "10.246.0.0/16"),
+        (GUEST_OVERLAY_SVC_PREF, "10.247.0.0/16"),
         (GUEST_OVERLAY_POD_PREF, "10.42.0.0/16"),
         (GUEST_OVERLAY_SVC_PREF, "10.43.0.0/16"),
     ] {
@@ -2100,6 +2135,8 @@ pub fn purge_main_table_guest_via_routes() {
             && !prefix.starts_with("10.43.")
             && !prefix.starts_with("10.244.")
             && !prefix.starts_with("10.245.")
+            && !prefix.starts_with("10.246.")
+            && !prefix.starts_with("10.247.")
         {
             continue;
         }

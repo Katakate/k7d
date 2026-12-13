@@ -166,9 +166,12 @@ impl Pool {
             data_disks,
             docker,
             sandbox_id: _,
+            pod_uid: _,
+            pod_namespace: _,
             network,
             dilation,
             backend,
+            fc_shared_load_mem,
             transport,
         } = config;
         // Pooled VMs are pre-booted on virtio-mmio; a bus is a boot-time
@@ -195,6 +198,7 @@ impl Pool {
             || cmdline.is_some()
             || !data_disks.is_empty()
             || !matches!(dilation, None | Some(1))
+            || *fc_shared_load_mem
         {
             return false;
         }
@@ -460,6 +464,8 @@ fn boot_fc_template(config: &PoolConfig, shared: &PoolShared) -> Result<Option<G
         drives: Vec::new(),
         net: None,
         track_dirty_pages: true,
+        share_load_mem: false,
+        pci: false,
     };
     let mut vm = Guest::from(
         crate::fc::FcVm::create(&fc_config, None)
@@ -581,6 +587,14 @@ mod tests {
             "sandbox_id is identity, not construction"
         );
 
+        let mut pod = hit_config();
+        pod.pod_uid = Some("uid-identity".into());
+        pod.pod_namespace = Some("labs".into());
+        assert!(
+            pool.compatible(&pod),
+            "pod_uid and pod_namespace are identity, not construction"
+        );
+
         let mut period = hit_config();
         period.cpu_period = Some(100_000);
         assert!(
@@ -607,7 +621,7 @@ mod tests {
         fc_cfg.dilation = Some(10);
         assert!(
             !fc.compatible(&fc_cfg),
-            "FC+dilation must miss so deny_fc_unsupported can fire on the cold path"
+            "FC+dilation must miss: the pool booted at x1, the cold path dilates"
         );
         assert!(
             !pool.compatible(&fc_cfg),

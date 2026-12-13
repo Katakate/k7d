@@ -15,6 +15,7 @@
 //! points and forks ([`snapshot`]).
 
 pub mod api;
+pub mod kernel;
 pub mod snapshot;
 pub mod spawn;
 pub mod stage;
@@ -187,6 +188,18 @@ pub struct FcConfig {
     /// last point. Off for a pod VM: nothing forks it, and the
     /// logging costs a write fault per first touch of every page.
     pub track_dirty_pages: bool,
+    /// Stage a fork child's jailed `load.mem` as a hard link of the
+    /// point's `restore-N.mem` rather than a reflink, so siblings share
+    /// one page cache (`VmConfig::fc_shared_load_mem`). Cloned into
+    /// every child, so it holds for the whole tree.
+    pub share_load_mem: bool,
+    /// Firecracker's own virtio-pci transport (`--enable-pci`: ACPI,
+    /// ECAM, MSI-X) instead of virtio-mmio, for guests whose kernel has
+    /// no `CONFIG_VIRTIO_MMIO` (RHCOS, SCOS). A process
+    /// flag, so every spawn of this VM — boot, fork child, resume —
+    /// carries it: a snapshot taken on the PCI bus only loads on one.
+    /// The cmdline must not carry `pci=off`.
+    pub pci: bool,
 }
 
 /// One block device to hand Firecracker.
@@ -247,6 +260,14 @@ struct Point {
     disks: Vec<(usize, PathBuf)>,
     /// Data bytes of the Diff that produced this point.
     diff_bytes: u64,
+    /// Dilation factor the VM ran at when the point was taken. The
+    /// vmstate carries guest-unit clocks but not the factor, so a child
+    /// would come up at 1x without it.
+    dilation: u32,
+    /// Host wall clock when the vmstate was captured, ns since the
+    /// epoch; 0 when unknown. A dilated `clock_realtime` load scales the
+    /// gap since then by the factor ([`FcVm::scale_rest_gap`]).
+    captured_unix_ns: u64,
 }
 
 /// On-disk record of a suspended Firecracker VM.
@@ -279,6 +300,25 @@ pub struct SuspendMeta {
     /// Guest MAC when the VM had a TAP.
     #[serde(default)]
     pub guest_mac: Option<[u8; 6]>,
+    /// Dilation factor at suspend (see `Point::dilation`).
+    #[serde(default = "undilated")]
+    pub dilation: u32,
+    /// Host wall clock at export, ms since the epoch; 0 in files from
+    /// before it was recorded, whose at-rest gap reads 0.
+    #[serde(default)]
+    pub captured_unix_ms: u64,
+    /// [`FcConfig::pci`].
+    #[serde(default)]
+    pub pci: bool,
+    /// Firecracker release that wrote this snapshot (`v1.18.0`).
+    /// Absent on snapshots written before 0.11.0. Load refuses a
+    /// missing stamp and a stamp that is not the running binary.
+    #[serde(default)]
+    pub firecracker_version: Option<String>,
+}
+
+fn undilated() -> u32 {
+    1
 }
 
 /// One drive in [`SuspendMeta`].
@@ -390,6 +430,9 @@ enum Jail {
         chroot: Chroot,
         cgroup_dir: PathBuf,
         uid: UidLease,
+        /// Opened as the jailer returns, so it names this VMM and no
+        /// later holder of its pid ([`take_vm_fd`]).
+        pidfd: std::os::fd::OwnedFd,
     },
     /// Split: the node broker holds the `Chroot`, the `UidLease` and the
     /// cgroup, and sent back a pidfd and an `O_PATH` descriptor of
@@ -566,8 +609,11 @@ impl Jail {
     /// Kill the jailed Firecracker and remove its cgroup. Idempotent.
     fn kill(&self, pid: u32) {
         match self {
-            Self::Local { cgroup_dir, .. } => {
-                kill_and_wait(pid);
+            Self::Local {
+                cgroup_dir, pidfd, ..
+            } => {
+                use std::os::fd::AsFd;
+                kill_and_wait_pidfd(pidfd.as_fd(), pid);
                 remove_cgroup(cgroup_dir);
             }
             // Neither is this process's to do: the VMM is another uid
@@ -585,14 +631,44 @@ impl Jail {
         }
     }
 
+    /// A copy of the jailed VMM's KVM VM fd. Unsplit this process takes
+    /// it itself; under the split the node broker does (`fc.vm_fd`),
+    /// because it needs `CAP_SYS_PTRACE` over the jail uid.
+    fn vm_fd(&self, pid: u32) -> Result<std::os::fd::OwnedFd, FcError> {
+        let taken = match self {
+            Self::Local { pidfd, .. } => {
+                use std::os::fd::AsFd;
+                take_vm_fd(pidfd.as_fd(), pid)
+            }
+            Self::Brokered { vm_id, .. } => crate::broker::client::fc_vm_fd(vm_id),
+        };
+        taken.map_err(|e| FcError::Config {
+            message: format!("KVM VM fd of firecracker pid {pid}: {e}"),
+        })
+    }
+
+    /// Copies of the jailed VMM's `count` KVM vCPU fds, in index order:
+    /// [`take_vcpu_fds`] here unsplit, `fc.vcpu_fds` under the split.
+    fn vcpu_fds(&self, pid: u32, count: u32) -> Result<Vec<std::os::fd::OwnedFd>, FcError> {
+        let taken = match self {
+            Self::Local { pidfd, .. } => {
+                use std::os::fd::AsFd;
+                take_vcpu_fds(pidfd.as_fd(), pid, 0, count)
+            }
+            Self::Brokered { vm_id, .. } => crate::broker::client::fc_vcpu_fds(vm_id, count),
+        };
+        taken.map_err(|e| FcError::Config {
+            message: format!("KVM vCPU fds of firecracker pid {pid}: {e}"),
+        })
+    }
+
     /// Whether the VMM process still exists.
-    fn alive(&self, pid: u32) -> bool {
+    fn alive(&self) -> bool {
         match self {
-            Self::Local { .. } => process_alive(pid),
-            // `/proc/<pid>` belongs to another uid and `kill(pid, 0)` is
-            // `EPERM`, not an answer. The pidfd is: it polls readable
-            // exactly when the process has exited.
-            Self::Brokered { pidfd, .. } => {
+            // Not `kill(pid, 0)`: a reaped VMM's pid can be reused, and
+            // split, `/proc/<pid>` is another uid's and `kill` is
+            // `EPERM`. The pidfd polls readable exactly when it exited.
+            Self::Local { pidfd, .. } | Self::Brokered { pidfd, .. } => {
                 use std::os::fd::AsFd;
                 !crate::seqmsg::pidfd_exited(pidfd.as_fd(), 0).unwrap_or(false)
             }
@@ -681,6 +757,9 @@ pub struct FcVm {
     point: Option<Point>,
     /// Points taken so far; names the next one.
     points_taken: u32,
+    /// The last point request found an empty diff and kept the older
+    /// point, whose kvmclock is from before this VM paused.
+    point_reused: bool,
     /// `load.mem` this VM was `LoadSnapshot`ed from, when it was. Its
     /// first point seeds `base.mem` from this file; a VM booted from
     /// scratch seeds it from its first Diff, which is complete.
@@ -697,6 +776,9 @@ pub struct FcVm {
     /// The VM's TAP, deleted when this drops. k7d released the
     /// descriptor to Firecracker but still owns the device.
     tap: Option<crate::network::TapDevice>,
+    /// Time dilation factor now, as last set through
+    /// [`Self::set_dilation`] (or read back by [`Self::readopt`]).
+    dilation: u32,
 }
 
 impl FcVm {
@@ -780,14 +862,26 @@ impl FcVm {
                     .as_ref()
                     .and_then(crate::network::TapDevice::netns_path)
                     .as_deref(),
+                pci: config.pci,
             },
             &chroot,
         )?;
 
+        let pidfd = match crate::seqmsg::pidfd_open(spawned.pid) {
+            Ok(fd) => fd,
+            Err(e) => {
+                kill_and_wait(spawned.pid);
+                remove_cgroup(&spawned.cgroup_dir);
+                return Err(FcError::Config {
+                    message: format!("pidfd_open on firecracker {}: {e}", spawned.pid),
+                });
+            }
+        };
         let jail = Jail::Local {
             chroot,
             cgroup_dir: spawned.cgroup_dir,
             uid,
+            pidfd,
         };
         let mut vm = Self::from_jail(config, jail, spawned.pid, tap);
         if let Some(restore) = restore {
@@ -812,10 +906,12 @@ impl FcVm {
             fills: 0,
             point: None,
             points_taken: 0,
+            point_reused: false,
             loaded_from: None,
             jail,
             disks: Vec::new(),
             tap,
+            dilation: 1,
         }
     }
 
@@ -862,6 +958,7 @@ impl FcVm {
                 Some(FcRestore::Point {
                     source_vm_id: (*source).to_string(),
                     generation: point.index,
+                    shared: config.share_load_mem,
                 }),
             ),
             // Resume from an exported directory: there is no live jail
@@ -919,6 +1016,7 @@ impl FcVm {
             tap_of: tap.as_ref().and_then(crate::network::TapDevice::broker_ref),
             images,
             restore_from,
+            pci: config.pci,
         })
         .map_err(brokered)?;
 
@@ -990,7 +1088,7 @@ impl FcVm {
             dir,
             vm_dir: PathBuf::from(&record.vm_dir),
         };
-        if !jail.alive(record.pid) {
+        if !jail.alive() {
             return Err(config_err(format!(
                 "firecracker pid {} is not running",
                 record.pid
@@ -1046,10 +1144,15 @@ impl FcVm {
             drives,
             net,
             track_dirty_pages: seen.machine_config.track_dirty_pages,
+            // Not in the jail record: a re-adopted VM's later children
+            // go back to one reflink each.
+            share_load_mem: false,
+            pci: record.pci,
         };
         let mut vm = Self::from_jail(&config, jail, record.pid, tap);
         vm.paused = paused;
         vm.fills = fills;
+        vm.dilation = vm.read_dilation()?;
         vm.recover_snap(record.restored_from.is_some())?;
         log::info!(
             "fc: re-adopted {vm_id} (pid {}, uid {}, {} vCPU, {} MiB, {} drive(s), {}, {}, \
@@ -1237,12 +1340,16 @@ impl FcVm {
             .map(|(i, d)| (i, own.join(format!("disk-{latest}-{}", d.name))))
             .collect();
         if restore_mem.exists() && disks.iter().all(|(_, p)| p.exists()) {
+            let dilation = read_point_dilation(own, latest)?;
+            let captured_unix_ns = mtime_unix_ns(&vmstate)?;
             self.point = Some(Point {
                 index: latest,
                 vmstate,
                 restore_mem,
                 disks,
                 diff_bytes: 0,
+                dilation,
+                captured_unix_ns,
             });
         } else {
             log::warn!(
@@ -1270,6 +1377,15 @@ impl FcVm {
     }
 
     fn configure(&mut self, config: &FcConfig) -> Result<(), FcError> {
+        if config.pci && config.cmdline.split_whitespace().any(|t| t == "pci=off") {
+            return Err(FcError::Config {
+                message: format!(
+                    "VM {} asks for the PCI transport but its cmdline carries pci=off, which \
+                     leaves the guest no bus to find its devices on: {}",
+                    config.vm_id, config.cmdline
+                ),
+            });
+        }
         self.api.put_machine_config(&api::MachineConfig {
             vcpu_count: config.vcpus,
             mem_size_mib: config.memory_mb,
@@ -1457,10 +1573,137 @@ impl FcVm {
         self.paused
     }
 
+    /// Time dilation factor now: guest time runs this many times faster
+    /// than wall time.
+    #[must_use]
+    pub fn dilation(&self) -> u32 {
+        self.dilation
+    }
+
+    /// Change this **paused** VM's dilation factor in place, through a
+    /// copy of the jailed VMM's VM fd ([`take_vm_fd`]) and the carried
+    /// KVM patch's foreign-caller attribute. Firecracker itself is never
+    /// asked: it has no clock API and does not need one.
+    ///
+    /// Same semantics as the native live set: the slope changes and the
+    /// clock does not jump, and a runnable vCPU is the kernel's `EBUSY`.
+    /// The fd is dropped before this returns, so nothing here outlives
+    /// the VMM or pins the kvm module.
+    pub fn set_dilation(&mut self, factor: u32) -> Result<(), FcError> {
+        if !self.paused {
+            return Err(FcError::Config {
+                message: format!(
+                    "set_dilation x{factor} on {}: pause it first — a live factor change \
+                     needs every vCPU paused",
+                    self.vm_id
+                ),
+            });
+        }
+        let fd = self.jail.vm_fd(self.pid)?;
+        crate::vm::set_dilation_foreign(&fd, factor).map_err(|reason| FcError::Config {
+            message: format!("set_dilation x{factor} on {}: {reason}", self.vm_id),
+        })?;
+        self.dilation = factor;
+        Ok(())
+    }
+
+    /// [`Self::set_dilation`] on a running VM: pause, set, resume. The
+    /// resume runs on the error path too. A fresh boot has no hook
+    /// before its first vCPU entry, so this is how a Firecracker VM
+    /// created with a factor gets it: the boot itself runs at x1.
+    pub fn dilate_running(&mut self, factor: u32) -> Result<(), FcError> {
+        self.pause()?;
+        let set = self.set_dilation(factor);
+        let resumed = self.resume();
+        set.and(resumed)
+    }
+
+    /// Copies of the jailed VMM's KVM VM and vCPU fds, for one warp.
+    /// Taking them does not need the VM paused — only using them does —
+    /// so [`warp_clock_lockstep`] takes them before the pause and keeps
+    /// the node broker's round trips out of the paused window.
+    pub fn kvm_fds(&self) -> Result<KvmFds, FcError> {
+        Ok(KvmFds {
+            vm: self.jail.vm_fd(self.pid)?,
+            vcpus: self.jail.vcpu_fds(self.pid, self.config.vcpus)?,
+        })
+    }
+
+    /// Advance this **paused** VM's guest-visible clock by `delta`, in
+    /// place: the native warp ([`crate::vm::Vm::warp_clock`]) on `fds`
+    /// ([`Self::kvm_fds`], [`crate::vm::warp_clock_foreign`]).
+    /// Firecracker is not asked, and its vCPU threads, devices and vsock
+    /// connections are untouched — only the clock and the TSC move.
+    ///
+    /// A vCPU that is not paused is the kernel's `EBUSY`, so a pause that
+    /// did not land is a loud failure and never a warp of a running guest.
+    pub fn warp_clock(&self, fds: &KvmFds, delta: Duration) -> Result<(), FcError> {
+        let failed = |message: String| FcError::Config {
+            message: format!("warp_clock +{delta:?} on {}: {message}", self.vm_id),
+        };
+        if !self.paused {
+            return Err(failed(
+                "pause it first — a warp needs every vCPU paused".to_string(),
+            ));
+        }
+        crate::vm::warp_clock_foreign(&fds.vm, &fds.vcpus, delta).map_err(|e| failed(e.to_string()))
+    }
+
+    /// Finish a dilated `clock_realtime` load, still paused: Firecracker
+    /// moved kvmclock on by the host's gap since `captured_unix_ns`, but a
+    /// guest at factor N spends N× that at rest — a paused dilated VM's
+    /// kvmclock runs N× too, and a native restore adds `gap × N`
+    /// (`fork::restore_kvmclock`). Adds the missing `(N − 1) × gap`, so a
+    /// Firecracker fork lands on its source's reading as a native one
+    /// does.
+    fn scale_rest_gap(&self, captured_unix_ns: u64, dilation: u32) -> Result<(), FcError> {
+        let failed = |message: String| FcError::Config {
+            message: format!(
+                "scale the at-rest gap of {} by x{dilation}: {message}",
+                self.vm_id
+            ),
+        };
+        if !self.paused {
+            return Err(failed("the VM must still be paused".to_string()));
+        }
+        if captured_unix_ns == 0 {
+            log::warn!(
+                "fc: {} has no capture time; its at-rest gap stays x1 under dilation x{dilation}",
+                self.vm_id
+            );
+            return Ok(());
+        }
+        let gap_ns = unix_ns().saturating_sub(captured_unix_ns);
+        let extra =
+            Duration::from_nanos(gap_ns.saturating_mul(u64::from(dilation.saturating_sub(1))));
+        if extra.is_zero() {
+            return Ok(());
+        }
+        let vm_fd = self.jail.vm_fd(self.pid)?;
+        crate::vm::advance_kvmclock_foreign(&vm_fd, extra).map_err(|e| failed(e.to_string()))?;
+        log::info!(
+            "fc: {} at-rest gap {:?} scaled x{dilation} (+{extra:?} guest time)",
+            self.vm_id,
+            Duration::from_nanos(gap_ns)
+        );
+        Ok(())
+    }
+
+    /// The factor KVM holds for this VM, for a VM broker that did not
+    /// set it ([`Self::readopt`]).
+    fn read_dilation(&self) -> Result<u32, FcError> {
+        let unreadable = |reason: String| readopt_err(&self.vm_id, format!("dilation: {reason}"));
+        if !crate::vm::host_dilation_foreign().map_err(unreadable)? {
+            return Ok(1);
+        }
+        let fd = self.jail.vm_fd(self.pid)?;
+        crate::vm::dilation_foreign(&fd).map_err(unreadable)
+    }
+
     /// Whether the VMM process is alive and reports a running instance.
     #[must_use]
     pub fn is_running(&self) -> bool {
-        if !self.jail.alive(self.pid) {
+        if !self.jail.alive() {
             return false;
         }
         self.api
@@ -1632,16 +1875,23 @@ impl FcVm {
     /// Fork `count` children from this VM's state **now**: take a point
     /// (a no-op when nothing was dirtied), then load one child per
     /// slot from it. Children are running when this returns; their
-    /// agent has yet to be reached.
+    /// agent has yet to be reached. Their clock is frozen at the point
+    /// ([`Self::spawn_live_child`]).
     ///
     /// Children of a networked parent need their own TAPs
     /// (`network_overrides`); single-VM trees are unbridged, so this
     /// entry point takes none and refuses a networked parent loudly.
-    pub fn fork_batch(&mut self, count: usize) -> Result<(PointReport, Vec<FcVm>), FcError> {
+    ///
+    /// `dilation` is the children's factor; `None` inherits the point's.
+    pub fn fork_batch(
+        &mut self,
+        count: usize,
+        dilation: Option<u32>,
+    ) -> Result<(PointReport, Vec<FcVm>), FcError> {
         let report = self.prepare_fork_source()?;
         let mut children = Vec::with_capacity(count);
         for _ in 0..count {
-            children.push(self.spawn_child(None)?);
+            children.push(self.spawn_live_child(None, dilation)?);
         }
         Ok((report, children))
     }
@@ -1650,11 +1900,11 @@ impl FcVm {
     /// [`Self::prepare_fork_source`], not as of now. The source is not
     /// paused or snapshotted; it may have diverged arbitrarily since.
     /// Takes a point first only when there is none yet.
-    pub fn rollback_child(&mut self) -> Result<FcVm, FcError> {
+    pub fn rollback_child(&mut self, dilation: Option<u32>) -> Result<FcVm, FcError> {
         if self.point.is_none() {
             self.prepare_fork_source()?;
         }
-        self.spawn_child(None)
+        self.spawn_child(None, dilation)
     }
 
     /// Full snapshot of this VM into `dir`: `vmstate`, `memory.bin`,
@@ -1745,6 +1995,12 @@ impl FcVm {
             track_dirty_pages: true,
             drives,
             guest_mac: self.config.net.as_ref().map(|n| n.guest_mac),
+            dilation: point.dilation,
+            // When the vmstate was captured, not now: a point exported
+            // later (or after a slow Full dump) rested since then.
+            captured_unix_ms: point.captured_unix_ns / 1_000_000,
+            pci: self.config.pci,
+            firecracker_version: Some(running_firecracker_version()?),
         };
         let meta_path = dir.join(SUSPEND_META);
         let json = serde_json::to_vec_pretty(&meta).map_err(|e| FcError::Stage {
@@ -1763,10 +2019,19 @@ impl FcVm {
     ///
     /// `tap` is the VM's TAP on the (possibly recreated) bridge; the
     /// guest MAC in the snapshot is kept so L2 identity survives.
+    ///
+    /// `Wall` is Firecracker's `clock_realtime`: kvmclock moves on by
+    /// the host's gap, which Firecracker cannot scale, so a dilated load
+    /// adds the other `(dilation − 1) × gap` itself before resuming
+    /// ([`Self::scale_rest_gap`]) — `gap × dilation`, as a native resume
+    /// adds. `Frozen` loads
+    /// kvmclock as captured. Returns the guest-time ms at rest,
+    /// `(now − capture) × dilation`, whichever mode was used.
     pub fn load_exported(
         dir: &Path,
         tap: Option<crate::network::TapDevice>,
-    ) -> Result<Self, FcError> {
+        clock: crate::fork::ClockMode,
+    ) -> Result<(Self, u64), FcError> {
         let meta_path = dir.join(SUSPEND_META);
         let bytes = std::fs::read(&meta_path).map_err(|e| FcError::Stage {
             path: meta_path.clone(),
@@ -1776,6 +2041,8 @@ impl FcVm {
             path: meta_path,
             message: format!("parse {SUSPEND_META}: {e}"),
         })?;
+        let running = running_firecracker_version()?;
+        require_firecracker_snapshot_version(meta.firecracker_version.as_deref(), &running)?;
         let net = match (&tap, &meta.guest_mac) {
             (Some(tap), Some(mac)) => Some(FcNet {
                 host_dev_name: tap.name().to_string(),
@@ -1815,6 +2082,10 @@ impl FcVm {
                 .collect(),
             net,
             track_dirty_pages: true,
+            // An exported `memory.bin` is a resume source, not a live
+            // point other children load: nothing to share.
+            share_load_mem: false,
+            pci: meta.pci,
         };
         let mut disks = Vec::new();
         for (index, drive) in config.drives.iter().enumerate() {
@@ -1829,8 +2100,10 @@ impl FcVm {
             restore_mem: dir.join("memory.bin"),
             disks,
             diff_bytes: 0,
+            dilation: meta.dilation,
+            captured_unix_ns: meta.captured_unix_ms.saturating_mul(1_000_000),
         };
-        Self::spawn_from_point(
+        let vm = Self::spawn_from_point(
             &Restore {
                 source_vm_id: None,
                 point: &point,
@@ -1838,7 +2111,16 @@ impl FcVm {
             config,
             tap,
             0,
-        )
+            meta.dilation,
+            clock == crate::fork::ClockMode::Wall,
+        )?;
+        let at_rest_ms = match meta.captured_unix_ms {
+            0 => 0,
+            at => unix_ms()
+                .saturating_sub(at)
+                .saturating_mul(u64::from(meta.dilation)),
+        };
+        Ok((vm, at_rest_ms))
     }
 
     /// Pause, take the point, resume — resuming even when the point
@@ -1860,6 +2142,10 @@ impl FcVm {
         let n = self.points_taken + 1;
         let own = self.jail.own_snap();
         let t0 = Instant::now();
+        // Firecracker reads the clock pair `clock_realtime` restores from
+        // inside this call; the VM is paused, so the error is the call's
+        // own length.
+        let captured_unix_ns = unix_ns();
         self.api.create_snapshot(&SnapshotCreateParams {
             snapshot_type: mode.api_name(),
             snapshot_path: format!("/{SNAP_SUBDIR}/vmstate-{n}"),
@@ -1887,6 +2173,7 @@ impl FcVm {
                     self.vm_id,
                     point.index
                 );
+                self.point_reused = true;
                 return Ok(PointReport {
                     wrote: false,
                     incremental: true,
@@ -1959,6 +2246,12 @@ impl FcVm {
             disks.push((index, clone));
         }
 
+        let factor_file = point_dilation_path(&own, n);
+        std::fs::write(&factor_file, self.dilation.to_string()).map_err(|e| FcError::Stage {
+            path: factor_file,
+            message: format!("record the point's dilation factor: {e}"),
+        })?;
+
         // Only the latest point is kept (see `Point`). Children loaded
         // from the old one hold their own reflinks of its files.
         if let Some(old) = self.point.take() {
@@ -1970,6 +2263,13 @@ impl FcVm {
                     log::warn!("fc: retire point {}: {e}", path.display());
                 }
             }
+            let old_factor = point_dilation_path(&own, old.index);
+            match std::fs::remove_file(&old_factor) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    log::warn!("fc: retire point {}: {e}", old_factor.display());
+                }
+                _ => {}
+            }
         }
         self.point = Some(Point {
             index: n,
@@ -1977,8 +2277,11 @@ impl FcVm {
             restore_mem: restore.clone(),
             disks,
             diff_bytes: bytes,
+            dilation: self.dilation,
+            captured_unix_ns,
         });
         self.points_taken = n;
+        self.point_reused = false;
         log::info!(
             "fc: {} point {n} ({mode:?}, {bytes} bytes, incremental={incremental}): create \
              {t_create:?}, base {:?}, total {:?}",
@@ -1996,11 +2299,53 @@ impl FcVm {
 
     /// Stage a chroot, load this VM's current point into a fresh jailed
     /// Firecracker, and resume it. `tap` is the child's own TAP when
-    /// the parent is networked (`network_overrides`).
-    pub fn spawn_child(&self, tap: Option<crate::network::TapDevice>) -> Result<FcVm, FcError> {
+    /// the parent is networked (`network_overrides`). `dilation` is the
+    /// child's factor; `None` inherits the one the point was taken at.
+    ///
+    /// The point may be old (a rollback), so the child's clock is
+    /// [`crate::fork::ClockMode::Wall`]: it wakes at real now. A fork
+    /// whose point was taken for it a moment ago is
+    /// [`Self::spawn_live_child`].
+    pub fn spawn_child(
+        &self,
+        tap: Option<crate::network::TapDevice>,
+        dilation: Option<u32>,
+    ) -> Result<FcVm, FcError> {
+        self.spawn_child_with_clock(tap, dilation, crate::fork::ClockMode::Wall)
+    }
+
+    /// [`Self::spawn_child`] for a live fork: the caller took the point
+    /// for this fork just now, so the child keeps the kvmclock reading
+    /// it was captured at ([`crate::fork::ClockMode::Frozen`]) and every
+    /// sibling of the point reads the same clock.
+    ///
+    /// A source paused since its last point has an empty diff and keeps
+    /// that point, captured before the pause. Its kvmclock kept running
+    /// through the pause, so the child of that point is `Wall`: frozen,
+    /// it would wake behind its own source by the whole pause.
+    pub fn spawn_live_child(
+        &self,
+        tap: Option<crate::network::TapDevice>,
+        dilation: Option<u32>,
+    ) -> Result<FcVm, FcError> {
+        let clock = if self.point_reused {
+            crate::fork::ClockMode::Wall
+        } else {
+            crate::fork::ClockMode::Frozen
+        };
+        self.spawn_child_with_clock(tap, dilation, clock)
+    }
+
+    fn spawn_child_with_clock(
+        &self,
+        tap: Option<crate::network::TapDevice>,
+        dilation: Option<u32>,
+        clock: crate::fork::ClockMode,
+    ) -> Result<FcVm, FcError> {
         let point = self.point.as_ref().ok_or_else(|| FcError::Config {
             message: format!("VM {} has no snapshot point to fork from", self.vm_id),
         })?;
+        let dilation = dilation.unwrap_or(point.dilation);
         let mut config = self.config.clone();
         config.vm_id = child_vm_id();
         config.track_dirty_pages = true;
@@ -2012,17 +2357,26 @@ impl FcVm {
             config,
             tap,
             self.fills,
+            dilation,
+            clock == crate::fork::ClockMode::Wall,
         )
     }
 
     /// Stage a chroot, load `point`, and resume. Shared by
-    /// [`Self::spawn_child`] (live fork) and [`Self::load_exported`]
-    /// (suspend/resume).
+    /// [`Self::spawn_child`] / [`Self::spawn_live_child`] (fork) and
+    /// [`Self::load_exported`] (suspend/resume).
+    ///
+    /// A dilated child loads paused and gets its factor before its
+    /// first instruction. The vmstate holds guest-unit TSC, kvmclock and
+    /// LAPIC state but not the factor, so resuming first would run it
+    /// at 1x until the set landed.
     fn spawn_from_point(
         restore: &Restore<'_>,
         mut config: FcConfig,
         tap: Option<crate::network::TapDevice>,
         fills: u32,
+        dilation: u32,
+        clock_realtime: bool,
     ) -> Result<FcVm, FcError> {
         let point = restore.point;
         config.track_dirty_pages = true;
@@ -2071,11 +2425,18 @@ impl FcVm {
                 backend_path: format!("/{SNAP_SUBDIR}/load.mem"),
             },
             track_dirty_pages: true,
-            resume_vm: true,
-            clock_realtime: true,
+            resume_vm: dilation == 1,
+            clock_realtime,
             network_overrides,
         })?;
-        child.paused = false;
+        child.paused = dilation != 1;
+        if dilation != 1 {
+            child.set_dilation(dilation)?;
+            if clock_realtime {
+                child.scale_rest_gap(point.captured_unix_ns, dilation)?;
+            }
+            child.resume()?;
+        }
         let load = child.loaded_from.clone().ok_or_else(|| FcError::Config {
             message: format!("child {} has no load.mem after staging", child.vm_id),
         })?;
@@ -2088,6 +2449,18 @@ impl FcVm {
                     point.restore_mem.display()
                 ),
             });
+        }
+        if child.config.share_load_mem && restore.source_vm_id.is_some() {
+            let mapped = child.jail.jail_snap().join("load.mem");
+            if !snapshot::same_inode(&mapped, &point.restore_mem)? {
+                return Err(FcError::Stage {
+                    path: mapped,
+                    message: format!(
+                        "is not a hard link of {} — siblings would not share its page cache",
+                        point.restore_mem.display()
+                    ),
+                });
+            }
         }
         log::info!(
             "fc: loaded {} from {} (stage {t_staged:?}, load {:?}, total {:?})",
@@ -2118,8 +2491,17 @@ impl FcVm {
         // XFS). Copy onto the jail FS first, then reflink load.mem so
         // `is_cow` still holds (CHALLENGES #225). Never copy *into*
         // load.mem — that file must share extents.
-        match snapshot::reflink(&point.restore_mem, &jail_load, 0o444) {
+        let staged = if config.share_load_mem {
+            std::fs::hard_link(&point.restore_mem, &jail_load).map_err(|e| FcError::Stage {
+                path: jail_load.clone(),
+                message: format!("hard link {}: {e}", point.restore_mem.display()),
+            })
+        } else {
+            snapshot::reflink(&point.restore_mem, &jail_load, 0o444)
+        };
+        match staged {
             Ok(()) => snapshot::reflink(&point.restore_mem, &own_load, 0o400)?,
+            Err(e) if config.share_load_mem => return Err(e),
             Err(e) if is_exdev(&e) => {
                 let imported = chroot.snap_dir().join("imported.mem");
                 log::warn!(
@@ -2243,6 +2625,85 @@ impl Drop for FcVm {
 /// Loud when the result is not an executable file: booting an FC VM
 /// without Firecracker installed must say so, not fail later inside the
 /// jailer with a path nobody chose.
+/// Refuse a Firecracker snapshot whose stamp is missing or is not
+/// `running`.
+///
+/// Checked before `PUT /snapshot/load`. A v1.16.2 vmstate on v1.18.0
+/// would otherwise come back as HTTP 400 (`bitcode error`). The error
+/// names the snapshot version and the running version, and says the
+/// snapshot must be re-created. A snapshot with no stamp uses the word
+/// `missing` for its version.
+pub fn require_firecracker_snapshot_version(
+    stamped: Option<&str>,
+    running: &str,
+) -> Result<(), FcError> {
+    let running = running.trim();
+    if running.is_empty() {
+        return Err(FcError::Config {
+            message: "running Firecracker version is empty".to_string(),
+        });
+    }
+    let written = stamped
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("missing");
+    if written == running {
+        return Ok(());
+    }
+    Err(FcError::Config {
+        message: format!(
+            "snapshot Firecracker version {written}, running Firecracker version {running}. \
+             The snapshot must be re-created."
+        ),
+    })
+}
+
+/// First line of `firecracker --version` (`Firecracker v1.18.0`).
+pub fn parse_firecracker_version_line(stdout: &str) -> Result<String, FcError> {
+    let line = stdout
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or("");
+    let ver = line.strip_prefix("Firecracker ").unwrap_or(line);
+    let ok = ver.len() >= 2
+        && ver.starts_with('v')
+        && ver[1..].chars().next().is_some_and(|c| c.is_ascii_digit());
+    if !ok {
+        return Err(FcError::Config {
+            message: format!(
+                "firecracker --version returned {line:?}, want Firecracker v<version>"
+            ),
+        });
+    }
+    Ok(ver.to_string())
+}
+
+/// Release of the pinned `firecracker` binary (`K7D_FC_BINARY`).
+pub fn running_firecracker_version() -> Result<String, FcError> {
+    let bin = firecracker_binary()?;
+    let out = crate::spawner::command(&bin)
+        .arg("--version")
+        .output()
+        .map_err(|e| FcError::Config {
+            message: format!("run {} --version: {e}", bin.display()),
+        })?;
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        return Err(FcError::Config {
+            message: format!(
+                "{} --version failed ({}): {stderr}",
+                bin.display(),
+                out.status
+            ),
+        });
+    }
+    let stdout = String::from_utf8(out.stdout).map_err(|e| FcError::Config {
+        message: format!("{} --version is not UTF-8: {e}", bin.display()),
+    })?;
+    parse_firecracker_version_line(&stdout)
+}
+
 /// The pinned `firecracker` binary (`K7D_FC_BINARY`).
 pub fn firecracker_binary() -> Result<PathBuf, FcError> {
     binary_from_env("K7D_FC_BINARY", "/usr/local/bin/firecracker")
@@ -2281,6 +2742,243 @@ fn binary_from_env(var: &str, default: &str) -> Result<PathBuf, FcError> {
 /// and the caller treats the process as gone.
 fn signalable_pid(pid: u32) -> Option<libc::pid_t> {
     libc::pid_t::try_from(pid).ok().filter(|p| *p >= 1)
+}
+
+/// `<own snap>/dilation-N`: the factor point `N` was taken at.
+fn point_dilation_path(own: &Path, n: u32) -> PathBuf {
+    own.join(format!("dilation-{n}"))
+}
+
+/// Host wall clock, ms since the epoch; 0 if the host clock is before
+/// it, so an at-rest gap is never negative.
+fn unix_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+/// A point recovered from disk was captured when its vmstate was written.
+fn mtime_unix_ns(path: &Path) -> Result<u64, FcError> {
+    let modified = std::fs::metadata(path)
+        .and_then(|m| m.modified())
+        .map_err(|e| FcError::Stage {
+            path: path.to_path_buf(),
+            message: format!("read the capture time: {e}"),
+        })?;
+    Ok(modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)))
+}
+
+fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+/// The factor point `n` was taken at. A point with no record predates
+/// Firecracker dilation, so it was taken at 1.
+fn read_point_dilation(own: &Path, n: u32) -> Result<u32, FcError> {
+    let path = point_dilation_path(own, n);
+    match std::fs::read_to_string(&path) {
+        Ok(text) => text.trim().parse().map_err(|e| FcError::Stage {
+            path,
+            message: format!("{text:?} is not a dilation factor: {e}"),
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(1),
+        Err(e) => Err(FcError::Stage {
+            path,
+            message: format!("read the point's dilation factor: {e}"),
+        }),
+    }
+}
+
+/// Take a copy of a jailed Firecracker's KVM VM fd with `pidfd_getfd`.
+///
+/// Needs ptrace-attach rights over the VMM: root with `CAP_SYS_PTRACE`,
+/// i.e. the node broker or the un-split daemon. `pidfd` must be the one
+/// opened at spawn, not one opened from `pid` now: the jailer exits
+/// right after `clone`, so a dead VMM is reaped by init and its pid can
+/// belong to anything, another jail's VMM included. `pid` only says
+/// which `/proc` directory names the descriptor; the copy is always
+/// taken through `pidfd`, so a dead VMM is `ESRCH` and never another
+/// process's fd. The copy keeps the VM (and the kvm module) referenced,
+/// so callers hold it for one call.
+///
+/// # Errors
+/// The process is gone, holds no VM fd or more than one, or the caller
+/// lacks the rights.
+pub fn take_vm_fd(
+    pidfd: std::os::fd::BorrowedFd<'_>,
+    pid: u32,
+) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    const KVM_VM: &str = "anon_inode:kvm-vm";
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
+        let entry = entry?;
+        if std::fs::read_link(entry.path()).is_ok_and(|t| t.as_os_str() == KVM_VM) {
+            found.push(entry.file_name());
+        }
+    }
+    let [name] = found.as_slice() else {
+        return Err(std::io::Error::other(format!(
+            "pid {pid} holds {} {KVM_VM} fds, want exactly one",
+            found.len()
+        )));
+    };
+    let target: i32 = name
+        .to_str()
+        .and_then(|n| n.parse().ok())
+        .ok_or_else(|| std::io::Error::other(format!("fd name {name:?} is not a number")))?;
+    // SAFETY: pidfd_getfd takes a live pidfd, a descriptor number in that
+    // process and flags (0); it returns a new CLOEXEC descriptor or -1.
+    let raw = unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd.as_raw_fd(), target, 0u32) };
+    if raw < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    // SAFETY: the syscall returned a fresh descriptor this process owns.
+    let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) };
+    let got = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+    if got.as_os_str() != KVM_VM {
+        return Err(std::io::Error::other(format!(
+            "pid {pid} fd {target} is {} by the time it was taken, not {KVM_VM}",
+            got.display()
+        )));
+    }
+    Ok(fd)
+}
+
+/// Copies of `pid`'s KVM vCPU fds `first..first + count`, in index
+/// order — [`take_vm_fd`]'s sibling, for an in-place clock warp. Each
+/// one is matched by its `anon_inode:kvm-vcpu:N` name and checked again
+/// after it was taken, so a descriptor number the VMM reused in between
+/// is an error and not someone else's file. Same `pidfd` and holding
+/// rules: the spawn-time pidfd, one call.
+///
+/// # Errors
+/// The process is gone, lacks one of the vCPUs, or the caller lacks the
+/// rights.
+pub fn take_vcpu_fds(
+    pidfd: std::os::fd::BorrowedFd<'_>,
+    pid: u32,
+    first: u32,
+    count: u32,
+) -> std::io::Result<Vec<std::os::fd::OwnedFd>> {
+    use std::os::fd::{AsRawFd, FromRawFd};
+    let name = |i: u32| format!("anon_inode:kvm-vcpu:{i}");
+    let mut targets = vec![None; count as usize];
+    for entry in std::fs::read_dir(format!("/proc/{pid}/fd"))? {
+        let entry = entry?;
+        let Ok(link) = std::fs::read_link(entry.path()) else {
+            continue;
+        };
+        let Some(index) = link
+            .to_str()
+            .and_then(|l| l.strip_prefix("anon_inode:kvm-vcpu:"))
+            .and_then(|i| i.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        if let Some(slot) = index
+            .checked_sub(first)
+            .and_then(|i| targets.get_mut(i as usize))
+        {
+            *slot = entry
+                .file_name()
+                .to_str()
+                .and_then(|n| n.parse::<i32>().ok());
+        }
+    }
+    let mut fds = Vec::with_capacity(targets.len());
+    for (i, target) in (first..).zip(targets) {
+        let target = target
+            .ok_or_else(|| std::io::Error::other(format!("pid {pid} holds no {} fd", name(i))))?;
+        // SAFETY: pidfd_getfd takes a live pidfd, a descriptor number in
+        // that process and flags (0); it returns a new CLOEXEC descriptor
+        // or -1.
+        let raw = unsafe { libc::syscall(libc::SYS_pidfd_getfd, pidfd.as_raw_fd(), target, 0u32) };
+        if raw < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        // SAFETY: the syscall returned a fresh descriptor this process owns.
+        let fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(raw as i32) };
+        let got = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))?;
+        if got.as_os_str() != name(i).as_str() {
+            return Err(std::io::Error::other(format!(
+                "pid {pid} fd {target} is {} by the time it was taken, not {}",
+                got.display(),
+                name(i)
+            )));
+        }
+        fds.push(fd);
+    }
+    Ok(fds)
+}
+
+/// Copies of one Firecracker VM's KVM fds ([`FcVm::kvm_fds`]). Each
+/// keeps the VM — and the kvm module — referenced, so it lives for one
+/// warp and no longer.
+#[derive(Debug)]
+pub struct KvmFds {
+    vm: std::os::fd::OwnedFd,
+    vcpus: Vec<std::os::fd::OwnedFd>,
+}
+
+/// Advance the guest clock of every VM in `vms` by the same `delta`,
+/// with all of them paused for the whole write — the native
+/// [`crate::vm::warp_clock_lockstep`] for Firecracker members — and hand
+/// back the wall time from the first pause to the last resume.
+///
+/// The fds are taken before the pause and dropped before this returns.
+/// Every VM is resumed on every path, and a resume that fails is an
+/// error, not a log line.
+pub fn warp_clock_lockstep(vms: &mut [&mut FcVm], delta: Duration) -> Result<Duration, FcError> {
+    if vms.is_empty() {
+        return Err(FcError::Config {
+            message: "warp_clock_lockstep: no VMs to warp".to_string(),
+        });
+    }
+    let fds = vms
+        .iter()
+        .map(|vm| vm.kvm_fds())
+        .collect::<Result<Vec<_>, _>>()?;
+    let started = Instant::now();
+    let resume_failures = std::cell::RefCell::new(Vec::<String>::new());
+    let mut guard = scopeguard::guard(vms, |vms| {
+        for vm in vms.iter_mut().filter(|vm| vm.paused()) {
+            if let Err(e) = vm.resume() {
+                log::error!("fc warp_clock_lockstep: {} did not resume: {e}", vm.vm_id());
+                resume_failures
+                    .borrow_mut()
+                    .push(format!("{} ({e})", vm.vm_id()));
+            }
+        }
+    });
+    for vm in guard.iter_mut() {
+        vm.pause()?;
+    }
+    for (vm, fds) in guard.iter().zip(&fds) {
+        vm.warp_clock(fds, delta)?;
+    }
+    drop(guard);
+    let elapsed = started.elapsed();
+    let failures = resume_failures.into_inner();
+    if !failures.is_empty() {
+        return Err(FcError::Config {
+            message: format!(
+                "warp_clock_lockstep: did not resume after the warp: {}",
+                failures.join(", ")
+            ),
+        });
+    }
+    log::info!(
+        "fc warp_clock_lockstep: +{}ms on {} VMs in {elapsed:?}",
+        delta.as_millis(),
+        fds.len()
+    );
+    Ok(elapsed)
 }
 
 /// Whether `pid` still exists.
@@ -2329,6 +3027,37 @@ pub fn kill_and_wait(pid: u32) {
     }
 }
 
+/// [`kill_and_wait`] through the spawn-time pidfd, for a caller that
+/// holds one: a VMM that already died is left alone instead of whatever
+/// process has its pid now.
+pub fn kill_and_wait_pidfd(pidfd: std::os::fd::BorrowedFd<'_>, pid: u32) {
+    use std::os::fd::AsRawFd;
+    if crate::seqmsg::pidfd_exited(pidfd, 0).unwrap_or(false) {
+        return;
+    }
+    // SAFETY: a live pidfd, a signal number, no siginfo and no flags.
+    let rc = unsafe {
+        libc::syscall(
+            libc::SYS_pidfd_send_signal,
+            pidfd.as_raw_fd(),
+            libc::SIGKILL,
+            std::ptr::null::<libc::siginfo_t>(),
+            0u32,
+        )
+    };
+    if rc < 0 {
+        let e = std::io::Error::last_os_error();
+        if e.raw_os_error() != Some(libc::ESRCH) {
+            log::error!("fc: SIGKILL firecracker pid {pid}: {e}");
+        }
+        return;
+    }
+    let wait_ms = i32::try_from(KILL_WAIT.as_millis()).unwrap_or(i32::MAX);
+    if !crate::seqmsg::pidfd_exited(pidfd, wait_ms).unwrap_or(false) {
+        log::error!("fc: firecracker pid {pid} still alive {KILL_WAIT:?} after SIGKILL");
+    }
+}
+
 /// Remove the jailer's per-VM cgroup, and its now-empty parent.
 ///
 /// cgroup directories cannot be removed while they hold processes, so
@@ -2374,6 +3103,41 @@ mod tests {
         let err = binary_from_env("K7D_FC_BINARY_TEST_MISSING", "/nonexistent/firecracker")
             .expect_err("must not proceed without the binary");
         assert!(err.to_string().contains("install-firecracker.sh"), "{err}");
+    }
+
+    #[test]
+    fn unstamped_snapshot_is_refused() {
+        let json = r#"{"memory_mb":256,"vcpus":1,"kernel":"/k","cmdline":"","track_dirty_pages":true,"drives":[]}"#;
+        let meta: SuspendMeta = serde_json::from_str(json).expect("old fc.json still parses");
+        assert!(meta.firecracker_version.is_none());
+        let err =
+            require_firecracker_snapshot_version(meta.firecracker_version.as_deref(), "v1.18.0")
+                .expect_err("an unstamped snapshot must not load");
+        let msg = err.to_string();
+        assert!(msg.contains("missing"), "{msg}");
+        assert!(msg.contains("v1.18.0"), "{msg}");
+        assert!(msg.contains("re-created"), "{msg}");
+    }
+
+    #[test]
+    fn mismatched_snapshot_names_both_versions() {
+        let err = require_firecracker_snapshot_version(Some("v1.16.2"), "v1.18.0")
+            .expect_err("a different Firecracker must not load the snapshot");
+        let msg = err.to_string();
+        assert!(msg.contains("v1.16.2"), "{msg}");
+        assert!(msg.contains("v1.18.0"), "{msg}");
+        assert!(msg.contains("re-created"), "{msg}");
+        require_firecracker_snapshot_version(Some("v1.18.0"), "v1.18.0")
+            .expect("the same version loads");
+    }
+
+    #[test]
+    fn firecracker_version_line_is_the_release() {
+        assert_eq!(
+            parse_firecracker_version_line("Firecracker v1.18.0\n").expect("version"),
+            "v1.18.0"
+        );
+        assert!(parse_firecracker_version_line("nope").is_err());
     }
 
     #[test]

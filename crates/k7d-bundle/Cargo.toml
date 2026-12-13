@@ -1,0 +1,27 @@
+[package]
+name = "k7d-bundle"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Snapshot bundle format, export/import, and k7d-snapshot-mover"
+
+[dependencies]
+k7d-proto = { path = "../k7d-proto", version = "=0.11.0" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hmac = "=0.12.1"
+libc.workspace = true
+zstd = { version = "=0.13.5", default-features = false }
+ureq = { version = "=2.12.1", optional = true, default-features = false, features = ["tls"] }
+
+[features]
+default = []
+# S3 and OCI HTTP. The daemon does not enable this: it never opens a
+# network connection. The mover binary does.
+net = ["dep:ureq"]
+
+[[bin]]
+name = "k7d-snapshot-mover"
+path = "src/bin/k7d-snapshot-mover.rs"
+required-features = ["net"]

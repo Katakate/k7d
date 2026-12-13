@@ -76,7 +76,7 @@ fn warp_cluster(cluster: &mut common::ubuntu_k3s::UbuntuCluster, delta: Duration
         delta.as_secs()
     );
     assert!(
-        latency <= WARP_CLUSTER_3VM,
+        k7d::latency::within_budget_inclusive(latency, WARP_CLUSTER_3VM, "WARP_CLUSTER_3VM"),
         "the warp held the cluster paused for {latency:?}, over the {WARP_CLUSTER_3VM:?} \
          budget — the pause window is the part a guest can notice"
     );

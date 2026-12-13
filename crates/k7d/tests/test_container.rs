@@ -24,7 +24,7 @@ fn place_runc_on_virtiofs(state_dir: &Path) {
     assert!(
         runc_src.exists(),
         "runc.amd64 not found at {runc_src:?} — download it: \
-         curl -fsSL https://github.com/opencontainers/runc/releases/download/v1.2.5/runc.amd64 \
+         curl -fsSL https://github.com/opencontainers/runc/releases/download/v1.6.0/runc.amd64 \
          -o guest/rootfs/runc.amd64 && chmod +x guest/rootfs/runc.amd64"
     );
     let runc_dst = state_dir.join("bin");

@@ -1,81 +1,169 @@
 //! Host-side agent client — vsock or serial transport.
 
 use std::io::{self, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::FromRawFd;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use crate::devices::PipeSerialDevice;
 use crate::vsock::AGENT_VSOCK_PORT;
 
-/// Agent protocol request types.
-#[derive(Debug, Serialize)]
-#[serde(tag = "type")]
-enum Request {
-    #[serde(rename = "ping")]
-    Ping,
-    #[serde(rename = "exec")]
-    Exec { id: String, args: Vec<String> },
-    #[serde(rename = "write_file")]
-    WriteFile { path: String, data: String },
-    #[serde(rename = "read_file")]
-    ReadFile { path: String },
-    #[serde(rename = "container_start")]
-    ContainerStart { name: String, bundle: String },
-    #[serde(rename = "container_exec")]
-    ContainerExec {
-        name: String,
-        id: String,
-        args: Vec<String>,
-    },
-    /// Interactive PTY exec handshake. After the agent's
-    /// `container_exec_pty_result` the connection switches to the
-    /// streaming mode driven by [`PtyExecSession`].
-    #[serde(rename = "container_exec_pty")]
-    ContainerExecPty {
-        name: String,
-        id: String,
-        args: Vec<String>,
-        term: String,
-        rows: u16,
-        cols: u16,
-    },
-    #[serde(rename = "container_wait_exec")]
-    ContainerWaitExec { id: String },
-    #[serde(rename = "container_stop")]
-    ContainerStop { name: String },
-    #[serde(rename = "container_list")]
-    ContainerList,
-    #[serde(rename = "container_output")]
-    ContainerOutput {
-        name: String,
-        offset: u64,
-        limit: usize,
-    },
-    #[serde(rename = "container_wait")]
-    ContainerWait { name: String },
-    /// Non-blocking exit probe — the shim's exit
-    /// watcher polls this (the blocking `container_wait` cannot outlive
-    /// the 30s per-request read deadline for long-running containers).
-    #[serde(rename = "container_wait_poll")]
-    ContainerWaitPoll { name: String },
-    #[serde(rename = "container_signal")]
-    ContainerSignal { name: String, signal: i32 },
-    #[serde(rename = "container_usage")]
-    ContainerUsage { name: String },
-    /// Mount a virtio-blk device whose backing file
-    /// the host filled after boot (image slot). The agent issues
-    /// `BLKFLSBUF` first to drop pages the kernel cached from the
-    /// boot-time partition scan of the then-empty device.
-    #[serde(rename = "mount_blk")]
-    MountBlk {
-        device: String,
-        fstype: String,
-        mountpoint: String,
-        ro: bool,
-    },
+pub use k7d_proto::agent::ServiceInfo;
+use k7d_proto::agent::{PtyClientMsg, PtyServerMsg, Request, Response as AgentResponse};
+type RawResponse = AgentResponse;
+
+/// Which fork / restore fix-ups [`AgentClient::post_fork`] asks for.
+/// `Default` asks for none: an RL rollout wants its
+/// forks byte-identical. A tenant sandbox wants [`Self::tenant`].
+///
+/// Hooks in the guest's `/etc/k7d/post-fork.d/` and a gratuitous ARP on
+/// every up interface with an IPv4 address run on every call.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PostFork {
+    /// Credit 64 bytes of host entropy and re-key the guest CRNG.
+    pub reseed_rng: bool,
+    /// Set the guest hostname (and `/etc/hostname`).
+    pub hostname: Option<String>,
+    /// Write a fresh `/etc/machine-id`.
+    pub machine_id: bool,
+    /// Regenerate every `/etc/ssh/ssh_host_*_key` the guest has.
+    pub ssh_host_keys: bool,
+}
+
+impl PostFork {
+    /// Everything a fork handed to another tenant must not share with
+    /// its siblings.
+    #[must_use]
+    pub fn tenant(hostname: Option<String>) -> Self {
+        Self {
+            reseed_rng: true,
+            hostname,
+            machine_id: true,
+            ssh_host_keys: true,
+        }
+    }
+}
+
+/// What the guest changed for a [`PostFork`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PostForkReport {
+    /// The CRNG was re-keyed from host entropy.
+    pub reseeded: bool,
+    /// The hostname set, or empty.
+    pub hostname: String,
+    /// The new machine id, or empty.
+    pub machine_id: String,
+    /// Host key files regenerated (none when the guest has no sshd keys).
+    pub ssh_host_keys: Vec<String>,
+    /// `post-fork.d` scripts that ran, in order.
+    pub hooks: Vec<String>,
+    /// Interfaces a gratuitous ARP went out on.
+    pub garp: Vec<String>,
+}
+
+/// Bytes of host entropy [`AgentClient::post_fork`] sends.
+const POST_FORK_ENTROPY_BYTES: usize = 64;
+
+/// Fill `buf` from the host CSPRNG.
+fn host_random(buf: &mut [u8]) -> io::Result<()> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        // SAFETY: the pointer and length describe the unfilled tail of buf.
+        let n =
+            unsafe { libc::getrandom(buf[filled..].as_mut_ptr().cast(), buf.len() - filled, 0) };
+        if n < 0 {
+            let e = io::Error::last_os_error();
+            if e.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(e);
+        }
+        filled += n.unsigned_abs();
+    }
+    Ok(())
+}
+
+/// Directory of per-CID agent tokens. Mode `0700`, files `0600`, so
+/// uid `nobody` cannot read a token the daemon wrote for itself.
+pub(crate) const AGENT_TOKEN_DIR: &str = "/run/k7d/agent-tokens";
+
+/// 32–128 hex digits, even, so the agent can store them as raw bytes.
+#[must_use]
+pub fn is_agent_token(token: &str) -> bool {
+    (32..=128).contains(&token.len())
+        && token.len() % 2 == 0
+        && token.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub(crate) fn agent_token_path(cid: u64) -> PathBuf {
+    Path::new(AGENT_TOKEN_DIR).join(cid.to_string())
+}
+
+/// Write `token` for `cid`. A later [`AgentClient::connect_vsock`] reads
+/// it and authenticates. Not deleted on VM drop: a fork source's husk
+/// is dropped after the restored VM has reused the CID.
+pub(crate) fn write_agent_token_file(cid: u64, token: &str) -> io::Result<()> {
+    if !is_agent_token(token) {
+        return Err(io::Error::other(
+            "agent token is not 32-128 even hex digits",
+        ));
+    }
+    let dir = Path::new(AGENT_TOKEN_DIR);
+    // Root (the test suite, and an unsplit daemon) must hand the
+    // directory to uid `k7d`. Leaving it `0700` root makes the VM
+    // broker's chmod return EPERM, which used to surface as
+    // `build VM: pipe error`. The broker itself is not root and must
+    // not chown: that syscall is outside its filter.
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    let root = unsafe { libc::geteuid() } == 0;
+    if root {
+        crate::broker::hand_agent_token_dir_to_vm_broker().map_err(io::Error::other)?;
+    } else {
+        std::fs::create_dir_all(dir)?;
+    }
+    set_mode(dir, 0o700)?;
+    let path = agent_token_path(cid);
+    let tmp = path.with_extension("tmp");
+    std::fs::write(&tmp, format!("{token}\n"))?;
+    set_mode(&tmp, 0o600)?;
+    if root {
+        crate::broker::chown_agent_token_to_vm_broker(&tmp).map_err(io::Error::other)?;
+    }
+    std::fs::rename(&tmp, &path)?;
+    Ok(())
+}
+
+fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
+    let mut perms = std::fs::metadata(path)?.permissions();
+    perms.set_mode(mode);
+    std::fs::set_permissions(path, perms)
+        .map_err(|e| io::Error::other(format!("chmod {mode:o} {}: {e}", path.display())))
+}
+
+pub(crate) fn read_agent_token_file(cid: u64) -> Option<String> {
+    let text = std::fs::read_to_string(agent_token_path(cid)).ok()?;
+    let token = text.trim();
+    if is_agent_token(token) {
+        Some(token.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
+/// A fresh agent token: 256 random bits as 64 hex digits, for a guest
+/// booted with `k7d.agent_token=<token>` on its kernel cmdline.
+pub fn new_agent_token() -> io::Result<String> {
+    let mut bytes = [0u8; 32];
+    host_random(&mut bytes)?;
+    Ok(bytes.iter().fold(String::with_capacity(64), |mut s, b| {
+        // Writing to a String cannot fail.
+        let _ = std::fmt::Write::write_fmt(&mut s, format_args!("{b:02x}"));
+        s
+    }))
 }
 
 /// Pong response from agent.
@@ -86,22 +174,9 @@ pub struct PongResponse {
     /// Supervised guest services. Empty on older agents.
     #[serde(default)]
     pub services: Vec<ServiceInfo>,
-}
-
-/// One supervised guest service reported on `Pong`.
-#[derive(Debug, Clone, Deserialize)]
-pub struct ServiceInfo {
-    /// Service name (`docker`).
-    pub name: String,
-    /// Supervisor pid, or 0 if none.
+    /// Agent protocol version. `0` when the agent omitted it.
     #[serde(default)]
-    pub pid: u32,
-    /// Ready probe passed (overlay2 for docker).
-    #[serde(default)]
-    pub ready: bool,
-    /// Supervisor restart count.
-    #[serde(default)]
-    pub restarts: u32,
+    pub proto_version: u32,
 }
 
 /// Exec result from agent.
@@ -178,90 +253,6 @@ pub struct ContainerWaitResponse {
     pub exit_code: i32,
 }
 
-/// Raw response from agent (for deserialization).
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type")]
-enum RawResponse {
-    #[serde(rename = "pong")]
-    Pong {
-        version: String,
-        #[serde(default)]
-        services: Vec<ServiceInfo>,
-    },
-    #[serde(rename = "exec_result")]
-    ExecResult {
-        #[allow(dead_code)]
-        id: String,
-        exit_code: i32,
-        stdout: String,
-        stderr: String,
-    },
-    #[serde(rename = "write_file_result")]
-    WriteFileResult { ok: bool, error: String },
-    #[serde(rename = "read_file_result")]
-    ReadFileResult {
-        ok: bool,
-        data: String,
-        error: String,
-    },
-    #[serde(rename = "container_start_result")]
-    ContainerStartResult { ok: bool, error: String },
-    #[serde(rename = "container_exec_result")]
-    ContainerExecResult {
-        ok: bool,
-        #[allow(dead_code)]
-        id: String,
-        error: String,
-    },
-    #[serde(rename = "container_exec_pty_result")]
-    ContainerExecPtyResult { ok: bool, error: String },
-    #[serde(rename = "container_wait_exec_result")]
-    ContainerWaitExecResult {
-        #[allow(dead_code)]
-        id: String,
-        done: bool,
-        exit_code: i32,
-        stdout: String,
-        stderr: String,
-    },
-    #[serde(rename = "container_stop_result")]
-    ContainerStopResult { ok: bool, error: String },
-    #[serde(rename = "container_list_result")]
-    ContainerListResult { containers: Vec<String> },
-    #[serde(rename = "container_output_result")]
-    ContainerOutputResult {
-        ok: bool,
-        stdout: String,
-        stderr: String,
-        error: String,
-    },
-    #[serde(rename = "container_wait_result")]
-    ContainerWaitResult {
-        ok: bool,
-        exit_code: i32,
-        error: String,
-    },
-    #[serde(rename = "container_wait_poll_result")]
-    ContainerWaitPollResult {
-        ok: bool,
-        done: bool,
-        exit_code: i32,
-        error: String,
-    },
-    #[serde(rename = "container_signal_result")]
-    ContainerSignalResult { ok: bool, error: String },
-    #[serde(rename = "container_usage_result")]
-    ContainerUsageResult {
-        ok: bool,
-        used_bytes: u64,
-        capacity_bytes: u64,
-        dedicated: bool,
-        error: String,
-    },
-    #[serde(rename = "mount_blk_result")]
-    MountBlkResult { ok: bool, error: String },
-}
-
 /// Largest legitimate agent response is a `read_file` payload (base64
 /// of a guest file). 64 MiB is well above any file we currently serve
 /// and still a hard cap so a compromised guest cannot force unbounded
@@ -298,6 +289,9 @@ enum Transport {
     Vsock {
         read_file: std::fs::File,
         write_file: std::fs::File,
+        /// Guest CID this socket is connected to. `rotate_token` rewrites
+        /// that CID's token file so the next client presents the new one.
+        cid: u64,
     },
     /// Firecracker's vsock Unix-socket proxy. Byte-identical
     /// to [`Transport::Vsock`] once the `CONNECT`/`OK` handshake is
@@ -335,6 +329,9 @@ pub struct AgentClient {
     fc_reconnects: u32,
     /// Deadline for one request's response. See [`Self::set_request_timeout`].
     request_timeout: Duration,
+    /// Token this connection authenticated with, re-sent when an FC
+    /// vsock proxy is redialled. See [`Self::authenticate`].
+    token: Option<String>,
 }
 
 impl AgentClient {
@@ -382,6 +379,7 @@ impl AgentClient {
             },
             leftover: Vec::new(),
             fc_reconnects: 0,
+            token: None,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
         })
     }
@@ -412,6 +410,23 @@ impl AgentClient {
     /// (k7-forked CHALLENGES #15). Fail loud instead of waiting on kubelet's
     /// exec deadline.
     pub fn connect_vsock(guest_cid: u64, timeout: Duration) -> Result<Self, AgentError> {
+        let mut client = Self::connect_vsock_unauthenticated(guest_cid, timeout)?;
+        if let Some(token) = read_agent_token_file(guest_cid) {
+            client.authenticate(&token)?;
+        }
+        Ok(client)
+    }
+
+    /// Dial the agent and do not present a token.
+    ///
+    /// [`Self::connect_vsock`] reads `/run/k7d/agent-tokens/<cid>` and
+    /// authenticates. This one does not, so a test can show that a
+    /// connection with no token is refused. A client that will run
+    /// commands wants [`Self::connect_vsock`].
+    pub fn connect_vsock_unauthenticated(
+        guest_cid: u64,
+        timeout: Duration,
+    ) -> Result<Self, AgentError> {
         if guest_cid < crate::vsock::DEFAULT_GUEST_CID {
             return Err(AgentError::Remote(format!(
                 "refusing AF_VSOCK CID {guest_cid}: CIDs 0–2 are hypervisor/local/host, \
@@ -495,9 +510,11 @@ impl AgentClient {
             transport: Transport::Vsock {
                 read_file,
                 write_file,
+                cid: guest_cid,
             },
             leftover: Vec::new(),
             fc_reconnects: 0,
+            token: None,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
         })
     }
@@ -579,6 +596,7 @@ impl AgentClient {
             },
             leftover: Vec::new(),
             fc_reconnects: 0,
+            token: None,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
         })
     }
@@ -593,13 +611,35 @@ impl AgentClient {
             "agent: vsock proxy {} closed (snapshot reset) — reconnecting",
             uds_path.display()
         );
-        Some(
-            Self::connect_fc_uds(&uds_path, port, FC_RECONNECT_TIMEOUT).map(|fresh| {
-                self.transport = fresh.transport;
-                self.leftover.clear();
-                self.fc_reconnects += 1;
-            }),
-        )
+        let fresh = match Self::connect_fc_uds(&uds_path, port, FC_RECONNECT_TIMEOUT) {
+            Ok(fresh) => fresh,
+            Err(e) => return Some(Err(e)),
+        };
+        self.transport = fresh.transport;
+        self.leftover.clear();
+        self.fc_reconnects += 1;
+        Some(match self.token.clone() {
+            Some(token) => self.auth_exchange(&token),
+            None => Ok(()),
+        })
+    }
+
+    /// Send `auth` and read its answer, outside [`Self::send_request`]
+    /// so a redial can re-authenticate without recursing into itself.
+    fn auth_exchange(&mut self, token: &str) -> Result<(), AgentError> {
+        let mut json = serde_json::to_string(&Request::Auth {
+            token: token.to_string(),
+        })?;
+        json.push('\n');
+        self.send_bytes(json.as_bytes());
+        let line = self.read_response_line(self.request_timeout)?;
+        match serde_json::from_str(line.trim())? {
+            RawResponse::AuthResult { ok: true, .. } => Ok(()),
+            RawResponse::AuthResult { ok: false, error } => Err(AgentError::Remote(format!(
+                "agent refused the connection: {error}"
+            ))),
+            _ => Err(AgentError::UnexpectedResponse),
+        }
     }
 
     fn send_bytes(&mut self, data: &[u8]) {
@@ -647,14 +687,21 @@ impl AgentClient {
     /// the agent got the first copy. k7d only snapshots a guest while
     /// no daemon request is in flight against it, so that case is a
     /// client racing its own fork, which the spec accepts.
-    fn send_request(&mut self, req: &Request) -> Result<RawResponse, AgentError> {
+    fn send_request(&mut self, req: &Request) -> Result<AgentResponse, AgentError> {
         let mut json = serde_json::to_string(req)?;
         json.push('\n');
         let mut attempts = 0;
         loop {
             self.send_bytes(json.as_bytes());
             match self.read_response_line(self.request_timeout) {
-                Ok(line) => return Ok(serde_json::from_str(line.trim())?),
+                Ok(line) => {
+                    return match serde_json::from_str(line.trim())? {
+                        RawResponse::AuthResult { ok: false, error } => Err(AgentError::Remote(
+                            format!("agent refused the connection: {error}"),
+                        )),
+                        resp => Ok(resp),
+                    };
+                }
                 Err(AgentError::Io(e))
                     if e.kind() == io::ErrorKind::UnexpectedEof
                         && attempts < FC_RECONNECT_ATTEMPTS =>
@@ -670,10 +717,123 @@ impl AgentClient {
         }
     }
 
+    /// Present the token the guest was booted with
+    /// (`k7d.agent_token=`). Must be the first request on the
+    /// connection; the agent closes it otherwise. A Firecracker proxy
+    /// redial re-sends it. An agent booted without a token answers an
+    /// error rather than accepting it.
+    pub fn authenticate(&mut self, token: &str) -> Result<(), AgentError> {
+        match self.send_request(&Request::Auth {
+            token: token.to_string(),
+        })? {
+            RawResponse::AuthResult { ok: true, .. } => {
+                self.token = Some(token.to_string());
+                Ok(())
+            }
+            _ => Err(AgentError::UnexpectedResponse),
+        }
+    }
+
+    /// Run the fork / restore fix-ups `fixups` asks for, then the
+    /// guest's `post-fork.d` hooks and a gratuitous
+    /// ARP, then [`Self::rotate_token`] so the fork does not keep its
+    /// source's agent token. The connection this is called on stays
+    /// authenticated. The next connection must present the new token;
+    /// a vsock client finds it in `/run/k7d/agent-tokens/<cid>`.
+    ///
+    /// Call it on a fork before handing the fork to anyone; until
+    /// then the fork shares its source's CRNG state.
+    pub fn post_fork(&mut self, fixups: &PostFork) -> Result<PostForkReport, AgentError> {
+        let entropy = if fixups.reseed_rng {
+            let mut bytes = [0u8; POST_FORK_ENTROPY_BYTES];
+            host_random(&mut bytes)?;
+            base64_encode(&bytes)
+        } else {
+            String::new()
+        };
+        let req = Request::PostFork {
+            entropy,
+            hostname: fixups.hostname.clone(),
+            machine_id: fixups.machine_id,
+            ssh_host_keys: fixups.ssh_host_keys,
+        };
+        let report = match self.send_request(&req)? {
+            RawResponse::PostForkResult {
+                ok: true,
+                reseeded,
+                hostname,
+                machine_id,
+                ssh_host_keys,
+                hooks,
+                garp,
+                ..
+            } => PostForkReport {
+                reseeded,
+                hostname,
+                machine_id,
+                ssh_host_keys,
+                hooks,
+                garp,
+            },
+            RawResponse::PostForkResult {
+                ok: false, error, ..
+            } => return Err(AgentError::Remote(format!("post_fork: {error}"))),
+            _ => return Err(AgentError::UnexpectedResponse),
+        };
+        self.rotate_after_post_fork()?;
+        Ok(report)
+    }
+
+    fn rotate_after_post_fork(&mut self) -> Result<(), AgentError> {
+        let token = new_agent_token()?;
+        self.rotate_token(&token)?;
+        if let Some(cid) = self.vsock_cid() {
+            write_agent_token_file(cid, &token).map_err(AgentError::Io)?;
+        }
+        Ok(())
+    }
+
+    /// Replace the guest's agent token. The connection this is called
+    /// on is already authenticated and stays that way. A native VM's
+    /// token file is updated by [`Self::post_fork`], which is the caller.
+    pub fn rotate_token(&mut self, token: &str) -> Result<(), AgentError> {
+        match self.send_request(&Request::RotateToken {
+            token: token.to_string(),
+        })? {
+            RawResponse::RotateTokenResult { ok: true, .. } => {
+                self.token = Some(token.to_string());
+                Ok(())
+            }
+            RawResponse::RotateTokenResult { ok: false, error } => {
+                Err(AgentError::Remote(format!("rotate_token: {error}")))
+            }
+            _ => Err(AgentError::UnexpectedResponse),
+        }
+    }
+
+    fn vsock_cid(&self) -> Option<u64> {
+        match self.transport {
+            Transport::Vsock { cid, .. } => Some(cid),
+            _ => None,
+        }
+    }
+
     /// Ping the agent and get version info.
     pub fn ping(&mut self) -> Result<PongResponse, AgentError> {
         match self.send_request(&Request::Ping)? {
-            RawResponse::Pong { version, services } => Ok(PongResponse { version, services }),
+            AgentResponse::Pong {
+                version,
+                services,
+                proto_version,
+            } => {
+                k7d_proto::accept_version(k7d_proto::AGENT_PROTO_VERSION, proto_version)
+                    .map_err(AgentError::Remote)?;
+                Ok(PongResponse {
+                    version,
+                    services,
+                    proto_version,
+                })
+            }
             _ => Err(AgentError::UnexpectedResponse),
         }
     }
@@ -692,7 +852,7 @@ impl AgentClient {
             args: args.iter().copied().map(String::from).collect(),
         };
         match self.send_request(&req)? {
-            RawResponse::ExecResult {
+            AgentResponse::ExecResult {
                 id: _,
                 exit_code,
                 stdout,
@@ -714,7 +874,7 @@ impl AgentClient {
             data: base64_encode(data),
         };
         match self.send_request(&req)? {
-            RawResponse::WriteFileResult { ok, error } => {
+            AgentResponse::WriteFileResult { ok, error } => {
                 if ok {
                     Ok(())
                 } else {
@@ -742,7 +902,7 @@ impl AgentClient {
             ro,
         };
         match self.send_request(&req)? {
-            RawResponse::MountBlkResult { ok, error } => {
+            AgentResponse::MountBlkResult { ok, error } => {
                 if ok {
                     Ok(())
                 } else {
@@ -759,7 +919,7 @@ impl AgentClient {
             path: guest_path.to_string(),
         };
         match self.send_request(&req)? {
-            RawResponse::ReadFileResult { ok, data, error } => {
+            AgentResponse::ReadFileResult { ok, data, error } => {
                 if ok {
                     base64_decode(&data)
                         .map_err(|e| AgentError::Remote(format!("base64 decode: {e}")))
@@ -778,7 +938,7 @@ impl AgentClient {
             bundle: bundle_path.to_string(),
         };
         match self.send_request(&req)? {
-            RawResponse::ContainerStartResult { ok, error } => {
+            AgentResponse::ContainerStartResult { ok, error } => {
                 if ok {
                     Ok(())
                 } else {
@@ -815,7 +975,7 @@ impl AgentClient {
             args: args.iter().copied().map(String::from).collect(),
         };
         match self.send_request(&req)? {
-            RawResponse::ContainerExecResult { ok, error, .. } => {
+            AgentResponse::ContainerExecResult { ok, error, .. } => {
                 if !ok {
                     return Err(AgentError::Remote(error));
                 }
@@ -827,7 +987,7 @@ impl AgentClient {
         loop {
             let wait_req = Request::ContainerWaitExec { id: id.clone() };
             match self.send_request(&wait_req)? {
-                RawResponse::ContainerWaitExecResult {
+                AgentResponse::ContainerWaitExecResult {
                     done: true,
                     exit_code,
                     stdout,
@@ -841,7 +1001,7 @@ impl AgentClient {
                         stderr,
                     });
                 }
-                RawResponse::ContainerWaitExecResult { done: false, .. } => {
+                AgentResponse::ContainerWaitExecResult { done: false, .. } => {
                     std::thread::sleep(Duration::from_millis(50));
                 }
                 _ => return Err(AgentError::UnexpectedResponse),
@@ -855,7 +1015,7 @@ impl AgentClient {
             name: name.to_string(),
         };
         match self.send_request(&req)? {
-            RawResponse::ContainerStopResult { ok, error } => {
+            AgentResponse::ContainerStopResult { ok, error } => {
                 if ok {
                     Ok(())
                 } else {
@@ -869,7 +1029,7 @@ impl AgentClient {
     /// List all running containers inside the guest.
     pub fn container_list(&mut self) -> Result<ContainerListResponse, AgentError> {
         match self.send_request(&Request::ContainerList)? {
-            RawResponse::ContainerListResult { containers } => {
+            AgentResponse::ContainerListResult { containers } => {
                 Ok(ContainerListResponse { containers })
             }
             _ => Err(AgentError::UnexpectedResponse),
@@ -882,7 +1042,7 @@ impl AgentClient {
             name: name.to_string(),
         };
         match self.send_request(&req)? {
-            RawResponse::ContainerWaitResult {
+            AgentResponse::ContainerWaitResult {
                 ok,
                 exit_code,
                 error,
@@ -906,15 +1066,15 @@ impl AgentClient {
             name: name.to_string(),
         };
         match self.send_request(&req)? {
-            RawResponse::ContainerWaitPollResult {
+            AgentResponse::ContainerWaitPollResult {
                 ok: false, error, ..
             } => Err(AgentError::Remote(error)),
-            RawResponse::ContainerWaitPollResult {
+            AgentResponse::ContainerWaitPollResult {
                 done: true,
                 exit_code,
                 ..
             } => Ok(Some(exit_code)),
-            RawResponse::ContainerWaitPollResult { .. } => Ok(None),
+            AgentResponse::ContainerWaitPollResult { .. } => Ok(None),
             _ => Err(AgentError::UnexpectedResponse),
         }
     }
@@ -926,7 +1086,7 @@ impl AgentClient {
             signal,
         };
         match self.send_request(&req)? {
-            RawResponse::ContainerSignalResult { ok, error } => {
+            AgentResponse::ContainerSignalResult { ok, error } => {
                 if ok {
                     Ok(())
                 } else {
@@ -951,7 +1111,7 @@ impl AgentClient {
             name: name.to_string(),
         };
         match self.send_request(&req)? {
-            RawResponse::ContainerUsageResult {
+            AgentResponse::ContainerUsageResult {
                 ok,
                 used_bytes,
                 capacity_bytes,
@@ -996,6 +1156,7 @@ impl AgentClient {
         let (Transport::Vsock {
             read_file,
             mut write_file,
+            ..
         }
         | Transport::FcUds {
             read_file,
@@ -1028,9 +1189,9 @@ impl AgentClient {
             },
         };
         let line = session.read_line()?;
-        match serde_json::from_str::<RawResponse>(line.trim())? {
-            RawResponse::ContainerExecPtyResult { ok: true, .. } => Ok(session),
-            RawResponse::ContainerExecPtyResult { ok: false, error } => {
+        match serde_json::from_str::<AgentResponse>(line.trim())? {
+            AgentResponse::ContainerExecPtyResult { ok: true, .. } => Ok(session),
+            AgentResponse::ContainerExecPtyResult { ok: false, error } => {
                 Err(AgentError::Remote(error))
             }
             _ => Err(AgentError::UnexpectedResponse),
@@ -1052,7 +1213,7 @@ impl AgentClient {
             limit,
         };
         match self.send_request(&req)? {
-            RawResponse::ContainerOutputResult {
+            AgentResponse::ContainerOutputResult {
                 ok,
                 stdout,
                 stderr,
@@ -1079,16 +1240,6 @@ pub enum PtyEvent {
     Exit(i32),
 }
 
-/// Agent → client streaming messages of a PTY exec session.
-#[derive(Debug, Deserialize)]
-#[serde(tag = "type")]
-enum PtyStreamMsg {
-    #[serde(rename = "stdout")]
-    Stdout { data: String },
-    #[serde(rename = "exit")]
-    Exit { code: i32 },
-}
-
 /// Thread-safe write handle of a PTY exec session. Cloneable
 /// so e.g. the shim's `ResizePty` handler can inject `winch` messages
 /// while the bridge thread pumps stdin.
@@ -1098,8 +1249,8 @@ pub struct PtyExecWriter {
 }
 
 impl PtyExecWriter {
-    fn send_value(&self, value: &serde_json::Value) -> Result<(), AgentError> {
-        let mut s = value.to_string();
+    fn send_value(&self, value: &impl serde::Serialize) -> Result<(), AgentError> {
+        let mut s = serde_json::to_string(value)?;
         s.push('\n');
         let mut w = self.write.lock().unwrap();
         w.write_all(s.as_bytes())?;
@@ -1109,18 +1260,20 @@ impl PtyExecWriter {
 
     /// Write keystrokes to the exec process's PTY.
     pub fn send_stdin(&self, bytes: &[u8]) -> Result<(), AgentError> {
-        self.send_value(&serde_json::json!({"type": "stdin", "data": base64_encode(bytes)}))
+        self.send_value(&PtyClientMsg::Stdin {
+            data: base64_encode(bytes),
+        })
     }
 
     /// Resize the exec process's PTY (delivers SIGWINCH in the guest).
     pub fn send_winch(&self, rows: u16, cols: u16) -> Result<(), AgentError> {
-        self.send_value(&serde_json::json!({"type": "winch", "rows": rows, "cols": cols}))
+        self.send_value(&PtyClientMsg::Winch { rows, cols })
     }
 
     /// Detach: the agent hangs the session up (SIGHUP to the PTY's
     /// foreground process group, SIGKILL fallback after 2s).
     pub fn send_eof(&self) -> Result<(), AgentError> {
-        self.send_value(&serde_json::json!({"type": "eof"}))
+        self.send_value(&PtyClientMsg::Eof)
     }
 }
 
@@ -1231,13 +1384,13 @@ impl PtyExecSession {
             if line.trim().is_empty() {
                 continue;
             }
-            match serde_json::from_str::<PtyStreamMsg>(line.trim())? {
-                PtyStreamMsg::Stdout { data } => {
+            match serde_json::from_str::<PtyServerMsg>(line.trim())? {
+                PtyServerMsg::Stdout { data } => {
                     let bytes = base64_decode(&data)
                         .map_err(|e| AgentError::Remote(format!("bad stdout base64: {e}")))?;
                     return Ok(PtyEvent::Stdout(bytes));
                 }
-                PtyStreamMsg::Exit { code } => return Ok(PtyEvent::Exit(code)),
+                PtyServerMsg::Exit { code } => return Ok(PtyEvent::Exit(code)),
             }
         }
     }
@@ -1412,7 +1565,45 @@ fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
+    use std::io::{Cursor, Read, Write};
+
+    #[test]
+    fn agent_tokens_are_fresh_hex() {
+        let (a, b) = (new_agent_token().unwrap(), new_agent_token().unwrap());
+        assert_eq!(a.len(), 64);
+        assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn post_fork_wire_shapes() {
+        let req = Request::PostFork {
+            entropy: String::new(),
+            hostname: None,
+            machine_id: true,
+            ssh_host_keys: false,
+        };
+        let v: serde_json::Value = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["type"], "post_fork");
+        assert_eq!(v["machine_id"], true);
+        assert!(v["hostname"].is_null());
+        let reply = r#"{"type":"post_fork_result","ok":true,"error":"","reseeded":true,
+            "hostname":"f1","machine_id":"ab","ssh_host_keys":[],"hooks":["/h"],"garp":["eth0"]}"#;
+        assert!(matches!(
+            serde_json::from_str::<RawResponse>(reply).unwrap(),
+            RawResponse::PostForkResult { ok: true, reseeded: true, ref garp, .. } if garp == &["eth0"]
+        ));
+        assert_eq!(
+            PostFork::default(),
+            PostFork {
+                reseed_rng: false,
+                hostname: None,
+                machine_id: false,
+                ssh_host_keys: false,
+            }
+        );
+        assert!(PostFork::tenant(None).reseed_rng);
+    }
 
     /// Generates `remaining` bytes of `x` without storing them.
     struct RepeatByte {
@@ -1426,6 +1617,84 @@ mod tests {
             self.remaining -= n;
             Ok(n)
         }
+    }
+
+    #[test]
+    fn ping_refuses_a_fixture_agent_two_versions_behind() {
+        let fixture = include_str!("../../k7d-proto/fixtures/agent-pong-two-behind.json");
+        let reported: u32 = {
+            let parsed: AgentResponse = serde_json::from_str(fixture).expect("fixture pong");
+            match parsed {
+                AgentResponse::Pong { proto_version, .. } => proto_version,
+                other => panic!("fixture is not a pong: {other:?}"),
+            }
+        };
+        assert_eq!(reported, k7d_proto::AGENT_PROTO_VERSION - 2);
+        let mut reply = fixture.trim().to_string();
+        reply.push('\n');
+
+        let mut fds = [0_i32; 2];
+        // SAFETY: socketpair writes two fresh fds into `fds`. We own both.
+        let rc = unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_STREAM, 0, fds.as_mut_ptr()) };
+        assert_eq!(rc, 0, "socketpair: {}", std::io::Error::last_os_error());
+        let host = fds[0];
+        let agent_fd = fds[1];
+        // SAFETY: `host` is a live socket. Each dup is a new owned fd.
+        let read_fd = unsafe { libc::fcntl(host, libc::F_DUPFD_CLOEXEC, 0) };
+        let write_fd = unsafe { libc::fcntl(host, libc::F_DUPFD_CLOEXEC, 0) };
+        assert!(
+            read_fd >= 0 && write_fd >= 0,
+            "dup: {}",
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: `host` is still open and not stored elsewhere. Close the original.
+        unsafe { libc::close(host) };
+
+        let agent = std::thread::spawn(move || {
+            // SAFETY: `agent_fd` is the peer end of the socketpair. This thread owns it.
+            let mut file = unsafe { std::fs::File::from_raw_fd(agent_fd) };
+            let mut got = Vec::new();
+            let mut buf = [0_u8; 256];
+            loop {
+                let n = file.read(&mut buf).expect("fixture agent read");
+                assert_ne!(n, 0, "host closed before the ping");
+                got.extend_from_slice(&buf[..n]);
+                if got.contains(&b'\n') {
+                    break;
+                }
+            }
+            let ping = String::from_utf8(got).expect("ping is utf-8");
+            assert!(ping.contains("\"ping\""), "{ping}");
+            file.write_all(reply.as_bytes())
+                .expect("fixture agent write");
+        });
+
+        // SAFETY: the dups are owned fds not shared with another File.
+        let mut client = AgentClient {
+            transport: Transport::Vsock {
+                read_file: unsafe { std::fs::File::from_raw_fd(read_fd) },
+                write_file: unsafe { std::fs::File::from_raw_fd(write_fd) },
+                cid: 0,
+            },
+            leftover: Vec::new(),
+            fc_reconnects: 0,
+            request_timeout: Duration::from_secs(2),
+            token: None,
+        };
+        let err = client
+            .ping()
+            .expect_err("a pong two versions behind must be refused");
+        let message = err.to_string();
+        assert!(
+            message.contains(&k7d_proto::AGENT_PROTO_VERSION.to_string()),
+            "{message}"
+        );
+        assert!(message.contains(&reported.to_string()), "{message}");
+        assert!(
+            message.contains(&(k7d_proto::AGENT_PROTO_VERSION - 1).to_string()),
+            "{message}"
+        );
+        agent.join().expect("fixture agent");
     }
 
     #[test]
@@ -1487,8 +1756,8 @@ mod tests {
             false,
         )
         .expect("8 MiB read_file line must fit under the cap");
-        match serde_json::from_str::<RawResponse>(got.trim()).expect("parse") {
-            RawResponse::ReadFileResult { ok: true, data, .. } => {
+        match serde_json::from_str::<AgentResponse>(got.trim()).expect("parse") {
+            AgentResponse::ReadFileResult { ok: true, data, .. } => {
                 let decoded = base64_decode(&data).expect("base64");
                 assert_eq!(decoded, payload);
             }

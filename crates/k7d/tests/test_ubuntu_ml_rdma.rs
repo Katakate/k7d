@@ -188,7 +188,7 @@ fn test_ubuntu_ml_rdma_soft_roce_fork() {
         allow_dns: Some("10.200.0.1".parse().expect("gateway ip")),
     };
     cluster
-        .net
+        .network_mut()
         .set_egress(whitelist.clone())
         .expect("flip source tree to Whitelist");
     assert!(
@@ -223,7 +223,10 @@ fn test_ubuntu_ml_rdma_soft_roce_fork() {
     ];
     let fork_start = Instant::now();
     let (fork_net, mut forks) = fork_cluster_warm(
-        &cluster.net,
+        cluster
+            .net
+            .as_ref()
+            .expect("this cluster owns its network; use the fleet for a shared one"),
         &mut sources,
         "ubrxe",
         &[None, None, None],
@@ -240,7 +243,11 @@ fn test_ubuntu_ml_rdma_soft_roce_fork() {
         eprintln!("FINDING cluster fork {fork_latency:?} missed the sub-second target");
     }
     assert!(
-        fork_latency < FORK_UBUNTU_K3S_CLUSTER_3VM,
+        k7d::latency::within_budget(
+            fork_latency,
+            FORK_UBUNTU_K3S_CLUSTER_3VM,
+            "FORK_UBUNTU_K3S_CLUSTER_3VM"
+        ),
         "cluster fork {fork_latency:?} over {FORK_UBUNTU_K3S_CLUSTER_3VM:?} — \
          do not widen FORK_UBUNTU_K3S_CLUSTER_3VM"
     );

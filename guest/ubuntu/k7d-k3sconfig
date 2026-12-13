@@ -3,6 +3,11 @@
 #
 #   k7d.k3s=server|agent,<server-ip>,<token>
 #   k7d.cni=flannel|none          (optional; default flannel)
+#   k7d.podcidr=<cidr> k7d.svccidr=<cidr> k7d.clusterdns=<ip>
+#                                 (optional; all three or none; server only.
+#                                  absent = 10.244.0.0/16, 10.245.0.0/16,
+#                                  10.245.0.10. A partial set or a malformed
+#                                  value fails the unit.)
 #
 # Same shape as k7d-netconfig / k7d.ip=: one image, role decided at boot,
 # nothing to discover. The k3s units are shipped disabled; this oneshot
@@ -31,13 +36,66 @@ die() { log "$*" >&2; exit 1; }
 SPEC=""
 IP_SPEC=""
 CNI=""
+PODCIDR=""
+SVCCIDR=""
+CLUSTERDNS=""
 for tok in $(cat /proc/cmdline); do
     case "$tok" in
         k7d.k3s=*) SPEC="${tok#k7d.k3s=}" ;;
         k7d.ip=*) IP_SPEC="${tok#k7d.ip=}" ;;
         k7d.cni=*) CNI="${tok#k7d.cni=}" ;;
+        k7d.podcidr=*) PODCIDR="${tok#k7d.podcidr=}" ;;
+        k7d.svccidr=*) SVCCIDR="${tok#k7d.svccidr=}" ;;
+        k7d.clusterdns=*) CLUSTERDNS="${tok#k7d.clusterdns=}" ;;
     esac
 done
+
+# IPv4 dotted quad, each octet 0-255. No defaults: a bad token is a
+# boot failure, not a silent fall back to k3s' own ranges.
+valid_ipv4() {
+    echo "$1" | grep -Eq '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}$' || return 1
+    rest=$1
+    n=0
+    while [ -n "$rest" ]; do
+        o=${rest%%.*}
+        case $o in
+            *[!0-9]*) return 1 ;;
+        esac
+        [ "$o" -le 255 ] || return 1
+        n=$((n + 1))
+        case $rest in
+            *.*) rest=${rest#*.} ;;
+            *) rest="" ;;
+        esac
+    done
+    [ "$n" -eq 4 ]
+}
+
+valid_cidr() {
+    echo "$1" | grep -Eq '^[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}/[0-9]{1,2}$' || return 1
+    valid_ipv4 "${1%/*}" || return 1
+    p=${1#*/}
+    case $p in
+        *[!0-9]*) return 1 ;;
+    esac
+    [ "$p" -le 32 ]
+}
+
+set_n=0
+[ -n "$PODCIDR" ] && set_n=$((set_n + 1))
+[ -n "$SVCCIDR" ] && set_n=$((set_n + 1))
+[ -n "$CLUSTERDNS" ] && set_n=$((set_n + 1))
+if [ "$set_n" -eq 0 ]; then
+    PODCIDR=10.244.0.0/16
+    SVCCIDR=10.245.0.0/16
+    CLUSTERDNS=10.245.0.10
+elif [ "$set_n" -ne 3 ]; then
+    die "k7d.podcidr, k7d.svccidr and k7d.clusterdns must all be set or all be absent (pod='${PODCIDR}' svc='${SVCCIDR}' dns='${CLUSTERDNS}')"
+else
+    valid_cidr "$PODCIDR" || die "k7d.podcidr=${PODCIDR} is not an IPv4 CIDR"
+    valid_cidr "$SVCCIDR" || die "k7d.svccidr=${SVCCIDR} is not an IPv4 CIDR"
+    valid_ipv4 "$CLUSTERDNS" || die "k7d.clusterdns=${CLUSTERDNS} is not an IPv4 address"
+fi
 
 # Absent means the default flannel path. Anything else must be one of the two
 # documented values — a typo must not silently keep flannel.
@@ -130,9 +188,9 @@ node-name: ${NODE_NAME}
 tls-san:
   - ${OWN_IP}
 write-kubeconfig-mode: "644"
-cluster-cidr: 10.244.0.0/16
-service-cidr: 10.245.0.0/16
-cluster-dns: 10.245.0.10
+cluster-cidr: ${PODCIDR}
+service-cidr: ${SVCCIDR}
+cluster-dns: ${CLUSTERDNS}
 EOF
         if [ "$CNI" = "none" ]; then
             # Written before k3s starts so the first apiserver process is

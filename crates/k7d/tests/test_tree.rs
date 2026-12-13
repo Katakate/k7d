@@ -999,3 +999,80 @@ fn test_resume_rejects_stale_base() {
 
     tree.prune(&root).unwrap();
 }
+
+fn guest_minus_host_secs(tree: &mut SnapshotTree, node: &String) -> i64 {
+    let mut agent = tree
+        .get_vm_mut(node)
+        .unwrap()
+        .connect_agent(Duration::from_secs(30))
+        .unwrap();
+    let out = agent.exec(&["sh", "-c", "date +%s"]).unwrap();
+    let guest: i64 = out
+        .stdout
+        .trim()
+        .parse()
+        .unwrap_or_else(|e| panic!("{node}: guest `date +%s` gave {out:?}: {e}"));
+    let host = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    guest - i64::try_from(host).unwrap()
+}
+
+/// bug-candidates #66: a node the tree suspended under its own budget
+/// comes back on the clock it left with — the gap was never part of
+/// the episode — while a node a caller suspended comes back at wall
+/// time. Skews are relative to the node's own clock before the gap: a
+/// wall-time resume keeps an inherited offset, it does not resync.
+#[test]
+fn test_tree_fork_of_auto_evicted_node_resumes_frozen() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    const GAP: Duration = Duration::from_secs(6);
+    let budget = TreeBudget {
+        max_live_vms: 2,
+        max_live_ram_bytes: u64::MAX,
+        max_disk_bytes: u64::MAX,
+        max_chain_depth: 1,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut vm = create_test_vm();
+    vm.start().unwrap();
+    vm.connect_agent(Duration::from_secs(90)).unwrap();
+    let (mut tree, root) = SnapshotTree::new(vm, dir.path().to_path_buf(), budget).unwrap();
+    let base = guest_minus_host_secs(&mut tree, &root);
+
+    let _a = tree.fork(&root, "a").unwrap();
+    let _b = tree.fork(&root, "b").unwrap();
+    let evicted = tree
+        .list_nodes()
+        .into_iter()
+        .find(|n| n.state == NodeState::Suspended)
+        .expect("a third live VM over max_live_vms=2 must suspend one");
+    assert!(
+        evicted.auto_suspended,
+        "{} was suspended by the budget",
+        evicted.id
+    );
+    let evicted = evicted.id.clone();
+    std::thread::sleep(GAP);
+    let c = tree.fork(&evicted, "c").unwrap();
+    let skew = guest_minus_host_secs(&mut tree, &evicted) - base;
+    eprintln!("auto-evicted {evicted}: clock moved {skew}s against the host over a {GAP:?} gap");
+    assert!(
+        skew <= -(GAP.as_secs() as i64) + 2,
+        "the budget's suspend leaked {skew}s of at-rest time into {evicted}'s clock"
+    );
+
+    let explicit = c;
+    let base = guest_minus_host_secs(&mut tree, &explicit);
+    tree.suspend(&explicit).unwrap();
+    assert!(!tree.get_node(&explicit).unwrap().auto_suspended);
+    std::thread::sleep(GAP);
+    let _d = tree.fork(&explicit, "d").unwrap();
+    let skew = guest_minus_host_secs(&mut tree, &explicit) - base;
+    eprintln!("explicitly suspended {explicit}: clock moved {skew}s against the host");
+    assert!(
+        skew.abs() <= 2,
+        "an explicit suspend resumes at wall time, was {skew}s off"
+    );
+}

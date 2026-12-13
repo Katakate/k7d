@@ -1,0 +1,200 @@
+# A GitHub-hosted runner only launches the suite.
+# The suite runs on a node over SSH (needs /dev/kvm) via
+# utils/remote-run.sh, the same path as `make remote-check`.
+#
+# One suite at a time per host. GitHub does not allow secrets in a
+# concurrency group, and each secret names one host, so the groups are
+# the roles: `k7-ci-amd` and `k7-ci-intel`. cancel-in-progress is false:
+# a second PR queues, it does not abort the run that holds the node.
+#
+# This file ships to the public tree. The node jobs read optional
+# Actions secrets and succeed when any of them is unset. They never
+# name a host. Do not commit a host, a key, or a secret value here.
+
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: plan
+    runs-on: ubuntu-latest
+    outputs:
+      configured: ${{ steps.gate.outputs.configured }}
+      docs_only: ${{ steps.gate.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Secrets and changed paths
+        id: gate
+        env:
+          K7_CI_SSH_KEY: ${{ secrets.K7_CI_SSH_KEY }}
+          K7_CI_AMD_HOST: ${{ secrets.K7_CI_AMD_HOST }}
+          K7_CI_INTEL_HOST: ${{ secrets.K7_CI_INTEL_HOST }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${K7_CI_SSH_KEY}" || -z "${K7_CI_AMD_HOST}" || -z "${K7_CI_INTEL_HOST}" ]]; then
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "CI is not configured (K7_CI_SSH_KEY, K7_CI_AMD_HOST, or K7_CI_INTEL_HOST unset)."
+          else
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          fi
+
+          docs_only=false
+          base=""
+          case "${GITHUB_EVENT_NAME}" in
+            pull_request) base="${{ github.event.pull_request.base.sha }}" ;;
+            push) base="${{ github.event.before }}" ;;
+          esac
+          if [[ -n "$base" && "$base" != "0000000000000000000000000000000000000000" ]]; then
+            if ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+              git fetch --no-tags origin "$base"
+            fi
+            files="$(git diff --name-only "$base" HEAD)"
+            if [[ -n "$files" ]]; then
+              docs_only=true
+              while IFS= read -r f; do
+                [[ -z "$f" ]] && continue
+                case "$f" in
+                  *.md|docs/*|editor-config/*) ;;
+                  *) docs_only=false; break ;;
+                esac
+              done <<< "$files"
+            fi
+          fi
+          echo "docs_only=${docs_only}" >> "$GITHUB_OUTPUT"
+          if [[ "$docs_only" == true ]]; then
+            echo "Docs-only change (markdown, docs/, editor-config/). Node jobs will not use a node."
+          fi
+
+      - name: Protocol version tracks wire changes
+        if: github.event_name == 'pull_request' || github.event_name == 'push'
+        run: |
+          set -euo pipefail
+          base=""
+          case "${GITHUB_EVENT_NAME}" in
+            pull_request) base="${{ github.event.pull_request.base.sha }}" ;;
+            push) base="${{ github.event.before }}" ;;
+          esac
+          bash utils/check-proto-version.sh "$base"
+
+  proto-schema:
+    name: proto schema
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: Schema and fixtures match the types
+        run: |
+          set -euo pipefail
+          # rust-toolchain.toml selects 1.85.0, including rustfmt and clippy.
+          rustup show
+          cargo fmt --check
+          cargo clippy -p k7d-proto --features schema --all-targets -- -D warnings
+          cargo test -p k7d-proto --features schema -- --test-threads=1
+
+  daemon-deps:
+    name: daemon does not link ureq
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned toolchain
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
+            sh -s -- -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+      - name: cargo tree -p k7d has no ureq
+        run: |
+          set -euo pipefail
+          rustup show
+          tree="$(cargo tree -p k7d --prefix none)"
+          if printf '%s\n' "$tree" | grep -E '(^|[[:space:]])ureq([[:space:]]|@|$)'; then
+            echo "k7d depends on ureq; the network client belongs to k7d-snapshot-mover"
+            exit 1
+          fi
+
+  correctness-amd:
+    name: correctness (AMD)
+    needs: plan
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ (needs.plan.outputs.configured == 'true' && needs.plan.outputs.docs_only != 'true') && 'k7-ci-amd' || format('k7-ci-skip-amd-{0}', github.run_id) }}
+      cancel-in-progress: false
+    steps:
+      - name: CI not configured
+        if: needs.plan.outputs.configured != 'true'
+        run: echo "CI is not configured (K7_CI_SSH_KEY, K7_CI_AMD_HOST, or K7_CI_INTEL_HOST unset)."
+
+      - name: Docs-only change
+        if: needs.plan.outputs.configured == 'true' && needs.plan.outputs.docs_only == 'true'
+        run: echo "Docs-only change (markdown, docs/, editor-config/). Skipping the node suite."
+
+      - uses: actions/checkout@v4
+        if: needs.plan.outputs.configured == 'true' && needs.plan.outputs.docs_only != 'true'
+
+      - name: Correctness suite
+        if: needs.plan.outputs.configured == 'true' && needs.plan.outputs.docs_only != 'true'
+        env:
+          K7_SSH_KEY: ${{ secrets.K7_CI_SSH_KEY }}
+          K7_NODE_IP: ${{ secrets.K7_CI_AMD_HOST }}
+          K7_NODE_USER: ${{ secrets.K7_CI_USER }}
+        run: bash .github/ci-node.sh check
+
+  correctness-intel:
+    name: correctness (Intel)
+    needs: plan
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ (needs.plan.outputs.configured == 'true' && needs.plan.outputs.docs_only != 'true') && 'k7-ci-intel' || format('k7-ci-skip-intel-{0}', github.run_id) }}
+      cancel-in-progress: false
+    steps:
+      - name: CI not configured
+        if: needs.plan.outputs.configured != 'true'
+        run: echo "CI is not configured (K7_CI_SSH_KEY, K7_CI_AMD_HOST, or K7_CI_INTEL_HOST unset)."
+
+      - name: Docs-only change
+        if: needs.plan.outputs.configured == 'true' && needs.plan.outputs.docs_only == 'true'
+        run: echo "Docs-only change (markdown, docs/, editor-config/). Skipping the node suite."
+
+      - uses: actions/checkout@v4
+        if: needs.plan.outputs.configured == 'true' && needs.plan.outputs.docs_only != 'true'
+
+      - name: Correctness suite
+        if: needs.plan.outputs.configured == 'true' && needs.plan.outputs.docs_only != 'true'
+        env:
+          K7_SSH_KEY: ${{ secrets.K7_CI_SSH_KEY }}
+          K7_NODE_IP: ${{ secrets.K7_CI_INTEL_HOST }}
+          K7_NODE_USER: ${{ secrets.K7_CI_USER }}
+        run: bash .github/ci-node.sh check
+
+  latency-amd:
+    name: latency (AMD)
+    needs: [plan, correctness-amd]
+    if: needs.plan.outputs.configured == 'true' && needs.plan.outputs.docs_only != 'true' && needs.correctness-amd.result == 'success'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    concurrency:
+      group: k7-ci-amd
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Latency suite
+        env:
+          K7_SSH_KEY: ${{ secrets.K7_CI_SSH_KEY }}
+          K7_NODE_IP: ${{ secrets.K7_CI_AMD_HOST }}
+          K7_NODE_USER: ${{ secrets.K7_CI_USER }}
+        run: bash .github/ci-node.sh latency

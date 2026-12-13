@@ -601,6 +601,28 @@ fn refused(class: Class, path: &Path, why: &str) -> io::Error {
     )
 }
 
+/// Run `f` with [`EXTRA_ROOTS_ENV`] set to `roots`, restoring it after.
+///
+/// libtest runs tests on parallel threads of one process and the
+/// variable is process-global, so every test that sets it goes through
+/// this one lock; otherwise one test's restore lands in the middle of
+/// another's validation.
+#[cfg(test)]
+pub(crate) fn with_extra_roots<T>(roots: impl AsRef<std::ffi::OsStr>, f: impl FnOnce() -> T) -> T {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _held = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let prev = std::env::var_os(EXTRA_ROOTS_ENV);
+    std::env::set_var(EXTRA_ROOTS_ENV, roots);
+    let out = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    match prev {
+        Some(v) => std::env::set_var(EXTRA_ROOTS_ENV, v),
+        None => std::env::remove_var(EXTRA_ROOTS_ENV),
+    }
+    out.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -609,14 +631,7 @@ mod tests {
     /// Roots the tests can write in, via the operator escape hatch the
     /// suite already uses.
     fn with_root<T>(root: &Path, f: impl FnOnce() -> T) -> T {
-        let prev = std::env::var(EXTRA_ROOTS_ENV).ok();
-        std::env::set_var(EXTRA_ROOTS_ENV, root);
-        let out = f();
-        match prev {
-            Some(v) => std::env::set_var(EXTRA_ROOTS_ENV, v),
-            None => std::env::remove_var(EXTRA_ROOTS_ENV),
-        }
-        out
+        with_extra_roots(root, f)
     }
 
     fn tmpdir(name: &str) -> PathBuf {
@@ -911,13 +926,7 @@ mod tests {
     /// would be resolved against a working directory nobody controls.
     #[test]
     fn relative_extra_roots_are_ignored_loudly() {
-        let prev = std::env::var(EXTRA_ROOTS_ENV).ok();
-        std::env::set_var(EXTRA_ROOTS_ENV, "relative/path:/root/k7d");
-        let got = extra_roots();
+        let got = with_extra_roots("relative/path:/root/k7d", extra_roots);
         assert_eq!(got, vec![Root::Exact(PathBuf::from("/root/k7d"))]);
-        match prev {
-            Some(v) => std::env::set_var(EXTRA_ROOTS_ENV, v),
-            None => std::env::remove_var(EXTRA_ROOTS_ENV),
-        }
     }
 }

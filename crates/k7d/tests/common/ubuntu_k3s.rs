@@ -46,6 +46,15 @@ pub const SERVICE_CIDR: &str = "10.245.0.0/16";
 pub const SERVICE_CIDR_PREFIX: &str = "10.245.";
 pub const CLUSTER_DNS: &str = "10.245.0.10";
 
+/// Second cluster on the same k7d network. Disjoint from
+/// [`POD_CIDR`] / [`SERVICE_CIDR`], and a different join token so an
+/// agent cannot land in the wrong apiserver.
+pub const K3S_TOKEN_B: &str = "K7dUbuntuClusterToken.b.v1";
+pub const POD_CIDR_B: &str = "10.246.0.0/16";
+pub const POD_CIDR_B_PREFIX: &str = "10.246.";
+pub const SERVICE_CIDR_B: &str = "10.247.0.0/16";
+pub const CLUSTER_DNS_B: &str = "10.247.0.10";
+
 /// Which CNI the server writes into `config.yaml` before k3s starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UbuntuCni {
@@ -87,23 +96,70 @@ pub struct UbuntuCluster {
     /// Held so the images are deleted when the fixture goes away — the
     /// daemon deliberately never deletes them.
     pub data_disks: Vec<TestDataDisk>,
-    pub net: ClusterNetwork,
+    pub bridge_name: String,
+    /// TAP index of the server. The agents are `+1` and `+2`, which is
+    /// also their guest-IP offset from `10.200.0.2`.
+    pub server_index: u32,
     pub server: Vm,
     pub agent1: Vm,
     pub agent2: Vm,
     pub kubeconfig: PathBuf,
     pub certs_dir: PathBuf,
     pub server_ip: Ipv4Addr,
+    pub pod_cidr: String,
+    pub svc_cidr: String,
     pub boot_to_ready: Duration,
     pub source_failed: [BTreeSet<String>; 3],
     pub mem_before_kb: u64,
     pub mem_after_kb: u64,
     pub cni: UbuntuCni,
+    /// Set when this cluster owns the bridge (every single-cluster
+    /// fixture). `None` when [`UbuntuFleet`] owns the shared network.
+    /// Last field so the VMs shut down before the bridge is destroyed.
+    pub net: Option<ClusterNetwork>,
+}
+
+/// Several k3s clusters on one [`ClusterNetwork`].
+///
+/// Field order is the drop order: members shut their VMs down before
+/// the bridge is destroyed. A `(ClusterNetwork, Vec<UbuntuCluster>)`
+/// tuple would tear the bridge down first.
+pub struct UbuntuFleet {
+    pub clusters: Vec<UbuntuCluster>,
+    pub net: Option<ClusterNetwork>,
+}
+
+/// One cluster inside [`bring_up_clusters`].
+pub struct ClusterSpec<'a> {
+    pub tag: &'a str,
+    /// TAP index of this cluster's server. Agents take the next two.
+    pub server_index: u32,
+    pub pod_cidr: &'a str,
+    pub svc_cidr: &'a str,
+    pub dns: &'a str,
+    pub token: &'a str,
+    pub cni: UbuntuCni,
+    pub size: NodeSize,
+    pub data: Option<ClusterDataDisk>,
 }
 
 impl UbuntuCluster {
     pub fn bridge(&self) -> &str {
-        self.net.bridge_name()
+        &self.bridge_name
+    }
+
+    /// The bridge, when this cluster owns it.
+    pub fn network(&self) -> &ClusterNetwork {
+        self.net
+            .as_ref()
+            .expect("this cluster owns its network; use the fleet for a shared one")
+    }
+
+    /// The bridge, when this cluster owns it.
+    pub fn network_mut(&mut self) -> &mut ClusterNetwork {
+        self.net
+            .as_mut()
+            .expect("this cluster owns its network; use the fleet for a shared one")
     }
 
     pub fn node_name(ip: Ipv4Addr) -> String {
@@ -111,15 +167,31 @@ impl UbuntuCluster {
     }
 
     pub fn node_names(server_ip: Ipv4Addr) -> [String; 3] {
-        [
-            Self::node_name(server_ip),
-            Self::node_name(Ipv4Addr::new(10, 200, 0, 3)),
-            Self::node_name(Ipv4Addr::new(10, 200, 0, 4)),
-        ]
+        let [a, b, c, d] = server_ip.octets();
+        let at = |add: u8| {
+            Self::node_name(Ipv4Addr::new(
+                a,
+                b,
+                c,
+                d.checked_add(add)
+                    .unwrap_or_else(|| panic!("node ip past {server_ip}")),
+            ))
+        };
+        [Self::node_name(server_ip), at(1), at(2)]
     }
 
     pub fn names(&self) -> [String; 3] {
         Self::node_names(self.server_ip)
+    }
+}
+
+impl UbuntuFleet {
+    pub fn network(&self) -> &ClusterNetwork {
+        self.net.as_ref().expect("fleet owns its network")
+    }
+
+    pub fn bridge(&self) -> &str {
+        self.network().bridge_name()
     }
 }
 
@@ -133,8 +205,28 @@ impl Drop for UbuntuCluster {
     }
 }
 
-fn k3s_spec(role: &str, server_ip: Ipv4Addr) -> String {
-    format!("{role},{server_ip},{K3S_TOKEN}")
+fn k3s_spec(role: &str, server_ip: Ipv4Addr, token: &str) -> String {
+    format!("{role},{server_ip},{token}")
+}
+
+/// `None` when the triple is the baked-in default, so the single-cluster
+/// cmdline stays byte-identical to a guest that has no CIDR tokens.
+fn cmdline_cidrs<'a>(
+    pod: &'a str,
+    svc: &'a str,
+    dns: &'a str,
+) -> Option<(&'a str, &'a str, &'a str)> {
+    if pod == POD_CIDR && svc == SERVICE_CIDR && dns == CLUSTER_DNS {
+        None
+    } else {
+        Some((pod, svc, dns))
+    }
+}
+
+fn clone_image(image: &NodeImage) -> NodeImage {
+    NodeImage {
+        manifest: image.manifest.clone(),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -144,14 +236,18 @@ fn boot_node(
     tap: TapDevice,
     role: &str,
     server_ip: Ipv4Addr,
+    token: &str,
     cni: UbuntuCni,
+    cidrs: Option<(&str, &str, &str)>,
     whose: &str,
     data: Option<&TestDataDisk>,
     size: NodeSize,
 ) -> (Vm, AgentClient, BTreeSet<String>) {
-    let spec = k3s_spec(role, server_ip);
+    let spec = k3s_spec(role, server_ip, token);
     let data_slice: Vec<k7d::disks::DataDisk> =
         data.map(|d| vec![d.disk.clone()]).unwrap_or_default();
+    // Agents inherit the server's CIDRs. The tokens are server-only.
+    let cidrs = if role == "server" { cidrs } else { None };
     let mut vm = build_node_vm_sized(
         image,
         disk,
@@ -159,6 +255,7 @@ fn boot_node(
         NodeCmdlineExtra {
             k3s: Some(&spec),
             cni: cni.cmdline_token(),
+            cidrs,
         },
         &data_slice,
         size,
@@ -535,147 +632,265 @@ pub fn bring_up_cluster_with_data(
 }
 
 /// [`bring_up_cluster_with_data`] with an explicit node size. See
-/// [`NodeSize`].
+/// [`NodeSize`]. One cluster at `10.200.0.2`, owning its bridge.
 pub fn bring_up_cluster_sized(
     cni: UbuntuCni,
     tag: &str,
     data: Option<ClusterDataDisk>,
     size: NodeSize,
 ) -> UbuntuCluster {
+    let spec = ClusterSpec {
+        tag,
+        server_index: 0,
+        pod_cidr: POD_CIDR,
+        svc_cidr: SERVICE_CIDR,
+        dns: CLUSTER_DNS,
+        token: K3S_TOKEN,
+        cni,
+        size,
+        data,
+    };
+    let mut fleet = bring_up_clusters(tag, &[spec]);
+    assert_eq!(fleet.clusters.len(), 1, "single-cluster bring-up");
+    let mut cluster = fleet.clusters.pop().expect("one cluster");
+    cluster.net = fleet.net.take();
+    assert_eq!(
+        cluster.server_ip,
+        Ipv4Addr::new(10, 200, 0, 2),
+        "single-cluster server stays 10.200.0.2"
+    );
+    eprintln!(
+        "MEASUREMENT ubuntu k3s boot-to-cluster (cni={cni:?}): {:?} \
+         (ceiling {BOOT_UBUNTU_K3S_CLUSTER_3NODE:?})",
+        cluster.boot_to_ready
+    );
+    let ram_per_node = cluster.mem_before_kb.saturating_sub(cluster.mem_after_kb) / 3;
+    eprintln!(
+        "MEASUREMENT ubuntu k3s host RAM per node: {ram_per_node} KiB \
+         (MemAvailable {} → {})",
+        cluster.mem_before_kb, cluster.mem_after_kb
+    );
+    assert!(
+        cluster.boot_to_ready < BOOT_UBUNTU_K3S_CLUSTER_3NODE,
+        "boot-to-cluster {:?} over {BOOT_UBUNTU_K3S_CLUSTER_3NODE:?}",
+        cluster.boot_to_ready
+    );
+    cluster
+}
+
+fn assert_specs_fit(specs: &[ClusterSpec<'_>]) {
+    assert!(!specs.is_empty(), "bring_up_clusters: no clusters");
+    let mut used = BTreeSet::new();
+    for spec in specs {
+        assert!(!spec.tag.is_empty(), "cluster tag is empty");
+        assert!(
+            !spec.token.is_empty()
+                && !spec.pod_cidr.is_empty()
+                && !spec.svc_cidr.is_empty()
+                && !spec.dns.is_empty(),
+            "cluster {}: token and CIDRs are required",
+            spec.tag
+        );
+        for off in 0..3u32 {
+            let idx = spec
+                .server_index
+                .checked_add(off)
+                .unwrap_or_else(|| panic!("cluster {} server_index overflow", spec.tag));
+            assert!(
+                used.insert(idx),
+                "cluster {} vm_index {idx} overlaps another member",
+                spec.tag
+            );
+            assert!(
+                idx.saturating_add(2) <= 254,
+                "vm_index {idx} does not fit 10.200.0.0/24"
+            );
+        }
+    }
+}
+
+/// Boot every cluster in `specs` onto one bridge named from `fleet_tag`.
+///
+/// Each cluster's server boots, and reaches `/readyz`, before that
+/// cluster's agents (trap 2). Clusters run one after another. The
+/// returned [`UbuntuFleet`] owns the bridge; the members do not.
+pub fn bring_up_clusters(fleet_tag: &str, specs: &[ClusterSpec<'_>]) -> UbuntuFleet {
+    assert_specs_fit(specs);
     let _ = k7d::network::cleanup_stale_k7_bridges();
     let image = node_image();
     let mem_before_kb = host_mem_available_kb();
     let boot_start = Instant::now();
 
-    let d0 = VmDisk::clone_of(&image.base_image(), &format!("{tag}-0"));
-    let d1 = VmDisk::clone_of(&image.base_image(), &format!("{tag}-1"));
-    let d2 = VmDisk::clone_of(&image.base_image(), &format!("{tag}-2"));
-    let mut net = ClusterNetwork::create(tag).expect("cluster bridge");
-    let t0 = net.add_tap().expect("tap0");
-    let t1 = net.add_tap().expect("tap1");
-    let t2 = net.add_tap().expect("tap2");
-    let server_ip = t0.guest_ip();
-    assert_eq!(server_ip, Ipv4Addr::new(10, 200, 0, 2));
+    let mut net = ClusterNetwork::create(fleet_tag).expect("cluster bridge");
+    let bridge_name = net.bridge_name().to_string();
 
-    // One disk per node, minted before any VM boots so a provisioning
-    // failure is loud before the cluster exists.
-    let data_disks: Vec<TestDataDisk> = match data {
-        Some(cfg) => (0..3)
-            .map(|i| {
-                TestDataDisk::attach(
-                    &TestDataDisk::unique_id(&format!("{tag}-{i}")),
-                    cfg.size_bytes,
-                    cfg.guest_mount,
-                )
-            })
-            .collect(),
-        None => Vec::new(),
-    };
-    let node_data = |i: usize| data_disks.get(i);
-
-    // Server first, then agents — trap 2: agents must not race TLS bootstrap.
-    let (server, mut sag, sf) = boot_node(
-        &image,
-        &d0,
-        t0,
-        "server",
-        server_ip,
-        cni,
-        "server",
-        node_data(0),
-        size,
-    );
-    wait_guest_readyz(&mut sag, "server", BOOT_UBUNTU_K3S_CLUSTER_3NODE);
-    let (kubeconfig, certs_dir) = write_host_kubeconfig(&mut sag, server_ip, tag);
-
-    let (a1, mut ag1, f1) = boot_node(
-        &image,
-        &d1,
-        t1,
-        "agent",
-        server_ip,
-        cni,
-        "agent-1",
-        node_data(1),
-        size,
-    );
-    let (a2, mut ag2, f2) = boot_node(
-        &image,
-        &d2,
-        t2,
-        "agent",
-        server_ip,
-        cni,
-        "agent-2",
-        node_data(2),
-        size,
-    );
-    for (ag, whose) in [(&mut ag1, "agent-1"), (&mut ag2, "agent-2")] {
-        let active = sh_ok(ag, "systemctl is-active k3s-agent.service || true");
-        assert_eq!(
-            active.trim(),
-            "active",
-            "{whose}: k3s-agent is not active: {active}"
-        );
+    let mut taps: Vec<Option<TapDevice>> = Vec::new();
+    for spec in specs {
+        for off in 0..3u32 {
+            let idx = spec.server_index + off;
+            let tap = net
+                .add_tap_at(idx)
+                .unwrap_or_else(|e| panic!("tap vm_index {idx}: {e}"));
+            let expect = Ipv4Addr::new(10, 200, 0, 2 + idx as u8);
+            assert_eq!(tap.guest_ip(), expect, "vm_index {idx} guest ip");
+            let at = idx as usize;
+            if taps.len() <= at {
+                taps.resize_with(at + 1, || None);
+            }
+            assert!(taps[at].is_none(), "tap {idx} allocated twice");
+            taps[at] = Some(tap);
+        }
     }
 
-    let names = UbuntuCluster::node_names(server_ip);
-    match cni {
-        UbuntuCni::Flannel => {
-            // Host-side kubectl validates the serving cert against host
-            // time. A dilated guest mints that cert in the host's
-            // future (CHALLENGES #191), so N>1 talks to the API server
-            // from inside the guest rather than waiting for the host
-            // clock to catch up.
-            if size.dilation > 1 {
-                wait_nodes_ready_via_guest(&mut sag, &names, BOOT_UBUNTU_K3S_CLUSTER_3NODE);
-            } else {
-                wait_nodes_ready(&kubeconfig, &names, BOOT_UBUNTU_K3S_CLUSTER_3NODE);
+    let mut clusters = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let cidrs = cmdline_cidrs(spec.pod_cidr, spec.svc_cidr, spec.dns);
+        let d0 = VmDisk::clone_of(&image.base_image(), &format!("{}-0", spec.tag));
+        let d1 = VmDisk::clone_of(&image.base_image(), &format!("{}-1", spec.tag));
+        let d2 = VmDisk::clone_of(&image.base_image(), &format!("{}-2", spec.tag));
+        let data_disks: Vec<TestDataDisk> = match spec.data {
+            Some(cfg) => (0..3)
+                .map(|i| {
+                    TestDataDisk::attach(
+                        &TestDataDisk::unique_id(&format!("{}-{i}", spec.tag)),
+                        cfg.size_bytes,
+                        cfg.guest_mount,
+                    )
+                })
+                .collect(),
+            None => Vec::new(),
+        };
+        let node_data = |i: usize| data_disks.get(i);
+        let mut take = |idx: u32| {
+            taps[idx as usize]
+                .take()
+                .unwrap_or_else(|| panic!("tap {idx} missing"))
+        };
+        let t0 = take(spec.server_index);
+        let server_ip = t0.guest_ip();
+        let whose_server = format!("{}-server", spec.tag);
+
+        // Server first, then agents — trap 2: agents must not race TLS bootstrap.
+        let (server, mut sag, sf) = boot_node(
+            &image,
+            &d0,
+            t0,
+            "server",
+            server_ip,
+            spec.token,
+            spec.cni,
+            cidrs,
+            &whose_server,
+            node_data(0),
+            spec.size,
+        );
+        wait_guest_readyz(&mut sag, &whose_server, BOOT_UBUNTU_K3S_CLUSTER_3NODE);
+        let (kubeconfig, certs_dir) = write_host_kubeconfig(&mut sag, server_ip, spec.tag);
+
+        let t1 = take(spec.server_index + 1);
+        let t2 = take(spec.server_index + 2);
+        let w1 = format!("{}-agent-1", spec.tag);
+        let w2 = format!("{}-agent-2", spec.tag);
+        let (a1, mut ag1, f1) = boot_node(
+            &image,
+            &d1,
+            t1,
+            "agent",
+            server_ip,
+            spec.token,
+            spec.cni,
+            None,
+            &w1,
+            node_data(1),
+            spec.size,
+        );
+        let (a2, mut ag2, f2) = boot_node(
+            &image,
+            &d2,
+            t2,
+            "agent",
+            server_ip,
+            spec.token,
+            spec.cni,
+            None,
+            &w2,
+            node_data(2),
+            spec.size,
+        );
+        for (ag, whose) in [(&mut ag1, w1.as_str()), (&mut ag2, w2.as_str())] {
+            let active = sh_ok(ag, "systemctl is-active k3s-agent.service || true");
+            assert_eq!(
+                active.trim(),
+                "active",
+                "{whose}: k3s-agent is not active: {active}"
+            );
+        }
+
+        let names = UbuntuCluster::node_names(server_ip);
+        match spec.cni {
+            UbuntuCni::Flannel => {
+                // Host-side kubectl validates the serving cert against host
+                // time. A dilated guest mints that cert in the host's
+                // future (CHALLENGES #191), so N>1 talks to the API server
+                // from inside the guest rather than waiting for the host
+                // clock to catch up.
+                if spec.size.dilation > 1 {
+                    wait_nodes_ready_via_guest(&mut sag, &names, BOOT_UBUNTU_K3S_CLUSTER_3NODE);
+                } else {
+                    wait_nodes_ready(&kubeconfig, &names, BOOT_UBUNTU_K3S_CLUSTER_3NODE);
+                }
+            }
+            UbuntuCni::None => {
+                wait_nodes_present(&kubeconfig, &names, BOOT_UBUNTU_K3S_CLUSTER_3NODE);
             }
         }
-        UbuntuCni::None => {
-            // Ready is a CNI assertion once kube-proxy and flannel are
-            // off — the caller installs Cilium before waiting for it.
-            wait_nodes_present(&kubeconfig, &names, BOOT_UBUNTU_K3S_CLUSTER_3NODE);
-        }
+        drop((sag, ag1, ag2));
+        let boot_to_ready = boot_start.elapsed();
+        eprintln!(
+            "MEASUREMENT ubuntu cluster {} ({}) ready at {boot_to_ready:?} server={server_ip} pod={} svc={}",
+            spec.tag, bridge_name, spec.pod_cidr, spec.svc_cidr
+        );
+        clusters.push(UbuntuCluster {
+            image: clone_image(&image),
+            _disks: [d0, d1, d2],
+            data_disks,
+            net: None,
+            bridge_name: bridge_name.clone(),
+            server_index: spec.server_index,
+            server,
+            agent1: a1,
+            agent2: a2,
+            kubeconfig,
+            certs_dir,
+            server_ip,
+            pod_cidr: spec.pod_cidr.to_string(),
+            svc_cidr: spec.svc_cidr.to_string(),
+            boot_to_ready,
+            source_failed: [sf, f1, f2],
+            mem_before_kb,
+            mem_after_kb: 0,
+            cni: spec.cni,
+        });
     }
-    let boot_to_ready = boot_start.elapsed();
+
     let mem_after_kb = host_mem_available_kb();
+    for cluster in &mut clusters {
+        cluster.mem_after_kb = mem_after_kb;
+    }
+    let n = clusters.len();
     eprintln!(
-        "MEASUREMENT ubuntu k3s boot-to-cluster (cni={cni:?}): {boot_to_ready:?} \
-         (ceiling {BOOT_UBUNTU_K3S_CLUSTER_3NODE:?})"
+        "MEASUREMENT ubuntu fleet boot ({n} clusters, {} vms) on {bridge_name}: {:?} \
+         MemAvailable {mem_before_kb} → {mem_after_kb} KiB",
+        n * 3,
+        boot_start.elapsed()
     );
-    let ram_per_node = mem_before_kb.saturating_sub(mem_after_kb) / 3;
-    eprintln!(
-        "MEASUREMENT ubuntu k3s host RAM per node: {ram_per_node} KiB \
-         (MemAvailable {mem_before_kb} → {mem_after_kb})"
-    );
-    assert!(
-        boot_to_ready < BOOT_UBUNTU_K3S_CLUSTER_3NODE,
-        "boot-to-cluster {boot_to_ready:?} over {BOOT_UBUNTU_K3S_CLUSTER_3NODE:?}"
-    );
-
-    drop((sag, ag1, ag2));
-
-    UbuntuCluster {
-        image,
-        _disks: [d0, d1, d2],
-        data_disks,
-        net,
-        server,
-        agent1: a1,
-        agent2: a2,
-        kubeconfig,
-        certs_dir,
-        server_ip,
-        boot_to_ready,
-        source_failed: [sf, f1, f2],
-        mem_before_kb,
-        mem_after_kb,
-        cni,
+    UbuntuFleet {
+        clusters,
+        net: Some(net),
     }
 }
 
+/// API server of the single-cluster fixture (`10.200.0.2`).
 pub fn curl_api(
     bridge: &str,
     certs: &Path,
@@ -683,7 +898,26 @@ pub fn curl_api(
     path: &str,
     body: Option<&str>,
 ) -> Result<String, String> {
-    let url = format!("https://10.200.0.2:6443{path}");
+    curl_api_at(
+        bridge,
+        certs,
+        Ipv4Addr::new(10, 200, 0, 2),
+        method,
+        path,
+        body,
+    )
+}
+
+/// [`curl_api`] aimed at `server` (`https://{server}:6443`).
+pub fn curl_api_at(
+    bridge: &str,
+    certs: &Path,
+    server: Ipv4Addr,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<String, String> {
+    let url = format!("https://{server}:6443{path}");
     let mut cmd = Command::new("curl");
     cmd.args([
         "-sSk",
@@ -719,7 +953,16 @@ pub fn curl_api(
 }
 
 pub fn curl_get(bridge: &str, certs: &Path, path: &str) -> Result<String, String> {
-    curl_api(bridge, certs, "GET", path, None)
+    curl_get_at(bridge, certs, Ipv4Addr::new(10, 200, 0, 2), path)
+}
+
+pub fn curl_get_at(
+    bridge: &str,
+    certs: &Path,
+    server: Ipv4Addr,
+    path: &str,
+) -> Result<String, String> {
+    curl_api_at(bridge, certs, server, "GET", path, None)
 }
 
 /// `namespace/pod → (uid, container → restartCount)` for long-lived pods.
@@ -775,9 +1018,22 @@ pub fn snapshot_via_bridge(
     bridge: &str,
     certs: &Path,
 ) -> Result<BTreeMap<String, (String, BTreeMap<String, u64>)>, String> {
+    snapshot_via_bridge_at(bridge, certs, Ipv4Addr::new(10, 200, 0, 2))
+}
+
+pub fn snapshot_via_bridge_at(
+    bridge: &str,
+    certs: &Path,
+    server: Ipv4Addr,
+) -> Result<BTreeMap<String, (String, BTreeMap<String, u64>)>, String> {
     let mut all = BTreeMap::new();
     for ns in ["kube-system", "default"] {
-        let body = curl_get(bridge, certs, &format!("/api/v1/namespaces/{ns}/pods"))?;
+        let body = curl_get_at(
+            bridge,
+            certs,
+            server,
+            &format!("/api/v1/namespaces/{ns}/pods"),
+        )?;
         all.extend(snapshot_pods_json(&body));
     }
     Ok(all)
@@ -807,7 +1063,11 @@ pub fn assert_no_restarts(
 }
 
 pub fn nodes_ready_via(bridge: &str, certs: &Path, names: &[String]) -> bool {
-    let Ok(body) = curl_get(bridge, certs, "/api/v1/nodes") else {
+    nodes_ready_via_at(bridge, certs, Ipv4Addr::new(10, 200, 0, 2), names)
+}
+
+pub fn nodes_ready_via_at(bridge: &str, certs: &Path, server: Ipv4Addr, names: &[String]) -> bool {
+    let Ok(body) = curl_get_at(bridge, certs, server, "/api/v1/nodes") else {
         return false;
     };
     let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) else {
@@ -935,10 +1195,30 @@ pub fn wait_pod_phase_via(
     phase: &str,
     ceiling: Duration,
 ) {
+    wait_pod_phase_via_at(
+        bridge,
+        certs,
+        Ipv4Addr::new(10, 200, 0, 2),
+        ns,
+        name,
+        phase,
+        ceiling,
+    )
+}
+
+pub fn wait_pod_phase_via_at(
+    bridge: &str,
+    certs: &Path,
+    server: Ipv4Addr,
+    ns: &str,
+    name: &str,
+    phase: &str,
+    ceiling: Duration,
+) {
     let start = Instant::now();
     let path = format!("/api/v1/namespaces/{ns}/pods/{name}");
     loop {
-        match curl_get(bridge, certs, &path) {
+        match curl_get_at(bridge, certs, server, &path) {
             Ok(body) => {
                 if let Ok(v) = serde_json::from_str::<serde_json::Value>(&body) {
                     let got = v["status"]["phase"].as_str().unwrap_or("");
@@ -950,7 +1230,7 @@ pub fn wait_pod_phase_via(
                         return;
                     }
                     if matches!(got, "Failed" | "Succeeded") && got != phase {
-                        let log = pod_log_via(bridge, certs, ns, name)
+                        let log = pod_log_via_at(bridge, certs, server, ns, name)
                             .unwrap_or_else(|e| format!("log: {e}"));
                         panic!(
                             "{ns}/{name}: terminal phase {got} (wanted {phase}) \
@@ -963,9 +1243,10 @@ pub fn wait_pod_phase_via(
             Err(e) => eprintln!("{ns}/{name}: get via {bridge}: {e}"),
         }
         if start.elapsed() > ceiling {
-            let dump =
-                curl_get(bridge, certs, &path).unwrap_or_else(|e| format!("get failed: {e}"));
-            let log = pod_log_via(bridge, certs, ns, name).unwrap_or_else(|e| format!("log: {e}"));
+            let dump = curl_get_at(bridge, certs, server, &path)
+                .unwrap_or_else(|e| format!("get failed: {e}"));
+            let log = pod_log_via_at(bridge, certs, server, ns, name)
+                .unwrap_or_else(|e| format!("log: {e}"));
             panic!("{ns}/{name}: never {phase} via {bridge} after {ceiling:?}\n{dump}\n--- log ---\n{log}");
         }
         std::thread::sleep(Duration::from_secs(2));
@@ -973,17 +1254,39 @@ pub fn wait_pod_phase_via(
 }
 
 pub fn pod_log_via(bridge: &str, certs: &Path, ns: &str, name: &str) -> Result<String, String> {
-    curl_get(
+    pod_log_via_at(bridge, certs, Ipv4Addr::new(10, 200, 0, 2), ns, name)
+}
+
+pub fn pod_log_via_at(
+    bridge: &str,
+    certs: &Path,
+    server: Ipv4Addr,
+    ns: &str,
+    name: &str,
+) -> Result<String, String> {
+    curl_get_at(
         bridge,
         certs,
+        server,
         &format!("/api/v1/namespaces/{ns}/pods/{name}/log"),
     )
 }
 
 pub fn pod_ip_via(bridge: &str, certs: &Path, ns: &str, name: &str) -> Result<String, String> {
-    let body = curl_get(
+    pod_ip_via_at(bridge, certs, Ipv4Addr::new(10, 200, 0, 2), ns, name)
+}
+
+pub fn pod_ip_via_at(
+    bridge: &str,
+    certs: &Path,
+    server: Ipv4Addr,
+    ns: &str,
+    name: &str,
+) -> Result<String, String> {
+    let body = curl_get_at(
         bridge,
         certs,
+        server,
         &format!("/api/v1/namespaces/{ns}/pods/{name}"),
     )?;
     let v: serde_json::Value = serde_json::from_str(&body).map_err(|e| format!("pod json: {e}"))?;

@@ -57,112 +57,14 @@ use crate::tree_model::{
 };
 use crate::vm::{Vm, VmError};
 
-// Re-export the pure model types so external callers (tests, other crates)
-// keep using `k7d::tree::{NodeState, TreeBudget, TreeUsage, ...}` after the
-// refactor with no source-level changes. `NodeId` / `NodeInfo` are the
-// orchestrator-side (String-keyed, serde) types defined below — since the
-// pure-model rewrite, `tree_model::NodeInfo` is the `u64`-keyed pure
-// twin used by the verified eviction helpers.
-pub use crate::tree_model::{NodeState, PayloadKind, TreeBudget, TreeUsage};
+// `TreeBudget` and `TreeUsage` stay the pure model (Aeneas). The wire
+// twins and the orchestrator `NodeInfo` live in `k7d-proto`. JSON of
+// each pair matches; `wire` converts at `build_model`.
+pub use crate::tree_model::{TreeBudget, TreeUsage};
+pub use k7d_proto::{NodeInfo, NodeState, PayloadKind, RetainedKeyframe};
 
 /// Unique identifier for a tree node (filesystem-safe string).
 pub type NodeId = String;
-
-/// Orchestrator-side metadata about a tree node, as persisted in
-/// `tree.json` and returned over the control socket.
-///
-/// This is the `String`-keyed twin of the pure [`tree_model::NodeInfo`]:
-/// the orchestrator maintains a `String → u64` id map and derives the pure
-/// model from these records at every eviction decision point (see
-/// [`SnapshotTree::build_model`]). The `kind` and `vm_count` fields were
-/// added in — older `tree.json` files (no `kind`/`vm_count`) load
-/// as a single-VM payload via the `serde(default)` attributes.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NodeInfo {
-    pub id: NodeId,
-    pub parent: Option<NodeId>,
-    pub children: Vec<NodeId>,
-    pub state: NodeState,
-    /// Number of dirty pages this node's delta captures (0 for root/checkpoints).
-    /// For a cluster payload this is the Σ over members.
-    pub dirty_page_count: u32,
-    /// Whether this node **owns** a `memory.bin` (checkpoint). Distinct
-    /// from `Vm::fork_source_base_path`: an in-tree child can `fork_warm`
-    /// against an ancestor file without owning a keyframe.
-    /// For a cluster payload, every member's `members/{i}/memory.bin`
-    /// exists if and only if `has_base_snapshot` is true.
-    pub has_base_snapshot: bool,
-    pub label: String,
-    /// Wall-clock creation time (`UNIX_EPOCH` offset, seconds).
-    pub created_at_unix: u64,
-    /// Wall-clock time of most recent activity (`UNIX_EPOCH` offset, seconds).
-    pub last_active_at_unix: u64,
-    /// Whether this node is excluded from auto-eviction.
-    pub protected: bool,
-    /// Payload kind (Vm or Cluster). Defaults to Vm so legacy
-    /// `tree.json` files load unchanged.
-    #[serde(default)]
-    pub kind: PayloadKind,
-    /// Number of *underlying* VMs this payload represents.
-    /// 1 for a single-VM payload; N for a cluster of N members.
-    /// Defaults to 1 so legacy `tree.json` files load unchanged.
-    #[serde(default = "default_vm_count")]
-    pub vm_count: u32,
-    /// While this node is **Suspended**: the `.k7d-blk-fork-*`
-    /// directories holding the reflinked RW disk images its member
-    /// VM(s) were running on (one entry per member that had one).
-    /// Suspend takes them out of the `Vm` before Drop — they ARE the
-    /// node's disk state; resume reflinks fresh copies from them and
-    /// then removes them; prune of a suspended node removes them
-    /// (CHALLENGES.md #130); eviction does too (bug-candidates #52).
-    /// Empty for live, Evicted, and legacy files.
-    #[serde(default)]
-    pub parked_disk_dirs: Vec<PathBuf>,
-    /// Generation of this node's current `memory.bin`, minted afresh
-    /// every time a keyframe is written here. A `delta.pack` records the
-    /// generation it was diffed against. `resume` opens that generation's
-    /// file, which may be an older one still on disk after a refresh
-    /// (CHALLENGES #144). 0 means "unknown": legacy `tree.json` files
-    /// and v1 packs.
-    #[serde(default)]
-    pub base_identity: u64,
-    /// Older keyframe generations still on disk. The current generation
-    /// is [`Self::base_identity`] / [`Self::base_disk_bytes`]. A refresh
-    /// writes a new file and parks the previous generation here until
-    /// nothing — a live `cow_base`, a live mapping path, or a suspended
-    /// `delta.pack` — still names it.
-    #[serde(default)]
-    pub retained_keyframes: Vec<RetainedKeyframe>,
-    /// Physical bytes this node's `memory.bin` cost the filesystem.
-    ///
-    /// An incremental keyframe is a reflink clone of its
-    /// ancestor plus the dirty pages, so its *logical* length is the
-    /// full guest-physical span while it physically adds only the dirt.
-    /// `st_blocks` does not help — XFS counts a shared extent in every
-    /// file that references it — so the daemon records the true cost at
-    /// write time and [`SnapshotTree::usage`] sums that. `None` is a
-    /// legacy `tree.json` with no record; those fall back to the file's
-    /// logical length, which is what they cost.
-    #[serde(default)]
-    pub base_disk_bytes: Option<u64>,
-}
-
-fn default_vm_count() -> u32 {
-    1
-}
-
-/// One retired keyframe generation and the bytes it added on disk.
-///
-/// `st_blocks` cannot answer this: a reflinked `memory.bin` shares
-/// extents with its ancestor, and XFS counts those extents in every
-/// file (CHALLENGES #152). The writer records the cost.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RetainedKeyframe {
-    /// Generation number, the same value a `delta.pack` header stores.
-    pub identity: u64,
-    /// Physical bytes this generation added. Not its logical length.
-    pub disk_bytes: u64,
-}
 
 /// What a `prepare_fork_source` call actually did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,13 +93,6 @@ impl PrepareOutcome {
             incremental: false,
             disk_bytes: 0,
         }
-    }
-}
-
-impl NodeInfo {
-    /// Update `last_active_at_unix` to the orchestrator-supplied `now`.
-    pub fn set_last_active(&mut self, now: u64) {
-        self.last_active_at_unix = now;
     }
 }
 
@@ -456,6 +351,7 @@ impl SnapshotTree {
             kind: PayloadKind::Vm,
             vm_count: 1,
             parked_disk_dirs: Vec::new(),
+            auto_suspended: false,
             // The root's keyframe is a full dump, so it physically
             // costs its whole span. Generation 1 is the first identity
             // this tree mints (0 is reserved for "unknown").
@@ -583,8 +479,8 @@ impl SnapshotTree {
                 id: self.lookup_pure_id(&info.id)?,
                 parent,
                 children,
-                state: info.state,
-                kind: info.kind,
+                state: crate::wire::state_to_model(info.state),
+                kind: crate::wire::kind_to_model(info.kind),
                 vm_count: info.vm_count,
                 dirty_pages: info.dirty_page_count,
                 has_base_snapshot: info.has_base_snapshot,
@@ -1044,11 +940,6 @@ impl SnapshotTree {
         dilation: Option<u32>,
         from_point: bool,
     ) -> Result<Vec<NodeId>, TreeError> {
-        if dilation.is_some() {
-            return Err(TreeError::Firecracker(
-                "time dilation is not supported on Firecracker nodes".to_string(),
-            ));
-        }
         let children = {
             let Some(Guest::Firecracker(fc)) = self.live_vms.get_mut(source_id) else {
                 return Err(TreeError::NodeNotFound(source_id.clone()));
@@ -1056,11 +947,13 @@ impl SnapshotTree {
             if from_point {
                 let mut out = Vec::with_capacity(labels.len());
                 for _ in labels {
-                    out.push(fc.rollback_child().map_err(|e| fc_err(&e))?);
+                    out.push(fc.rollback_child(dilation).map_err(|e| fc_err(&e))?);
                 }
                 out
             } else {
-                fc.fork_batch(labels.len()).map_err(|e| fc_err(&e))?.1
+                fc.fork_batch(labels.len(), dilation)
+                    .map_err(|e| fc_err(&e))?
+                    .1
             }
         };
         // The point the children loaded is the source's checkpoint. A
@@ -1098,6 +991,7 @@ impl SnapshotTree {
                 kind: PayloadKind::Vm,
                 vm_count: 1,
                 parked_disk_dirs: Vec::new(),
+                auto_suspended: false,
                 base_identity: 0,
                 base_disk_bytes: None,
                 retained_keyframes: Vec::new(),
@@ -1188,6 +1082,7 @@ impl SnapshotTree {
                 kind: PayloadKind::Vm,
                 vm_count: 1,
                 parked_disk_dirs: Vec::new(),
+                auto_suspended: false,
                 base_identity: 0,
                 base_disk_bytes: None,
                 retained_keyframes: Vec::new(),
@@ -1281,7 +1176,7 @@ impl SnapshotTree {
                 break;
             };
             let victim = self.node_id_for_pure(victim)?;
-            self.suspend(&victim)?;
+            self.suspend_as(&victim, true)?;
         }
         Ok(())
     }
@@ -1329,6 +1224,15 @@ impl SnapshotTree {
                 info.state,
                 "suspend (must be Live)",
             ));
+        }
+        self.suspend_as(node_id, false)
+    }
+
+    /// [`Self::suspend`], recording whether the tree chose to (see
+    /// [`NodeInfo::auto_suspended`]).
+    fn suspend_as(&mut self, node_id: &NodeId, auto: bool) -> Result<(), TreeError> {
+        if let Some(info) = self.nodes.get_mut(node_id) {
+            info.auto_suspended = auto;
         }
         if self.is_fc(node_id) {
             return self.suspend_fc(node_id);
@@ -1565,16 +1469,9 @@ impl SnapshotTree {
         node_id: &NodeId,
         clock: crate::fork::ClockMode,
     ) -> Result<u64, TreeError> {
-        if clock == crate::fork::ClockMode::Frozen {
-            return Err(TreeError::Firecracker(
-                "clock \"frozen\" is not implemented for a Firecracker resume; \
-                 this path does not rebase kvmclock"
-                    .into(),
-            ));
-        }
         self.evict_for_incoming_no_exempt(1)?;
         let node_dir = self.node_dir(node_id);
-        let fc = crate::fc::FcVm::load_exported(&node_dir, None)?;
+        let (fc, at_rest_ms) = crate::fc::FcVm::load_exported(&node_dir, None, clock)?;
         self.live_vms.insert(node_id.clone(), Guest::from(fc));
         self.jail_vm(node_id)?;
         if let Some(info) = self.nodes.get_mut(node_id) {
@@ -1586,7 +1483,7 @@ impl SnapshotTree {
         }
         self.save_metadata()?;
         log::info!("tree: resumed Firecracker '{node_id}'");
-        Ok(0)
+        Ok(at_rest_ms)
     }
 
     /// Permanently delete a node and all its descendants.
@@ -1743,7 +1640,7 @@ impl SnapshotTree {
                 });
             };
             let victim = self.node_id_for_pure(victim)?;
-            self.suspend(&victim)?;
+            self.suspend_as(&victim, true)?;
         }
         // Disk-tier eviction still applies once RAM is under control.
         self.auto_evict_disk()?;
@@ -1839,7 +1736,7 @@ impl SnapshotTree {
                 });
             };
             let victim = self.node_id_for_pure(victim)?;
-            self.suspend(&victim)?;
+            self.suspend_as(&victim, true)?;
             affected.push(victim);
         }
 
@@ -1988,7 +1885,16 @@ impl SnapshotTree {
         match state {
             NodeState::Live => Ok(()),
             NodeState::Suspended => {
-                self.resume(node_id)?;
+                let clock = if self.nodes.get(node_id).is_some_and(|n| n.auto_suspended) {
+                    crate::fork::ClockMode::Frozen
+                } else {
+                    crate::fork::ClockMode::Wall
+                };
+                let at_rest_ms = self.resume_with_clock(node_id, clock)?;
+                log::info!(
+                    "tree: brought '{node_id}' back {} ({at_rest_ms} ms guest time at rest)",
+                    clock.as_str()
+                );
                 Ok(())
             }
             NodeState::Evicted => Err(TreeError::BadState(

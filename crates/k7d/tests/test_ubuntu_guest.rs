@@ -337,7 +337,7 @@ fn test_ubuntu_guest_warm_fork() {
     let fork_latency = fork_start.elapsed();
     eprintln!("MEASUREMENT ubuntu warm fork (1 VM, {NODE_MEMORY_MB} MB): {fork_latency:?}");
     assert!(
-        fork_latency < FORK_UBUNTU_NODE_1VM,
+        k7d::latency::within_budget(fork_latency, FORK_UBUNTU_NODE_1VM, "FORK_UBUNTU_NODE_1VM"),
         "warm fork of a {NODE_MEMORY_MB} MB Ubuntu node took {fork_latency:?}, over the \
          {FORK_UBUNTU_NODE_1VM:?} budget"
     );
@@ -564,7 +564,7 @@ fn test_ubuntu_guest_fork_of_fork() {
 
 /// ~11 MiB public object; no registry auth.
 const EGRESS_GITHUB: &str =
-    "https://github.com/opencontainers/runc/releases/download/v1.2.5/runc.amd64";
+    "https://github.com/opencontainers/runc/releases/download/v1.6.0/runc.amd64";
 /// Cilium operator layer (~26 MiB) — the same registry the Cilium pull starves on.
 const EGRESS_QUAY_BLOB: &str = "https://quay.io/v2/cilium/operator-generic/blobs/sha256:1eb39da6a769c638269f4448e1fe6bad052bf21386de43288c42f0cbc950d7f0";
 const EGRESS_QUAY_AUTH: &str =

@@ -46,6 +46,10 @@
 //! - **Four-policy episode** (`test_dilation_four_policy_idle_busy_idle`):
 //!   the same 240 s guest-time script under fixed8 / fixed4 / down /
 //!   track, idle/busy/idle in 80 s guest windows. Shape, not values.
+//! - **Firecracker** (`test_dilation_firecracker_matches_native_rate`):
+//!   stock Firecracker at ×8 next to a native ×8 VM in one window, the
+//!   factor set through a copy of the jailed VMM's VM fd; forks
+//!   inherit it or take their own.
 //! - **Daemon loop** (`test_dilation_policy_loop_*`): the same walk, but
 //!   the daemon's per-tree loop owns the samples and the live
 //!   `SetDilation`. `track` walks 8→1→8, `down` walks 8→1 and stays,
@@ -173,6 +177,7 @@ fn boot_node_tuned(
         NodeCmdlineExtra {
             k3s: None,
             cni: None,
+            cidrs: None,
         },
         &[],
         NodeSize::DEFAULT.dilated(n),
@@ -2531,7 +2536,9 @@ fn assert_rates(rates: [f64; 3], whose: &str, n: u32) {
 }
 
 /// A warm fork of a dilated VM runs at the source's factor and lands
-/// on the source's clock.
+/// on the source's clock as of the capture: a live fork is
+/// [`k7d::fork::ClockMode::Frozen`], so it trails the source by the
+/// fork's own build time in guest time, never by more.
 ///
 /// Two restores are exercised: `prepare_fork_source` swaps the source
 /// for a copy restored from its own keyframe (the cold path,
@@ -2606,8 +2613,8 @@ fn test_dilation_fork_warm_child_runs_at_source_rate() {
         assert!(
             child_first[i]
                 >= src_after[i] - LOCKSTEP_SLACK - f64::from(RATE_N) * fork_wall.as_secs_f64(),
-            "child {name} {:.3} lags the source {:.3} by more than the fork itself took: the \
-             rest was not handed back in guest time",
+            "child {name} {:.3} lags the source {:.3} by more than the fork itself took, in \
+             guest time",
             child_first[i],
             src_after[i]
         );
@@ -2736,7 +2743,10 @@ fn test_dilation_fork_cluster_warm_child_is_ready_and_dilated() {
     ];
     let t_fork = Instant::now();
     let (fork_net, mut forks) = k7d::fork::fork_cluster_warm(
-        &cluster.net,
+        cluster
+            .net
+            .as_ref()
+            .expect("this cluster owns its network; use the fleet for a shared one"),
         &mut sources,
         "dil-cfc",
         &[None, None, None],
@@ -2823,8 +2833,8 @@ fn assert_lockstep(
                     - LOCKSTEP_SLACK
                     - f64::from(source_n) * fork_wall.as_secs_f64()
                     - behind,
-            "child {name} {:.3} lags the source {:.3} by more than the fork itself took: the \
-             rest was not handed back in the *source's* guest time",
+            "child {name} {:.3} lags the source {:.3} by more than the fork itself took, in \
+             the *source's* guest time",
             child_first[i],
             src_after[i]
         );
@@ -3797,6 +3807,7 @@ fn ubuntu_member_config(
             NodeCmdlineExtra {
                 k3s: Some(&spec),
                 cni: None,
+                cidrs: None,
             },
         )),
         memory_mb: NODE_MEMORY_MB,
@@ -4158,4 +4169,157 @@ fn test_dilation_policy_loop_ubuntu_idle_busy_idle() {
             }
         }
     }
+}
+
+// ── Firecracker ──────────────────────────────────────────────────────
+
+/// Seconds since boot and since the epoch, in the minimal guest: its
+/// busybox has neither `/proc/timer_list` nor `date +%N`, and both of
+/// these are exact enough over [`RATE_WINDOW`] at N (1 s in 160).
+fn coarse_clocks(agent: &mut AgentClient, whose: &str) -> [f64; 2] {
+    let out = common::ubuntu::sh_ok(agent, "cut -d' ' -f1 /proc/uptime; date +%s");
+    let vals: Vec<f64> = out
+        .split_whitespace()
+        .map(|v| {
+            v.parse()
+                .unwrap_or_else(|e| panic!("{whose}: `{v}` is not a clock reading: {e}"))
+        })
+        .collect();
+    assert_eq!(vals.len(), 2, "{whose}: uptime + epoch, got {out:?}");
+    [vals[0], vals[1]]
+}
+
+/// Guest-per-wall rates of several guests over one shared window, so
+/// the comparison between them is not a comparison of two windows.
+fn coarse_rates(agents: &mut [(&str, &mut AgentClient)]) -> Vec<[f64; 2]> {
+    let before: Vec<[f64; 2]> = agents
+        .iter_mut()
+        .map(|(w, a)| coarse_clocks(a, w))
+        .collect();
+    let t0 = Instant::now();
+    std::thread::sleep(RATE_WINDOW);
+    let wall = t0.elapsed().as_secs_f64();
+    agents
+        .iter_mut()
+        .zip(before)
+        .map(|((w, a), b)| {
+            let after = coarse_clocks(a, w);
+            [0, 1].map(|i| (after[i] - b[i]) / wall)
+        })
+        .collect()
+}
+
+fn assert_coarse_rate(rates: [f64; 2], want: u32, whose: &str) {
+    for (rate, name) in rates.iter().zip(["uptime", "epoch"]) {
+        eprintln!("MEASUREMENT {whose} {name} guest-per-wall {rate:.3}x (asked {want}x)");
+        assert!(
+            (rate - f64::from(want)).abs() <= f64::from(want) * RATE_TOLERANCE,
+            "{whose}: {name} advanced {rate:.3}x wall time, not {want}x"
+        );
+    }
+}
+
+fn fc_minimal_vm(tag: &str) -> k7d::fc::FcVm {
+    let (kernel, initrd) = k7d::vm::default_guest_paths();
+    k7d::fc::FcVm::create(
+        &k7d::fc::FcConfig {
+            vm_id: format!("vm-{tag}-{}", std::process::id()),
+            memory_mb: 256,
+            vcpus: 1,
+            kernel,
+            initrd: Some(initrd),
+            cmdline: k7d::vm::DEFAULT_GUEST_CMDLINE.to_string(),
+            cpu_quota_us: None,
+            cpu_period_us: None,
+            drives: Vec::new(),
+            net: None,
+            track_dirty_pages: true,
+            share_load_mem: false,
+            pci: false,
+        },
+        None,
+    )
+    .expect("create Firecracker VM")
+}
+
+/// Stock, unpatched Firecracker at ×8 runs the guest clock at the same
+/// rate the native backend does, measured side by side over one window.
+/// k7d sets the factor through a copy of the jailed VMM's VM fd; FC is
+/// never asked. Then the factor survives a fork (FC loads the child
+/// paused and k7d sets it before the first vCPU entry), a child can be
+/// given its own, and a running guest's live change is refused.
+#[test]
+fn test_dilation_firecracker_matches_native_rate() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    require_patched_host();
+    assert!(
+        k7d::vm::host_dilation_foreign().expect("probe /dev/kvm"),
+        "the loaded KVM modules predate KVM_VM_DILATION_FOREIGN — rebuild them \
+         (bash utils/kvm-dilation/install.sh)"
+    );
+
+    let mut native = Vm::builder()
+        .kernel_and_initrd()
+        .memory_mb(256)
+        .vsock(true)
+        .dilation(RATE_N)
+        .build()
+        .expect("dilated native VM builds");
+    native.start().expect("native VM starts");
+    let mut native_agent = native
+        .connect_agent(Duration::from_secs(30))
+        .expect("native agent");
+
+    let mut fc = fc_minimal_vm("dil-fc");
+    fc.start().expect("Firecracker VM starts");
+    let mut fc_agent = fc.connect_agent(Duration::from_secs(30)).expect("FC agent");
+    let clocksource = common::ubuntu::sh_ok(
+        &mut fc_agent,
+        "cat /sys/devices/system/clocksource/clocksource0/current_clocksource",
+    );
+    assert_eq!(
+        clocksource.trim(),
+        "kvm-clock",
+        "FC guest must read kvmclock"
+    );
+    assert_eq!(fc.dilation(), 1);
+    let refused = fc
+        .set_dilation(RATE_N)
+        .expect_err("running FC VM must refuse");
+    assert!(refused.to_string().contains("pause it first"), "{refused}");
+    fc.dilate_running(RATE_N).expect("dilate the running FC VM");
+    assert_eq!(fc.dilation(), RATE_N);
+
+    let rates = coarse_rates(&mut [
+        ("native x8", &mut native_agent),
+        ("firecracker x8", &mut fc_agent),
+    ]);
+    assert_coarse_rate(rates[0], RATE_N, "native x8");
+    assert_coarse_rate(rates[1], RATE_N, "firecracker x8");
+    let gap = (rates[1][0] - rates[0][0]).abs();
+    eprintln!("MEASUREMENT firecracker-vs-native uptime rate gap {gap:.3}x");
+    assert!(
+        gap <= f64::from(RATE_N) * RATE_TOLERANCE,
+        "Firecracker {:.3}x vs native {:.3}x",
+        rates[1][0],
+        rates[0][0]
+    );
+
+    let (_, mut inherit) = fc.fork_batch(1, None).expect("fork the dilated FC VM");
+    let (_, mut undilated) = fc.fork_batch(1, Some(1)).expect("fork it back to x1");
+    let (inherit, undilated) = (inherit.remove(0), undilated.remove(0));
+    assert_eq!(inherit.dilation(), RATE_N);
+    assert_eq!(undilated.dilation(), 1);
+    let mut inherit_agent = inherit
+        .connect_agent(Duration::from_secs(30))
+        .expect("child agent");
+    let mut undilated_agent = undilated
+        .connect_agent(Duration::from_secs(30))
+        .expect("x1 child agent");
+    let rates = coarse_rates(&mut [
+        ("FC child (inherited)", &mut inherit_agent),
+        ("FC child x1", &mut undilated_agent),
+    ]);
+    assert_coarse_rate(rates[0], RATE_N, "FC child (inherited)");
+    assert_coarse_rate(rates[1], 1, "FC child x1");
 }

@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Install k7d from a release tarball layout (run from the extracted dir).
-# Version: 0.10.0
+# Version: 0.11.0
 set -euo pipefail
 
-VERSION="0.10.0"
+VERSION="0.11.0"
 PREFIX="${PREFIX:-/usr/local}"
 BIN_DIR="${PREFIX}/bin"
 SHARE_DIR="${PREFIX}/share/k7d"
@@ -18,15 +18,18 @@ Usage: ./install.sh [--with-k3s] [--with-crio] [--prefix DIR]
 Installs k7d + containerd-shim-k7-v1 to $PREFIX/bin (default /usr/local),
 plus the same binary as containerd-shim-k7-v2 (CRI-O 1.32-1.36 only exec
 vm runtimes named containerd-shim-*-v2),
-guest kernel/initramfs to $PREFIX/share/k7d, k7d-mount-disks to
-/usr/local/libexec, and a systemd unit (from k7d.service.in) that sets
+guest kernel/initramfs to $PREFIX/share/k7d, the pinned Firecracker
+and jailer to /usr/local/bin (checksums from fc-pins.env), k7d-mount-disks
+to /usr/local/libexec, and a systemd unit (from k7d.service.in) that sets
 K7D_KERNEL / K7D_INITRD + RUST_LOG=info + LimitNOFILE=524288 plus the
 capability bounding set and ProtectSystem=strict.
 
   --with-k3s   Also register RuntimeClass k7 and k7-fc in k3s/containerd
                (config-v3.toml.tmpl blocks; no BinaryName options).
+               Fails if the pinned Firecracker or jailer is not installed.
   --with-crio  Also register k7 and k7-fc as CRI-O vm runtimes
                (/etc/crio/crio.conf.d/50-k7.conf) and restart crio.
+               Fails if the pinned Firecracker or jailer is not installed.
   --prefix DIR Install prefix (default: /usr/local)
 EOF
 }
@@ -48,7 +51,7 @@ fi
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
 for f in k7d containerd-shim-k7-v1 vmlinux initramfs.cpio.gz runc.amd64 docker/bin/dockerd \
-         k7d-account.sh 60-k7d.rules; do
+         k7d-account.sh 60-k7d.rules fc-pins.env install-firecracker-release.sh; do
   if [[ ! -e "$HERE/$f" ]]; then
     echo "missing $HERE/$f — run from the extracted release tarball" >&2
     exit 1
@@ -80,6 +83,9 @@ rm -rf "$SHARE_DIR/docker"
 cp -a "$HERE/docker" "$SHARE_DIR/docker"
 chmod -R a+rX "$SHARE_DIR/docker"
 
+echo "==> installing pinned Firecracker and jailer"
+bash "$HERE/install-firecracker-release.sh" install "$HERE"
+
 KERNEL="$SHARE_DIR/vmlinux"
 INITRD="$SHARE_DIR/initramfs.cpio.gz"
 
@@ -97,6 +103,12 @@ MOUNT_SRC="$HERE/k7d-mount-disks.sh"
 echo "==> installing /usr/local/libexec/k7d-mount-disks"
 install -d /usr/local/libexec
 install -m 755 "$MOUNT_SRC" /usr/local/libexec/k7d-mount-disks
+# bash runs an empty file as a successful script. systemd does not:
+# it exits 203/EXEC and the unit hits the start limit.
+if [[ ! -s /usr/local/libexec/k7d-mount-disks ]]; then
+  echo "k7d-mount-disks installed empty" >&2
+  exit 1
+fi
 
 # ProtectSystem=strict bind-mounts every ReadWritePaths= entry when
 # the unit starts. systemd fails with status=226/NAMESPACE if a path
@@ -153,6 +165,22 @@ sed -e "s|@K7D_BIN@|${BIN_DIR}/k7d|g" \
     -e "s|@INITRD@|${INITRD}|g" \
     "$UNIT_IN" >"$UNIT_PATH"
 
+# `install(1)` from a staging directory on SELinux (OKD / RHCOS) can
+# leave bin_t unset, and CRI-O then cannot exec the shim. restorecon
+# is a no-op where it is absent (a k3s Ubuntu node).
+if command -v restorecon >/dev/null 2>&1; then
+  echo "==> restorecon on installed files (SELinux)"
+  restorecon -v \
+    "$BIN_DIR/k7d" \
+    "$BIN_DIR/containerd-shim-k7-v1" \
+    "$BIN_DIR/containerd-shim-k7-v2" \
+    "$KERNEL" \
+    "$INITRD" \
+    /opt/k7d/runc.amd64 \
+    "$SHARE_DIR/runc.amd64" \
+    /usr/local/libexec/k7d-mount-disks
+fi
+
 systemctl daemon-reload
 systemctl enable --now k7d
 systemctl restart k7d
@@ -170,6 +198,7 @@ echo "==> k7d ${VERSION} running (socket=/run/k7d/k7d.sock)"
 echo "==> try: k7d doctor && k7d quickstart"
 
 if [[ "$WITH_CRIO" -eq 1 ]]; then
+  bash "$HERE/install-firecracker-release.sh" check --with-crio "$HERE"
   if ! command -v crio >/dev/null 2>&1; then
     echo "--with-crio: crio is not installed on this host" >&2
     exit 1
@@ -198,6 +227,7 @@ EOF
 fi
 
 if [[ "$WITH_K3S" -eq 1 ]]; then
+  bash "$HERE/install-firecracker-release.sh" check --with-k3s "$HERE"
   CONFIG=/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.tmpl
   if [[ ! -f "$CONFIG" ]]; then
     echo "k3s containerd template missing at $CONFIG" >&2

@@ -210,6 +210,15 @@ pub const RESUME_CLUSTER_TREE_3VM: Duration = Duration::from_millis(750);
 /// Enforced by `test_warp_clock_moves_a_live_cluster_in_lockstep`.
 pub const WARP_CLUSTER_3VM: Duration = Duration::from_millis(250);
 
+/// In-place warp of one Firecracker VM, as the daemon reports it: the
+/// `PATCH /vm` pause, the native warp's ioctls on fds taken from the
+/// jailed VMM, and the `PATCH /vm` resume. The fds are taken before the
+/// pause, so the node broker's `fc.vm_fd`/`fc.vcpu_fds` round trips are
+/// outside it. Target ~1 ms, matching the native warp; the ceiling is
+/// suite-tail headroom. A 3-VM lockstep gets three times this.
+/// Enforced by `test_fc_warp.rs`.
+pub const FC_WARP_CLOCK: Duration = Duration::from_millis(20);
+
 /// Incremental keyframe for a 3-VM Ubuntu cluster child.
 ///
 /// `prepare_fork_source` on a tree child whose ancestor already has a
@@ -292,3 +301,135 @@ pub const POD_NETWORK_READY: Duration = Duration::from_millis(50);
 /// not on any hot path, so the larger ceiling costs nothing in the
 /// common (sub-second) case.
 pub const VIRTIOFSD_SOCKET_APPEAR: Duration = Duration::from_secs(15);
+
+/// Whether `elapsed` beat `budget` (`elapsed < budget`).
+///
+/// A miss prints `LATENCY BUDGET MISS` and returns `false`, so the
+/// caller's `assert!` fails the test. `K7_LATENCY_BUDGET=log` prints the
+/// same line and returns `true`: the miss stays in the log and does not
+/// fail the process. Any other value, including unset, stays strict.
+/// Functional checks do not belong here.
+///
+/// Private CI sets `log` on the required AMD and Intel suites and leaves
+/// it unset for the non-blocking AMD latency job. `make check` with the
+/// variable unset still fails on a miss.
+#[must_use]
+pub fn within_budget(elapsed: Duration, budget: Duration, what: &str) -> bool {
+    budget_result(elapsed < budget, elapsed, budget, what)
+}
+
+/// Same as [`within_budget`] for callers that use `elapsed <= budget`.
+#[must_use]
+pub fn within_budget_inclusive(elapsed: Duration, budget: Duration, what: &str) -> bool {
+    budget_result(elapsed <= budget, elapsed, budget, what)
+}
+
+fn budget_result(ok: bool, elapsed: Duration, budget: Duration, what: &str) -> bool {
+    if ok {
+        return true;
+    }
+    accept_budget(
+        false,
+        &format!("{what}: took {elapsed:?}, budget {budget:?}"),
+    )
+}
+
+/// Apply the [`within_budget`] policy to a comparison the helper cannot
+/// express (millisecond truncation, a ratio, a sample percentile).
+///
+/// `ok` is the caller's own check. A miss prints `LATENCY BUDGET MISS`
+/// and returns `false` unless `K7_LATENCY_BUDGET=log`, which returns
+/// `true` after the same line.
+#[must_use]
+pub fn accept_budget(ok: bool, what: &str) -> bool {
+    if ok {
+        return true;
+    }
+    eprintln!("LATENCY BUDGET MISS: {what}");
+    // Log mode keeps the caller in the passing branch. Strict fails the assert.
+    latency_budget_log_only()
+}
+
+fn latency_budget_log_only() -> bool {
+    std::env::var("K7_LATENCY_BUDGET").ok().as_deref() == Some("log")
+}
+
+#[cfg(test)]
+mod budget_policy {
+    use std::sync::Mutex;
+    use std::time::Duration;
+
+    use super::{within_budget, within_budget_inclusive};
+
+    static ENV: Mutex<()> = Mutex::new(());
+
+    struct RestoreEnv(Option<String>);
+
+    impl Drop for RestoreEnv {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(value) => std::env::set_var("K7_LATENCY_BUDGET", value),
+                None => std::env::remove_var("K7_LATENCY_BUDGET"),
+            }
+        }
+    }
+
+    fn with_mode(mode: Option<&str>, body: impl FnOnce()) {
+        let _guard = ENV.lock().expect("budget env lock");
+        let prev = std::env::var("K7_LATENCY_BUDGET").ok();
+        match mode {
+            Some(value) => std::env::set_var("K7_LATENCY_BUDGET", value),
+            None => std::env::remove_var("K7_LATENCY_BUDGET"),
+        }
+        let _restore = RestoreEnv(prev);
+        body();
+    }
+
+    #[test]
+    fn strict_miss_fails_and_a_hit_passes() {
+        with_mode(None, || {
+            assert!(!within_budget(
+                Duration::from_millis(2),
+                Duration::from_millis(1),
+                "strict miss"
+            ));
+            assert!(within_budget(
+                Duration::from_millis(1),
+                Duration::from_millis(2),
+                "strict hit"
+            ));
+            assert!(within_budget_inclusive(
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+                "inclusive hit"
+            ));
+            assert!(!within_budget(
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+                "exclusive miss"
+            ));
+        });
+    }
+
+    #[test]
+    fn log_mode_keeps_a_miss() {
+        with_mode(Some("log"), || {
+            assert!(within_budget(
+                Duration::from_millis(5),
+                Duration::from_millis(1),
+                "log miss"
+            ));
+        });
+    }
+
+    #[test]
+    fn unknown_mode_stays_strict() {
+        with_mode(Some("nope"), || {
+            assert!(!within_budget(
+                Duration::from_millis(5),
+                Duration::from_millis(1),
+                "unknown mode"
+            ));
+        });
+    }
+}

@@ -85,6 +85,16 @@ impl Supervisor {
                     "--data-root=/var/lib/docker".into(),
                     format!("--exec-root={DOCKER_SOCK_DIR}/exec"),
                     format!("--pidfile={DOCKER_PIDFILE}"),
+                    // The guest resolv.conf is the pod's cluster DNS
+                    // (ndots:5, several search domains). Docker copies
+                    // that into every container. Alpine's musl then
+                    // looks up `c2.<namespace>.svc...` and waits on the
+                    // upstream resolver, so `ping c2` is "bad address"
+                    // before the short name is tried. ndots:0 makes the
+                    // short name the first query; the embedded DNS
+                    // answers it.
+                    "--dns-opt".into(),
+                    "ndots:0".into(),
                 ],
                 env: vec![
                     ("PATH".into(), TOOLS_PATH.into()),
@@ -256,7 +266,28 @@ impl Supervisor {
     }
 }
 
+/// Docker 27 does not add a per-bridge `FORWARD ... -i br -o br -j
+/// ACCEPT` when inter-container communication is on. It forwards those
+/// frames in the bridge, which only happens while
+/// `bridge-nf-call-iptables` is 0. This guest builds
+/// `CONFIG_BRIDGE_NETFILTER` in, so the sysctl defaults to 1 and the
+/// daemon's DROP policy on FORWARD drops container ping. Docker does
+/// not turn the sysctl back on for an ICC-enabled network.
+fn relax_bridge_netfilter() {
+    for name in [
+        "net.bridge.bridge-nf-call-iptables",
+        "net.bridge.bridge-nf-call-ip6tables",
+        "net.bridge.bridge-nf-call-arptables",
+    ] {
+        let path = format!("/proc/sys/{}", name.replace('.', "/"));
+        if let Err(e) = fs::write(&path, "0\n") {
+            eprintln!("k7-agent: set {name}=0: {e}");
+        }
+    }
+}
+
 fn spawn_dockerd(svc: &mut Service) -> Result<(), String> {
+    relax_bridge_netfilter();
     if !std::path::Path::new(DOCKERD).exists() {
         return Err(format!(
             "{DOCKERD} missing — docker payload slot did not mount"
@@ -276,12 +307,27 @@ fn spawn_dockerd(svc: &mut Service) -> Result<(), String> {
         .try_clone()
         .map_err(|e| format!("clone {DOCKER_LOG}: {e}"))?;
     let mut cmd = Command::new(&svc.argv[0]);
-    cmd.args(&svc.argv[1..])
-        .stdin(Stdio::null())
+    cmd.args(&svc.argv[1..]);
+    // Kathará's network plugin bind-mounts `/var/run/docker` from the
+    // guest. The workload socket stays at `/run/k7d/docker/docker.sock`.
+    for sock in plugin_docker_sockets() {
+        cmd.arg("--host").arg(sock);
+    }
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
     for (k, v) in &svc.env {
         cmd.env(k, v);
+    }
+    // A shim-written URL. Re-read on every spawn so a kill/restart
+    // picks up a proxy that arrived after the first start.
+    if let Ok(proxy) = fs::read_to_string("/run/k7d/docker/https-proxy") {
+        let proxy = proxy.trim();
+        if !proxy.is_empty() {
+            cmd.env("HTTP_PROXY", proxy);
+            cmd.env("HTTPS_PROXY", proxy);
+            cmd.env("NO_PROXY", "localhost,127.0.0.1");
+        }
     }
     // SAFETY: runs in the child after fork, before exec; the child is
     // single-threaded. setsid() makes dockerd a session/process-group
@@ -336,7 +382,59 @@ fn reap_group(pid: i32) {
     }
 }
 
+/// The workload runs as the UID `restricted-v2` assigns, which is not
+/// root and is not in a `docker` group. dockerd creates the socket
+/// `0660` root:docker (or root:root when that group is absent), so the
+/// tenant's `docker` client gets EACCES. The socket lives only inside
+/// this guest. `0666` is what makes the annotation usable without a
+/// privileged pod.
+fn publish_docker_socket() {
+    use std::os::unix::fs::PermissionsExt;
+    for path in [
+        DOCKER_SOCK,
+        "/run/docker.sock",
+        "/run/docker/docker.sock",
+        "/var/run/docker.sock",
+        "/var/run/docker/docker.sock",
+    ] {
+        if fs::metadata(path).is_ok() {
+            let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o666));
+        }
+    }
+}
+
+/// Directories a Docker plugin bind-mounts. The minimal guest has a
+/// tmpfs on `/run` and no `/var/run`. `/var/run` becomes a symlink to
+/// `/run` when it is absent, so one socket serves both paths.
+fn plugin_docker_sockets() -> Vec<String> {
+    let _ = fs::create_dir_all("/run/docker");
+    if fs::symlink_metadata("/var/run").is_err() {
+        let _ = fs::create_dir_all("/var");
+        let _ = std::os::unix::fs::symlink("/run", "/var/run");
+    }
+    if fs::symlink_metadata("/var/run/docker").is_err() {
+        let _ = fs::create_dir_all("/var/run/docker");
+    }
+    // The plugin bind-mounts both the directory `/var/run/docker` and the
+    // classic socket file `/var/run/docker.sock`. `/var/run` is `/run`
+    // on this guest, so one listener covers each path.
+    let mut socks = vec![
+        "unix:///run/docker.sock".to_string(),
+        "unix:///run/docker/docker.sock".to_string(),
+    ];
+    let same = fs::canonicalize("/run")
+        .ok()
+        .zip(fs::canonicalize("/var/run").ok())
+        .is_some_and(|(a, b)| a == b);
+    if !same {
+        socks.push("unix:///var/run/docker.sock".to_string());
+        socks.push("unix:///var/run/docker/docker.sock".to_string());
+    }
+    socks
+}
+
 fn docker_ready() -> Result<(), String> {
+    publish_docker_socket();
     let output = Command::new(DOCKER_CLI)
         .args(["info"])
         .env("DOCKER_HOST", format!("unix://{DOCKER_SOCK}"))

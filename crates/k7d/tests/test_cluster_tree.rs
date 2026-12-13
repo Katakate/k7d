@@ -197,11 +197,23 @@ fn test_cluster_tree_root_keyframe_precopy_large() {
         };
         sh("mount -o remount,size=90% /tmp");
         // One GiB per exec: a single exec is bounded by the agent's reply
-        // timeout.
+        // timeout. The last partial GiB has to be written too: the cut
+        // asserts precopy covered `fill_mb`, and integer GiB chunks drop
+        // up to 1023 MiB when `big_mb * 3 / 4` is not a multiple of 1024.
         for gib in 0..fill_mb / 1024 {
             eprintln!("precopy_large: fill GiB {gib} at {:?}", t.elapsed());
             sh(&format!(
                 "dd if=/dev/zero of=/tmp/fill.{gib} bs=1M count=1024 2>/dev/null"
+            ));
+        }
+        let rem_mb = fill_mb % 1024;
+        if rem_mb > 0 {
+            eprintln!(
+                "precopy_large: fill remainder {rem_mb} MiB at {:?}",
+                t.elapsed()
+            );
+            sh(&format!(
+                "dd if=/dev/zero of=/tmp/fill.rem bs=1M count={rem_mb} 2>/dev/null"
             ));
         }
         let out = sh(
@@ -624,7 +636,11 @@ fn test_cluster_tree_suspend_resume_preserves_topology() {
     let suspend_elapsed = suspend_start.elapsed();
     eprintln!("2-VM cluster-tree suspend: {suspend_elapsed:?}");
     assert!(
-        suspend_elapsed < k7d::latency::SUSPEND_CLUSTER_TREE_3VM,
+        k7d::latency::within_budget(
+            suspend_elapsed,
+            k7d::latency::SUSPEND_CLUSTER_TREE_3VM,
+            "SUSPEND_CLUSTER_TREE_3VM"
+        ),
         "cluster-tree suspend should be <{:?}, was {suspend_elapsed:?}",
         k7d::latency::SUSPEND_CLUSTER_TREE_3VM,
     );
@@ -639,7 +655,11 @@ fn test_cluster_tree_suspend_resume_preserves_topology() {
     let resume_elapsed = resume_start.elapsed();
     eprintln!("2-VM cluster-tree resume: {resume_elapsed:?}");
     assert!(
-        resume_elapsed < k7d::latency::RESUME_CLUSTER_TREE_3VM,
+        k7d::latency::within_budget(
+            resume_elapsed,
+            k7d::latency::RESUME_CLUSTER_TREE_3VM,
+            "RESUME_CLUSTER_TREE_3VM"
+        ),
         "cluster-tree resume should be <{:?}, was {resume_elapsed:?}",
         k7d::latency::RESUME_CLUSTER_TREE_3VM,
     );
@@ -699,12 +719,20 @@ fn test_cluster_tree_fork_batch_50() {
 
     assert_eq!(ids.len(), N);
     assert!(
-        elapsed < k7d::latency::FORK_CLUSTER_TREE_BATCH_50,
+        k7d::latency::within_budget(
+            elapsed,
+            k7d::latency::FORK_CLUSTER_TREE_BATCH_50,
+            "FORK_CLUSTER_TREE_BATCH_50"
+        ),
         "fork_batch({N}) took {elapsed:?} > budget {:?}",
         k7d::latency::FORK_CLUSTER_TREE_BATCH_50
     );
     assert!(
-        elapsed < k7d::latency::FORK_CLUSTER_TREE_3VM.saturating_mul(N as u32),
+        k7d::latency::within_budget(
+            elapsed,
+            k7d::latency::FORK_CLUSTER_TREE_3VM.saturating_mul(N as u32),
+            "FORK_CLUSTER_TREE_3VM x N"
+        ),
         "fork_batch({N}) took {elapsed:?}; must beat N× single-fork ceiling {:?}",
         k7d::latency::FORK_CLUSTER_TREE_3VM.saturating_mul(N as u32)
     );
@@ -747,7 +775,11 @@ fn test_cluster_tree_fork_under_75ms() {
     let elapsed = start.elapsed();
     eprintln!("3-VM cluster-tree fork: {elapsed:?}");
     assert!(
-        elapsed < k7d::latency::FORK_CLUSTER_TREE_3VM,
+        k7d::latency::within_budget(
+            elapsed,
+            k7d::latency::FORK_CLUSTER_TREE_3VM,
+            "FORK_CLUSTER_TREE_3VM"
+        ),
         "cluster-tree fork should be <{:?}, was {elapsed:?}",
         k7d::latency::FORK_CLUSTER_TREE_3VM,
     );

@@ -9,6 +9,7 @@ name = "k7-agent"
 path = "src/main.rs"
 
 [dependencies]
+k7d-proto = { path = "../k7d-proto", version = "=0.11.0" }
 serde.workspace = true
 serde_json.workspace = true
 libc.workspace = true

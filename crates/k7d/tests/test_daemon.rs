@@ -264,6 +264,110 @@ fn test_control_socket_mode_and_allowed_uids() {
     drop(denied);
 }
 
+/// uid 65534 must not get a reply other than a refusal from a
+/// daemon-created native guest (bug-candidates #67). The token the
+/// daemon issued must also be gone from `/proc/cmdline` by the time
+/// the agent is serving.
+#[test]
+fn test_nobody_is_refused_by_a_daemon_native_guest() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let guard = spawn_daemon("nobody-vsock");
+    let (vm_id, guest_cid, _) = create_vm(&guard, default_config());
+    let cid = guest_cid.to_string();
+    let script = r#"
+import socket, sys
+s = socket.socket(socket.AF_VSOCK, socket.SOCK_STREAM)
+s.settimeout(5)
+s.connect((int(sys.argv[1]), 1024))
+s.sendall(b'{"type":"ping"}\n')
+sys.stdout.write(s.recv(4096).decode())
+"#;
+
+    let deadline = Instant::now() + Duration::from_secs(90);
+    let mut body;
+    loop {
+        let out = Command::new("setpriv")
+            .args([
+                "--reuid=65534",
+                "--regid=65534",
+                "--clear-groups",
+                "--",
+                "python3",
+                "-c",
+                script,
+                &cid,
+            ])
+            .output()
+            .expect("run setpriv");
+        body = String::from_utf8_lossy(&out.stdout).into_owned();
+        let err = String::from_utf8_lossy(&out.stderr);
+        if body.contains("authentication required") {
+            break;
+        }
+        if body.contains("pong") {
+            panic!("uid 65534 got a pong from cid {guest_cid}: {body}");
+        }
+        assert!(
+            Instant::now() < deadline,
+            "nobody was not refused by cid {guest_cid}: stdout={body} stderr={err}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+
+    let token_path = format!("/run/k7d/agent-tokens/{guest_cid}");
+    let token =
+        std::fs::read_to_string(&token_path).unwrap_or_else(|e| panic!("read {token_path}: {e}"));
+    let token = token.trim();
+    assert!(
+        k7d::api::is_agent_token(token),
+        "daemon did not publish a token for cid {guest_cid}"
+    );
+    let mode = std::fs::metadata(&token_path)
+        .expect("token file metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "token file mode is {mode:o}");
+    let leaked = Command::new("setpriv")
+        .args([
+            "--reuid=65534",
+            "--regid=65534",
+            "--clear-groups",
+            "--",
+            "cat",
+            &token_path,
+        ])
+        .status()
+        .expect("nobody cat");
+    assert!(!leaked.success(), "uid 65534 can read {token_path}");
+
+    let mut agent = AgentClient::connect_vsock(guest_cid, Duration::from_secs(30))
+        .expect("root connects and authenticates");
+    let cmdline = agent
+        .exec(&["cat", "/proc/cmdline"])
+        .expect("cat /proc/cmdline");
+    assert_eq!(cmdline.exit_code, 0, "{cmdline:?}");
+    assert!(
+        !cmdline.stdout.contains(token),
+        "the live token is still in /proc/cmdline"
+    );
+    let shown = cmdline
+        .stdout
+        .split_whitespace()
+        .find_map(|tok| tok.strip_prefix("k7d.agent_token="))
+        .unwrap_or("");
+    assert!(
+        !shown.is_empty() && shown.chars().all(|c| c == 'x'),
+        "cmdline token was not replaced with x: {shown}"
+    );
+
+    assert!(matches!(
+        call(&guard, &Request::StopVm { vm_id }),
+        Response::Ok
+    ));
+    drop(guard);
+}
+
 fn bridge_exists(name: &str) -> bool {
     Command::new("ip")
         .args(["link", "show", name])
@@ -789,8 +893,11 @@ fn test_daemon_fork_vm() {
     let (fork_id, fork_cid, src_cid) = match call(
         &guard,
         &Request::ForkVm {
-            vm_id: src_id.clone(),
+            vm_id: Some(src_id.clone()),
+            snapshot_id: None,
             sandbox_id: None,
+            pod_uid: None,
+            pod_namespace: None,
             pod_netns: None,
             dilation: None,
         },
@@ -912,8 +1019,11 @@ fn test_daemon_fork_networked_vm_keeps_egress() {
     let (fork_id, fork_cid) = match call(
         &guard,
         &Request::ForkVm {
-            vm_id: src_id.clone(),
+            vm_id: Some(src_id.clone()),
+            snapshot_id: None,
             sandbox_id: None,
+            pod_uid: None,
+            pod_namespace: None,
             pod_netns: None,
             dilation: None,
         },
@@ -1004,8 +1114,11 @@ fn test_daemon_fork_networked_vm_keeps_egress() {
     match call(
         &guard,
         &Request::ForkVm {
-            vm_id: lone_id.clone(),
+            vm_id: Some(lone_id.clone()),
+            snapshot_id: None,
             sandbox_id: None,
+            pod_uid: None,
+            pod_namespace: None,
             pod_netns: Some("/var/run/netns/whatever".to_string()),
             dilation: None,
         },
@@ -2063,6 +2176,8 @@ fn test_daemon_reattach_verifies_live_vm() {
     // Inject a stale record: no VM in this daemon ever carried it.
     let ghost = k7d::control::SandboxRecord {
         sandbox_id: "sb-ghost".to_string(),
+        pod_uid: None,
+        pod_namespace: None,
         vm_id: "vm-99999-42".to_string(),
         guest_cid: 4242,
         backend: k7d::guest::Backend::Native,
@@ -2073,6 +2188,7 @@ fn test_daemon_reattach_verifies_live_vm() {
         vm_index: None,
         cluster_id: None,
         pod_netns: None,
+        agent_token: None,
         created_at_unix: 1,
     };
     std::fs::create_dir_all(&guard.sandbox_root).expect("create sandbox root");

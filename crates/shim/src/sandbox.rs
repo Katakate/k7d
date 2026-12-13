@@ -15,8 +15,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use k7d::api::AgentClient;
-use k7d::guest::AgentEndpoint;
 use k7d::volumes::{MountRewriteMap, PodVolumes};
+use k7d_proto::AgentEndpoint;
 
 /// One erofs container-rootfs image attached to the VM as a
 /// read-only virtio-blk device. `key` is the image
@@ -186,7 +186,7 @@ pub struct SandboxState {
     /// earliest moment the container's rootfs erofs image (a
     /// boot-time virtio-blk declaration) is known. `None` once the
     /// VM exists (or for legacy/reattached sandboxes).
-    pub pending_vm: Option<k7d::control::VmConfig>,
+    pub pending_vm: Option<k7d_proto::control::VmConfig>,
     /// Union host→in-VM mount rewrite map: block kubelet volumes
     /// (erofs image / guest tmpfs), etc-files pushed over vsock,
     /// k7d disk images, and any virtiofs-fallback binds.
@@ -224,12 +224,14 @@ pub struct SandboxState {
     pub container_scratch: BTreeMap<String, u64>,
     /// Pod asked for dockerd as an agent service.
     pub docker: bool,
+    /// `k7d.katakate.org/docker-https-proxy`, if the pod set one.
+    pub docker_https_proxy: Option<String>,
     /// VMM engine this pod's VM runs on, from
     /// `k7d.katakate.org/backend`. Kept next to
     /// `pending_vm` because it outlives it: the workload path checks it
     /// long after the config has been submitted, and a Firecracker pod
     /// has no virtiofs to fall back to.
-    pub backend: k7d::guest::Backend,
+    pub backend: k7d_proto::Backend,
     /// How this sandbox's guest agent is reached.
     ///
     /// Returned by the daemon's `create_vm` / `lookup_sandbox` and read
@@ -286,7 +288,8 @@ impl SandboxState {
             etc_pushed: BTreeMap::new(),
             container_scratch: BTreeMap::new(),
             docker: false,
-            backend: k7d::guest::Backend::Native,
+            docker_https_proxy: None,
+            backend: k7d_proto::Backend::Native,
             agent_endpoint: None,
             fork_of: None,
             guest_names: HashMap::new(),

@@ -22,12 +22,20 @@ if [[ ! -f "$DISKS_IMG" ]]; then
   mkfs.xfs -q -m reflink=1 "$DISKS_IMG"
 fi
 
+# `discard`: blocks XFS frees are punched out of the sparse image.
+# Without it the image only grows, a day of tree churn fills the root
+# FS and the kubelet taints the node with disk-pressure.
 if ! grep -qF "$DISKS_IMG" /etc/fstab; then
-  echo "$DISKS_IMG $DISKS_MNT xfs loop,nofail 0 0" >>/etc/fstab
+  echo "$DISKS_IMG $DISKS_MNT xfs loop,nofail,discard 0 0" >>/etc/fstab
+elif ! grep -F "$DISKS_IMG" /etc/fstab | grep -q discard; then
+  sed -i "\|^$DISKS_IMG |s|loop,nofail |loop,nofail,discard |" /etc/fstab
 fi
 
 if ! mountpoint -q "$DISKS_MNT"; then
-  mount "$DISKS_MNT" 2>/dev/null || mount -o loop "$DISKS_IMG" "$DISKS_MNT"
+  mount "$DISKS_MNT" 2>/dev/null || mount -o loop,discard "$DISKS_IMG" "$DISKS_MNT"
+elif ! findmnt -no OPTIONS "$DISKS_MNT" | grep -qw discard; then
+  # XFS ignores `discard` on remount; trim until the next real mount.
+  fstrim "$DISKS_MNT"
 fi
 
 current=$(stat -c%s "$DISKS_IMG")

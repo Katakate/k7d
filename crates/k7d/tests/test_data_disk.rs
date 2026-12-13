@@ -80,6 +80,7 @@ fn test_data_disk_outlives_the_vm_and_is_deleted_explicitly() {
             NodeCmdlineExtra {
                 k3s: None,
                 cni: None,
+                cidrs: None,
             },
             std::slice::from_ref(&data.disk),
         );
@@ -155,6 +156,7 @@ fn test_data_disk_outlives_the_vm_and_is_deleted_explicitly() {
             NodeCmdlineExtra {
                 k3s: None,
                 cni: None,
+                cidrs: None,
             },
             std::slice::from_ref(&same),
         );
@@ -214,6 +216,7 @@ fn test_data_disk_forks_copy_on_write() {
         NodeCmdlineExtra {
             k3s: None,
             cni: None,
+            cidrs: None,
         },
         std::slice::from_ref(&data.disk),
     );
@@ -272,7 +275,7 @@ fn test_data_disk_forks_copy_on_write() {
     // ever became a byte copy, a 1 GiB image would blow this budget long
     // before a functional assertion noticed.
     assert!(
-        fork_latency < FORK_UBUNTU_NODE_1VM,
+        k7d::latency::within_budget(fork_latency, FORK_UBUNTU_NODE_1VM, "FORK_UBUNTU_NODE_1VM"),
         "warm fork of an Ubuntu node with one data disk took {fork_latency:?}, over the \
          {FORK_UBUNTU_NODE_1VM:?} budget"
     );
@@ -466,8 +469,11 @@ fn test_data_disk_exclusive_while_live() {
     assert_eq!(ready.exit_code, 0, "{}", ready.stderr);
 
     match call(&Request::ForkVm {
-        vm_id: vm_id2.clone(),
+        vm_id: Some(vm_id2.clone()),
+        snapshot_id: None,
         sandbox_id: None,
+        pod_uid: None,
+        pod_namespace: None,
         pod_netns: None,
         dilation: None,
     }) {

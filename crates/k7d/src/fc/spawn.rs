@@ -61,8 +61,12 @@ const SOCKET_WAIT: Duration = Duration::from_secs(5);
 pub const JAIL_UMASK: u32 = 0o007;
 
 /// Chroot-relative name of the file the jailer's (and then
-/// Firecracker's) stderr is written to. [`crate::guest::Guest::serial_output`]
-/// dumps this file for a live Firecracker VM.
+/// Firecracker's) stderr **and stdout** are written to. Firecracker
+/// writes the guest's serial console to its stdout, so this is also the
+/// console: without it a guest reboot (`reboot: Restarting system`, then
+/// the process exits) cannot be told from a crash.
+/// [`crate::guest::Guest::serial_output`] dumps this file for a live
+/// Firecracker VM.
 pub const STDERR_FILE: &str = "stderr.log";
 
 /// Host RAM a Firecracker process needs on top of the guest's, for the
@@ -105,6 +109,8 @@ pub struct JailerArgs<'a> {
     /// TAP was placed in, since it opens the TAP by name (the
     /// per-network netns spec).
     pub netns: Option<&'a Path>,
+    /// `--enable-pci` ([`super::FcConfig::pci`]).
+    pub pci: bool,
 }
 
 /// Result of a successful spawn.
@@ -152,6 +158,9 @@ pub fn spawn(args: &JailerArgs<'_>, chroot: &super::stage::Chroot) -> Result<Spa
     let stderr_file = std::fs::File::create(&stderr_path).map_err(|e| FcError::Spawn {
         message: format!("create {}: {e}", stderr_path.display()),
     })?;
+    let stdout_file = stderr_file.try_clone().map_err(|e| FcError::Spawn {
+        message: format!("dup {}: {e}", stderr_path.display()),
+    })?;
 
     let mut cmd = crate::spawner::command(args.jailer);
     cmd.arg("--id")
@@ -176,11 +185,12 @@ pub fn spawn(args: &JailerArgs<'_>, chroot: &super::stage::Chroot) -> Result<Spa
     if let Some(ns) = args.netns {
         cmd.arg("--netns").arg(ns);
     }
-    cmd.arg("--")
-        .arg("--api-sock")
-        .arg(CHROOT_API_SOCKET)
-        .stdin(Stdio::Null)
-        .stdout(Stdio::Null)
+    cmd.arg("--").arg("--api-sock").arg(CHROOT_API_SOCKET);
+    if args.pci {
+        cmd.arg("--enable-pci");
+    }
+    cmd.stdin(Stdio::Null)
+        .stdout(Stdio::Fd(stdout_file.into()))
         // The log file crosses to the jailer as an `SCM_RIGHTS`
         // descriptor and is closed here, so the only process holding it
         // is the one whose stderr it is. Same file, same fd number, one

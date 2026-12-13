@@ -57,13 +57,31 @@ done
 # The shim/daemon is responsible for placing the runc binary on the
 # host virtiofs share before starting containers.
 # Download it here so it's available for the host side.
-RUNC_VERSION="1.2.5"
+RUNC_VERSION="1.6.0"
+# runc.amd64 line of the release's runc.sha256sum.
+RUNC_SHA256="84da88622bbfa6dcccf52262ef52e81847ff5831190be71fdc7db1358bd199a4"
 RUNC_STATIC="${REPO_ROOT}/guest/rootfs/runc.amd64"
-if [[ ! -f "$RUNC_STATIC" ]]; then
+runc_ok=0
+if [[ -f "$RUNC_STATIC" ]]; then
+    got="$(sha256sum "$RUNC_STATIC" | awk '{print $1}')"
+    if [[ "$got" == "$RUNC_SHA256" ]]; then
+        runc_ok=1
+    else
+        echo "==> runc sha256 mismatch (got $got want $RUNC_SHA256); re-fetching" >&2
+        rm -f "$RUNC_STATIC"
+    fi
+fi
+if [[ "$runc_ok" -eq 0 ]]; then
     echo "==> Downloading static runc v${RUNC_VERSION}"
     curl -fsSL "https://github.com/opencontainers/runc/releases/download/v${RUNC_VERSION}/runc.amd64" \
         -o "$RUNC_STATIC"
     chmod +x "$RUNC_STATIC"
+    got="$(sha256sum "$RUNC_STATIC" | awk '{print $1}')"
+    if [[ "$got" != "$RUNC_SHA256" ]]; then
+        echo "runc sha256 mismatch: got $got want $RUNC_SHA256" >&2
+        rm -f "$RUNC_STATIC"
+        exit 1
+    fi
 fi
 
 # Install k7-agent

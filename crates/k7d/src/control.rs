@@ -24,19 +24,17 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use serde::{Deserialize, Serialize};
-
 use crate::cluster_tree::{ClusterPayload, ClusterSnapshotTree};
 use crate::guest::{native_vms_mut, AgentEndpoint, Backend, Guest, GuestError};
 use crate::network::{ClusterNetwork, TapDevice};
 use crate::pool::Pool;
-use crate::tree::{NodeInfo, SnapshotTree, TreeBudget, TreeUsage};
-pub use crate::virtio_mmio::Transport;
+use crate::tree::{SnapshotTree, TreeUsage};
 use crate::vm::Vm;
+pub use k7d_proto::control::*;
+pub use k7d_proto::{NodeInfo, TreeBudget};
 
-/// Default control-socket path when neither `--socket` nor `K7D_SOCKET`
-/// is given.
-pub const DEFAULT_SOCKET: &str = "/run/k7d/k7d.sock";
+mod export_ops;
+mod sandbox_ops;
 
 /// Default on-disk home for daemon-owned snapshot trees (override with
 /// env `K7D_TREE_ROOT`). Each tree gets `{root}/{tree_id}/`.
@@ -53,37 +51,6 @@ pub const DEFAULT_SANDBOX_ROOT: &str = "/var/lib/k7d/sandboxes";
 /// containerd's exec probe gives up at 5 s.
 const FC_RESUME_DIAL: Duration = Duration::from_secs(5);
 
-/// Tree budget applied when a `tree_create*` request omits `budget`.
-/// Documented default, not a silent fallback: sized for a node running
-/// a handful of 256 MiB guests.
-#[must_use]
-pub fn default_tree_budget() -> TreeBudget {
-    TreeBudget {
-        max_live_vms: 8,
-        max_live_ram_bytes: 8 * 1024 * 1024 * 1024,
-        max_disk_bytes: 32 * 1024 * 1024 * 1024,
-        max_chain_depth: 1,
-    }
-}
-
-/// Control-plane (JSON) view of [`TreeUsage`].
-///
-/// Lives here so `tree_model.rs` (the Lean/Aeneas surface) stays
-/// untouched — that type has no serde derives.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TreeUsageInfo {
-    /// Σ of `vm_count` over all Live nodes.
-    pub live_vm_count: usize,
-    /// Estimated non-reclaimable RAM used by live VMs, in bytes.
-    pub live_ram_bytes: u64,
-    /// On-disk `memory.bin` + `delta.pack` footprint, in bytes.
-    pub disk_bytes: u64,
-    /// Live + suspended + evicted node count.
-    pub total_nodes: usize,
-    /// Count of tree nodes currently in `Live` state.
-    pub live_node_count: usize,
-}
-
 impl From<TreeUsage> for TreeUsageInfo {
     fn from(u: TreeUsage) -> Self {
         Self {
@@ -96,88 +63,11 @@ impl From<TreeUsage> for TreeUsageInfo {
     }
 }
 
-/// One mutation pushed on a `tree_watch` connection after the initial
-/// snapshot. Notes/traces stay out of `tree.json` — this is
-/// machine-first (op + `node_id` + optional `latency_ns`).
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TreeEvent {
-    /// Tree that changed.
-    pub tree_id: String,
-    /// `fork` / `protect` / `unprotect` / `suspend` / `resume` /
-    /// `prune` / `evict` / `drop`.
-    pub op: String,
-    /// Node the op targeted or produced (`None` for tree-wide ops).
-    #[serde(default)]
-    pub node_id: Option<String>,
-    /// Wall time of a fork/rollback/batch, when the op measured one.
-    #[serde(default)]
-    pub latency_ns: Option<u64>,
-    /// Firecracker cluster-fork pause skew (`max − min` pause Instant),
-    /// when the op measured one. Absent on native lockstep forks.
-    #[serde(default)]
-    pub pause_skew_ns: Option<u64>,
-}
-
-/// Current state of one tree, sent as the `tree_watch` snapshot.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct TreeWatchSnapshot {
-    /// Tree identifier.
-    pub tree_id: String,
-    /// `"vm"` or `"cluster"`.
-    pub kind: String,
-    /// Every node's metadata (same as `tree_nodes`).
-    pub nodes: Vec<NodeInfo>,
-    /// Current resource usage.
-    pub usage: TreeUsageInfo,
-    /// Resource budget.
-    pub budget: TreeBudget,
-    /// Live vsock CIDs keyed by node id. Empty vec = no live payload.
-    /// Not persisted in `tree.json`.
-    #[serde(default)]
-    pub live_guest_cids: HashMap<String, Vec<u64>>,
-    /// Last Firecracker cluster-fork pause skew on this tree, if any.
-    #[serde(default)]
-    pub pause_skew_ns: Option<u64>,
-}
-
 /// One subscriber on the control-socket `tree_watch` stream.
 struct WatchSub {
     /// `None` = every tree.
     tree_id: Option<String>,
     tx: std::sync::mpsc::Sender<TreeEvent>,
-}
-
-/// A virtiofs share to plumb into the VM.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ShareConfig {
-    /// Host directory to export.
-    pub host_dir: String,
-    /// Mount point inside the guest.
-    pub guest_mount: String,
-    /// Whether the guest mounts it read-only.
-    #[serde(default)]
-    pub readonly: bool,
-}
-
-/// A raw virtio-blk disk image to attach to the VM.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct BlockDeviceConfig {
-    /// Host path of the raw image file (size must be a multiple of 512).
-    pub host_path: String,
-    /// Attach read-only (`VIRTIO_BLK_F_RO`); guest writes are rejected.
-    #[serde(default)]
-    pub readonly: bool,
-    /// Mount the device inside the guest at this absolute path before
-    /// containers start (`k7d.blk=`). A caller declares
-    /// "this device is the container rootfs" by mounting an erofs image
-    /// here and pointing the container bundle's `root.path` at it — the
-    /// agent assembles overlay(erofs RO, tmpfs upper) for runc. Requires
-    /// `fstype`; both set or both absent, validated loudly.
-    #[serde(default)]
-    pub guest_mount: Option<String>,
-    /// Filesystem type for `guest_mount` (e.g. `erofs`, `ext4`).
-    #[serde(default)]
-    pub fstype: Option<String>,
 }
 
 /// Apply `blocks` to a [`crate::vm::VmBuilder`], validating the
@@ -228,244 +118,6 @@ fn register_with_broker(vm_id: &str, config: &VmConfig) -> Result<(), String> {
         .map_err(|e| format!("host path validation for {vm_id}: {e}"))
 }
 
-/// Network parameters for a VM.
-///
-/// When present, the daemon creates (or joins) the shared cluster
-/// bridge `k7-br-{cluster_id}`, allocates a TAP on it, and — when
-/// `pod_netns` is given — moves the TAP into the CNI pod netns with
-/// the bridge + NAT plumbing. Bridges are refcounted across
-/// VMs so the first pod deleted in a cluster no longer tears the
-/// shared bridge down under its peers.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct NetConfig {
-    /// Cluster identity — names the shared bridge. Single-VM pods pass
-    /// their sandbox ID here (bridge lives and dies with the pod).
-    pub cluster_id: String,
-    /// Reuse a specific `vm_index` (fork pods keep the source VM's
-    /// IP/MAC). `None` allocates the next free index.
-    #[serde(default)]
-    pub vm_index: Option<u32>,
-    /// CNI-assigned pod netns path to attach the TAP into.
-    /// The daemon reads the pod IP from `eth0` inside the netns.
-    /// When set, a failed attach fails `create_vm` (the VM and
-    /// bridge slot are torn down). Omit the field (`None`) when
-    /// there is no CNI — host-bridge networking is then correct
-    /// and `pod_netns_attached` is `false`.
-    #[serde(default)]
-    pub pod_netns: Option<String>,
-}
-
-/// VM creation parameters supplied by a control-plane client.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VmConfig {
-    /// Guest kernel path. Falls back to env `K7D_KERNEL`.
-    #[serde(default)]
-    pub kernel: Option<String>,
-    /// Initramfs path. Falls back to env `K7D_INITRD` only when the
-    /// caller did not set a `root=` disk boot (see
-    /// [`crate::config::resolve_vm_guest`]). Empty/omitted on an Ubuntu
-    /// node (`block_devices` + cmdline `root=`) is *no* initrd — never
-    /// the `RuntimeClass` busybox pair (CHALLENGES #72).
-    #[serde(default)]
-    pub initrd: Option<String>,
-    /// Replacement kernel command line. `None` keeps the builder's
-    /// busybox/`rdinit=/init` default. A guest with a different init
-    /// contract (Ubuntu `root=/dev/vda`, `k7d.k3s=`) must set this;
-    /// there is no merge.
-    #[serde(default)]
-    pub cmdline: Option<String>,
-    /// Guest RAM in MiB.
-    #[serde(default = "default_memory_mb")]
-    pub memory_mb: u64,
-    /// Guest vCPU count (derived from the pod's CPU limit;
-    /// Honored by the VMM — the guest boots with this many
-    /// CPUs, discovered via an MP table when > 1). The host-side CFS
-    /// quota below still enforces the pod's CPU limit across all vCPU
-    /// threads. Multi-vCPU VMs snapshot/fork/checkpoint like
-    /// single-vCPU ones, and are pool-served when the pool's prefill
-    /// config carries the same vCPU count.
-    #[serde(default = "default_vcpus")]
-    pub vcpus: u32,
-    /// Host CFS quota in µs per period, applied to the
-    /// VM's vCPU threads via a dedicated threaded cgroup under the
-    /// daemon's own cgroup. `None` = uncapped. Requires `cpu_period`.
-    #[serde(default)]
-    pub cpu_quota: Option<u64>,
-    /// CFS period in µs for `cpu_quota`.
-    #[serde(default)]
-    pub cpu_period: Option<u64>,
-    /// Whether to attach a vhost-vsock device (needed for the agent).
-    #[serde(default = "default_true")]
-    pub vsock: bool,
-    /// virtiofs shares; the first is the primary (`k7fs`).
-    #[serde(default)]
-    pub virtiofs: Vec<ShareConfig>,
-    /// virtio-blk disk images, in device order (`/dev/vda`, `/dev/vdb`, …).
-    #[serde(default)]
-    pub block_devices: Vec<BlockDeviceConfig>,
-    /// Absolute guest tmpfs directories the agent creates at boot
-    /// (`k7d.mkdir=`) — emptyDir volume backing.
-    #[serde(default)]
-    pub guest_dirs: Vec<String>,
-    /// Capacity in bytes of this sandbox's writable scratch
-    /// disk. The daemon provisions a sparse ext4 image on the reflink
-    /// loopback XFS, attaches it as the LAST read-write virtio-blk
-    /// device, and the guest agent puts every container's overlay
-    /// `upper`/`work` on it — so container writes land on the host
-    /// instead of guest RAM.
-    ///
-    /// `None` means "no scratch disk": the guest agent falls back to a
-    /// small, explicitly bounded tmpfs and says so loudly. Callers that
-    /// run containers (the shim always does) should set this; the
-    /// default lives in the shim (`k7d.katakate.org/scratch-size`) and
-    /// is deliberately independent of `memory_mb`.
-    #[serde(default)]
-    pub scratch_size_bytes: Option<u64>,
-    /// Containers that get their **own** writable image
-    /// instead of a directory on the shared sandbox scratch, so that a
-    /// container which fills its writable layer cannot starve its
-    /// siblings. Empty (the default) reproduces exactly.
-    ///
-    /// Each entry costs one more virtio-blk device out of the guest's
-    /// MMIO budget, which is why it is opt-in per container rather than
-    /// the default for all of them.
-    #[serde(default)]
-    pub container_scratch: Vec<ContainerScratchConfig>,
-    /// **Named persistent** disks to attach, in declaration order after
-    /// `block_devices`. Unlike `scratch_size_bytes`
-    /// these outlive the VM: `stop_vm` leaves the image on the reflink
-    /// XFS, and only an explicit `delete_data_disk` (or the age-gated
-    /// sweep of a vanished test run) removes it. Empty (the default)
-    /// reproduces today's all-ephemeral behaviour exactly.
-    ///
-    /// An `id` is exclusive while a VM holding it is live: a second
-    /// `create_vm` with the same id fails until `stop_vm`. Warm forks
-    /// are unaffected — they reflink the image into the child and never
-    /// share the parent's file.
-    ///
-    /// Each entry costs one virtio-blk device out of the guest's MMIO
-    /// budget, like a per-container scratch disk.
-    #[serde(default)]
-    pub data_disks: Vec<DataDiskConfig>,
-    /// When `Some`, attach a per-VM Docker graph scratch disk
-    /// as the last read-write virtio-blk device, mounted at
-    /// [`crate::disks::DOCKER_GRAPH_GUEST_MOUNT`], and put `k7d.docker=1`
-    /// on the kernel cmdline so the agent supervises dockerd. `None`
-    /// (the default) is today's behaviour.
-    #[serde(default)]
-    pub docker: Option<DockerConfig>,
-    /// Optional caller-supplied sandbox identity, echoed in
-    /// `list_vms` so a shim can find its VM after a restart.
-    #[serde(default)]
-    pub sandbox_id: Option<String>,
-    /// Optional network attachment (bridge + TAP + pod netns).
-    #[serde(default)]
-    pub network: Option<NetConfig>,
-    /// Continuous time dilation: guest time runs this
-    /// many times faster than wall time, for the whole life of the VM.
-    /// Absent or 1 is stock. Every member of a cluster is created from
-    /// one `VmConfig`, so a cluster is dilated in lockstep by
-    /// construction — the same invariant `WarpClock` keeps for offsets.
-    ///
-    /// A host without the carried KVM patch fails VM creation instead
-    /// of running the guest at 1x.
-    #[serde(default)]
-    pub dilation: Option<u32>,
-    /// VMM engine. Omitted / `"native"` is the in-process KVM VMM;
-    /// `"firecracker"` is stock Firecracker under the stock jailer.
-    /// A Firecracker VM has no network, no disks
-    /// and no virtiofs — those fields are rejected rather than ignored.
-    #[serde(default)]
-    pub backend: Backend,
-    /// Which bus the guest's virtio devices sit on. Omitted / `"mmio"`
-    /// is virtio-mmio, what every k7d guest so far boots. `"pci"` puts
-    /// them behind a legacy PCI bus for kernels built without
-    /// `CONFIG_VIRTIO_MMIO` (RHCOS); the caller's `cmdline` must then
-    /// drop `pci=off` and keep `noapic`. Native backend only.
-    #[serde(default)]
-    pub transport: Transport,
-}
-
-/// One **named persistent** data disk.
-///
-/// `id` is the identity that outlives the VM: the image is
-/// `<disks>/data/<id>.img` on the reflink XFS, created sparse and
-/// `mkfs.ext4`'d on first use and reused as-is on every later attach.
-/// Attaching an `id` whose image exists never reformats it, and a
-/// `size_bytes` that disagrees with the existing image is an error rather
-/// than a silent resize.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DataDiskConfig {
-    /// Persistent identity; also the image's filename component.
-    pub id: String,
-    /// Capacity in bytes. Must match an existing image exactly.
-    pub size_bytes: u64,
-    /// Absolute guest path the agent mounts it at (ext4), before
-    /// containers start.
-    pub guest_mount: String,
-}
-
-/// Per-VM Docker graph disk. Ephemeral scratch, reflinked
-/// on fork, deleted with the VM — never a named [`DataDiskConfig`].
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct DockerConfig {
-    /// Capacity in bytes of the ext4 graph image.
-    pub graph_size_bytes: u64,
-}
-
-/// One container's own writable capacity.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct ContainerScratchConfig {
-    /// Kubernetes container name. The agent matches it against the
-    /// bundle's `io.kubernetes.cri.container-name` annotation — the
-    /// guest runc name is the containerd container id, which does not
-    /// exist yet when this device is declared at sandbox create.
-    pub name: String,
-    /// Capacity in bytes of that container's ext4 image.
-    pub size_bytes: u64,
-}
-
-/// Manual `Default` matching the serde field defaults — a derived one
-/// would give `memory_mb: 0` / `vcpus: 0`, which are never valid.
-impl Default for VmConfig {
-    fn default() -> Self {
-        Self {
-            kernel: None,
-            initrd: None,
-            cmdline: None,
-            memory_mb: default_memory_mb(),
-            vcpus: default_vcpus(),
-            cpu_quota: None,
-            cpu_period: None,
-            vsock: default_true(),
-            virtiofs: Vec::new(),
-            block_devices: Vec::new(),
-            guest_dirs: Vec::new(),
-            scratch_size_bytes: None,
-            container_scratch: Vec::new(),
-            data_disks: Vec::new(),
-            docker: None,
-            sandbox_id: None,
-            network: None,
-            dilation: None,
-            backend: Backend::default(),
-            transport: Transport::default(),
-        }
-    }
-}
-
-fn default_memory_mb() -> u64 {
-    256
-}
-
-fn default_vcpus() -> u32 {
-    1
-}
-
-fn default_dilation_one() -> u32 {
-    1
-}
-
 /// `0` is never a factor. `None` inherits the source.
 fn validate_fork_dilation(dilation: Option<u32>) -> Result<Option<u32>, String> {
     match dilation {
@@ -475,1173 +127,6 @@ fn validate_fork_dilation(dilation: Option<u32>) -> Result<Option<u32>, String> 
         ),
         other => Ok(other),
     }
-}
-
-fn default_true() -> bool {
-    true
-}
-
-/// On-disk reattach record for one sandbox-carrying VM.
-/// Written atomically to
-/// `{sandbox_root}/{sandbox_id}.json` on `create_vm`, removed on
-/// `stop_vm` / daemon shutdown. A freshly respawned shim resolves its
-/// sandbox back to the still-running VM through `reattach_sandbox`.
-/// Also persists the create-time vCPU count (and CFS cap)
-/// so crash-recovery / reattach paths never silently assume 1 vCPU.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SandboxRecord {
-    /// CRI sandbox identity (the record's key).
-    pub sandbox_id: String,
-    /// Daemon-side VM identifier.
-    pub vm_id: String,
-    /// Guest vsock CID clients dial the agent on.
-    pub guest_cid: u64,
-    /// Guest vCPU count at create time. Defaults to 1 for
-    /// records written before this field existed.
-    #[serde(default = "default_vcpus")]
-    pub vcpus: u32,
-    /// Host CFS quota in µs per period, when the pod was CPU-capped.
-    #[serde(default)]
-    pub cpu_quota: Option<u64>,
-    /// CFS period in µs for `cpu_quota`.
-    #[serde(default)]
-    pub cpu_period: Option<u64>,
-    /// `vm_index` on the cluster bridge, when networked.
-    #[serde(default)]
-    pub vm_index: Option<u32>,
-    /// Cluster bridge identity, when networked.
-    #[serde(default)]
-    pub cluster_id: Option<String>,
-    /// CNI pod netns the TAP was attached into, when it was.
-    #[serde(default)]
-    pub pod_netns: Option<String>,
-    /// How to reach the guest agent. A Firecracker sandbox is not
-    /// reachable through `guest_cid` at all, so a shim that reattaches
-    /// to one has to read this. Absent in records written before
-    /// the Firecracker backend; those are native by definition.
-    #[serde(default)]
-    pub agent_endpoint: Option<AgentEndpoint>,
-    /// VMM engine this sandbox's VM runs on.
-    #[serde(default)]
-    pub backend: Backend,
-    /// Unix timestamp of the `create_vm` that wrote this record.
-    pub created_at_unix: u64,
-}
-
-/// A control-plane request.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum Request {
-    /// Liveness check.
-    Ping,
-    /// Create and boot a VM.
-    CreateVm {
-        /// VM parameters.
-        config: VmConfig,
-    },
-    /// Query a VM's state.
-    VmStatus {
-        /// VM identifier from `create_vm`.
-        vm_id: String,
-    },
-    /// Read a VM's accumulated serial console output. Debugging aid:
-    /// guest kernel messages (OOM kills, panics, fd/thread exhaustion)
-    /// and the agent's stderr all land on the console, which the
-    /// daemon buffers in memory — this is the only way to see inside
-    /// a guest whose vsock agent has stopped answering.
-    DumpSerial {
-        /// VM identifier from `create_vm` (daemon-registry VMs).
-        #[serde(default)]
-        vm_id: Option<String>,
-        /// Guest vsock CID — also finds live VMs inside snapshot
-        /// trees (adopted / forked cluster members carry no `vm_id`).
-        #[serde(default)]
-        guest_cid: Option<u64>,
-    },
-    /// List all VMs the daemon owns.
-    ListVms,
-    /// Shut down and forget a VM.
-    StopVm {
-        /// VM identifier from `create_vm`.
-        vm_id: String,
-    },
-    /// Delete a **named persistent** data disk's image.
-    ///
-    /// The only way a data disk's data goes away: `stop_vm` deliberately
-    /// retains it. Fails loudly when the image does not exist, or when
-    /// a live VM still has it attached — unlinking a disk out from under
-    /// a running guest is CHALLENGES #63's bug with a new name.
-    DeleteDataDisk {
-        /// Persistent identity given in `VmConfig.data_disks`.
-        id: String,
-    },
-    /// Repoint a running VM's block device at another host file
-    /// for the image-slot late fill.
-    ///
-    /// Firecracker only, and deliberately so. On the native backend the
-    /// shim fills the slot's backing file in place, through the very
-    /// inode the daemon's block backend opened at boot; there is no
-    /// daemon call because there is nothing for the daemon to do. An
-    /// out-of-process VMM has its own fd table, so the equivalent is
-    /// asking it to re-open a path (`PATCH /drives`). Sending this to a
-    /// native VM is an error, not a no-op — a shim that got the backend
-    /// wrong must find out here and not from a guest mounting an empty
-    /// device.
-    UpdateDrive {
-        /// VM identifier from `create_vm`.
-        vm_id: String,
-        /// Position of the device in `VmConfig.block_devices`, i.e. the
-        /// `i` in the guest's `/dev/vd{a+i}`.
-        device_index: usize,
-        /// Host path of the file to serve the device from.
-        host_path: String,
-    },
-    /// Resolve a sandbox to its live VM.
-    LookupSandbox {
-        /// CRI sandbox identity given to `create_vm`.
-        sandbox_id: String,
-    },
-    /// Like `lookup_sandbox`, but additionally verifies the guest
-    /// agent still answers over vsock before handing the VM back to a
-    /// respawned shim. A dead/unresponsive VM is torn down and its
-    /// record removed; a stale on-disk record (VM died with a previous
-    /// daemon) is garbage-collected. Both cases return `error`.
-    ReattachSandbox {
-        /// CRI sandbox identity given to `create_vm`.
-        sandbox_id: String,
-    },
-    /// Warm-fork a daemon-owned VM into a new daemon-owned VM.
-    /// The first fork of a VM prepares it as a fork
-    /// source — a share-less source is swapped for a restored copy on
-    /// the **same vsock CID** (the pod's shim caches
-    /// the CID), echoed back as `source_guest_cid`. Live agent
-    /// connections to the source still die (fresh vsock backend);
-    /// clients redial the same CID.
-    ForkVm {
-        /// Source VM identifier from `create_vm`.
-        vm_id: String,
-        /// CRI sandbox identity of the FORK pod, when the
-        /// fork backs a kubectl pod (`fork-source-*` annotations).
-        /// The fork is then registered + persisted like a
-        /// `create_vm`-born sandbox VM, so `lookup_sandbox` /
-        /// `reattach_sandbox` (and `k7 pause` on the fork) work.
-        #[serde(default)]
-        sandbox_id: Option<String>,
-        /// CNI netns of the FORK pod. A networked source's fork gets
-        /// its own bridge at the source's `vm_index` (the guest kept
-        /// that IP/MAC in memory); with this set, the fork's TAP is
-        /// attached into this netns with pod NAT, so the fork pod's
-        /// `NetworkPolicy` governs its traffic. A pod-backed fork
-        /// (`sandbox_id` set) of a pod-attached source must name it.
-        #[serde(default)]
-        pod_netns: Option<String>,
-        /// Child dilation factor. `None` inherits the
-        /// source's. `0` is a loud error.
-        #[serde(default)]
-        dilation: Option<u32>,
-    },
-    /// Pause a VM (`k7 pause` for the k7d backend):
-    /// vCPU threads are stopped and joined and device workers parked;
-    /// guest memory, devices, and the vsock CID are all retained.
-    /// Idempotent — pausing an already-paused VM is `Ok`.
-    PauseVm {
-        /// VM identifier from `create_vm`.
-        vm_id: String,
-    },
-    /// Resume a paused VM: the vCPU run loop restarts on the same
-    /// guest memory and vsock CID. A CFS-capped VM's fresh vCPU
-    /// threads are re-attached to its CPU cgroup (same invariant as
-    /// the fork-source prepare swap). Idempotent.
-    ResumeVm {
-        /// VM identifier from `create_vm`.
-        vm_id: String,
-    },
-    /// Advance the guest-visible clock of every VM on one cluster
-    /// bridge by the same delta, so the guests' backoffs,
-    /// probe periods and lease TTLs behave as if `delta_ms` had passed.
-    ///
-    /// The whole cluster is paused for the write and resumed after it:
-    /// a uniform jump is what etcd heartbeats, lease TTLs and TLS skew
-    /// checks tolerate, a skewed one is not. Forward-only — the field is
-    /// unsigned and `0` is a loud error, never a no-op.
-    ///
-    /// Caller contract: no guest action may be in flight. An agent
-    /// `exec` running across the warp sees its guest's clock jump
-    /// mid-syscall; the caller (gym, test) gates warps on quiescence.
-    WarpClock {
-        /// Cluster bridge identity given to `create_vm` as
-        /// [`NetConfig::cluster_id`]. Every live VM on it is warped.
-        cluster_id: String,
-        /// Forward jump in milliseconds. Must be > 0.
-        delta_ms: u64,
-    },
-    /// Change the continuous dilation factor of every VM on one cluster
-    /// bridge, so a cluster that is running out of CPU
-    /// can be slowed back down without being restarted.
-    ///
-    /// The whole cluster is paused for the write and resumed after it,
-    /// and every member gets the *same* factor: an offset skew is
-    /// bounded, a rate skew is not. The kernel refuses the change while
-    /// any vCPU is runnable, which is why the pause is not optional.
-    ///
-    /// Lowering the factor is not a rewind — the guests keep every
-    /// nanosecond they have already been given (CHALLENGES #191); they
-    /// only stop accumulating them so fast. Raising is the same write
-    /// in the other direction, not a rewind either. `DilationPolicy`
-    /// never asks for a raise; `TrackingPolicy` does. The op itself
-    /// does not pick.
-    SetDilation {
-        /// Cluster bridge identity given to `create_vm` as
-        /// [`NetConfig::cluster_id`], or a `ClusterSnapshotTree` node
-        /// (`{tree_id}-{node_id}`, or `tree_id` for its root —
-        /// CHALLENGES #193). Every live VM on it changes rate.
-        cluster_id: String,
-        /// Guest nanoseconds per wall nanosecond, 1..=64. 1 is stock.
-        /// Needs the carried patch in `utils/kvm-dilation` above 1.
-        factor: u32,
-    },
-    /// Start, switch or stop the auto-warp policy loop on one cluster:
-    /// instead of being told "+90 s", the daemon
-    /// watches the cluster and deletes its idle wall time itself.
-    ///
-    /// Idempotent in the sense that matters: setting a mode replaces
-    /// whatever loop was running, and `off` stops it. The reply always
-    /// carries the counters, so `AutoWarp { mode: off }` is also how a
-    /// caller collects a finished run's accounting.
-    AutoWarp {
-        /// Cluster bridge identity given to `create_vm` as
-        /// [`NetConfig::cluster_id`]. Every live VM on it takes part.
-        cluster_id: String,
-        /// `off`, `jump` or `micro`.
-        mode: crate::autowarp::AutoWarpMode,
-    },
-    /// Read one cluster's auto-warp counters without changing its mode.
-    AutoWarpStatus {
-        /// Cluster to report on.
-        cluster_id: String,
-    },
-    /// Take or release the auto-warp hold on a cluster — the explicit
-    /// form of the fifth safety check.
-    ///
-    /// Daemon ops need no hold: they all run under the VM registry
-    /// lock, which the policy loop takes for the whole of each cycle,
-    /// so no op can be in flight inside one. A caller driving a member
-    /// from *outside* the daemon — a gym `exec` straight over vsock —
-    /// is invisible to that lock and must say so, or its guest sees the
-    /// clock jump mid-syscall.
-    AutoWarpHold {
-        /// Cluster to hold.
-        cluster_id: String,
-        /// Who is holding, so a leaked hold names its owner. Releasing
-        /// a hold nobody took is an error, not a silent no-op.
-        holder: String,
-        /// `true` to take, `false` to release.
-        hold: bool,
-    },
-    /// Root a single-VM snapshot tree at a freshly booted VM.
-    TreeCreate {
-        /// Root VM parameters. `network` must be `None` — daemon-managed
-        /// bridges are per-pod; networked trees are cluster trees.
-        config: VmConfig,
-        /// Resource budget; [`default_tree_budget`] when omitted.
-        #[serde(default)]
-        budget: Option<TreeBudget>,
-        /// Caller-supplied tree identity; generated when omitted.
-        #[serde(default)]
-        tree_id: Option<String>,
-        /// Adaptive dilation loop for the root node.
-        /// Omitted or `fixed` leaves the create-time factor alone.
-        /// `down` and `track` sample `KVM_GET_MP_STATE` and call the
-        /// live `SetDilation` path. Forks inherit it unless they set
-        /// their own.
-        #[serde(default)]
-        dilation_policy: Option<crate::dilation::DilationPolicyMode>,
-        /// Window, thresholds, cadence, and ladder. Omitted is today's
-        /// constants. Forks inherit the source node's knobs unless they
-        /// set their own. A fork that sets `cadence_ms` is refused.
-        /// `fixed` validates this and still starts no thread.
-        #[serde(default)]
-        dilation_config: Option<crate::dilation::DilationPolicyConfig>,
-    },
-    /// Root a cluster snapshot tree: `vm_count` members on a
-    /// tree-owned bridge, forked/suspended/resumed as one unit.
-    TreeCreateCluster {
-        /// Number of member VMs (≥ 1).
-        vm_count: u32,
-        /// Per-member VM parameters. `network` must be `None` — the
-        /// tree creates and owns its own `ClusterNetwork`.
-        config: VmConfig,
-        /// Resource budget; [`default_tree_budget`] when omitted.
-        #[serde(default)]
-        budget: Option<TreeBudget>,
-        /// Caller-supplied tree identity; generated when omitted.
-        #[serde(default)]
-        tree_id: Option<String>,
-        /// Egress posture for the tree's bridges.
-        /// Omitted = `Open` (the product default); forks inherit it.
-        /// RoCEv2/Soft-RoCE note: RDMA leaving the tree is UDP/4791 —
-        /// a `whitelist` policy that needs it must name port 4791.
-        #[serde(default)]
-        egress: Option<crate::netjail::EgressPolicy>,
-        /// Adaptive dilation loop for the root. See
-        /// [`Request::TreeCreate::dilation_policy`].
-        #[serde(default)]
-        dilation_policy: Option<crate::dilation::DilationPolicyMode>,
-        /// See [`Request::TreeCreate::dilation_config`].
-        #[serde(default)]
-        dilation_config: Option<crate::dilation::DilationPolicyConfig>,
-        /// Opt in to Kernel Samepage Merging on this tree's guest RAM.
-        ///
-        /// Off by default. Forks inherit it. When set, the process that
-        /// owns the mappings (the VM broker under privilege separation,
-        /// otherwise the daemon) calls `madvise(MADV_MERGEABLE)` on each
-        /// `MAP_PRIVATE` keyframe mapping after the guest is running.
-        /// `PR_SET_MEMORY_MERGE` is not used: it is process-wide.
-        ///
-        /// **Same-tenant hosts only.** KSM merges identical pages across
-        /// every mergeable mapping on the host, including other trees
-        /// that also opted in, and that is a cross-VM timing side
-        /// channel. k7d never writes `/sys/kernel/mm/ksm`; an operator
-        /// starts `ksmd`. The flag is sticky for the life of a mapping
-        /// (`MADV_UNMERGEABLE` unmerges eagerly and can OOM).
-        #[serde(default)]
-        ksm: bool,
-    },
-    /// Adopt live daemon-owned sandbox VMs + their shared
-    /// [`ClusterNetwork`] as a [`ClusterSnapshotTree`] root.
-    /// The VMs must already share one cluster bridge (same
-    /// `cluster_id`, distinct `vm_index`s covering `0..N-1`). On
-    /// success they leave the sandbox VM registry and become
-    /// tree-owned; `ClusterSnapshotTree::new_cluster` then
-    /// `prepare_fork_source_in`s every member. For share-less VMs that
-    /// swap replaces the member's vsock CID; virtiofs-backed VMs keep
-    /// running in place (CID unchanged — see
-    /// `Vm::prepare_fork_source_in`). Either way the response's
-    /// `TreeCreated.guest_cids` carries the current CIDs.
-    /// Fails loud on any half-wired state — missing VM, mixed
-    /// bridges, non-contiguous indices, bridge refcount mismatch,
-    /// already tree-owned. Validation failures put the VMs back in
-    /// the registry untouched; a failure *after* extraction (snapshot
-    /// or agent verification) tears the VMs and bridge down — no
-    /// half-adopted state survives.
-    TreeAdoptCluster {
-        /// Daemon VM identifiers to adopt, in any order (sorted by
-        /// `vm_index` internally).
-        vm_ids: Vec<String>,
-        /// Resource budget; [`default_tree_budget`] when omitted.
-        #[serde(default)]
-        budget: Option<TreeBudget>,
-        /// Caller-supplied tree identity; generated when omitted.
-        #[serde(default)]
-        tree_id: Option<String>,
-        /// Egress posture applied to the adopted bridge.
-        /// Omitted keeps the bridge's current posture (sandbox bridges
-        /// are born `Open`); forks inherit whatever is set here.
-        #[serde(default)]
-        egress: Option<crate::netjail::EgressPolicy>,
-        /// Adaptive dilation loop for the adopted root. See
-        /// [`Request::TreeCreate::dilation_policy`].
-        #[serde(default)]
-        dilation_policy: Option<crate::dilation::DilationPolicyMode>,
-        /// See [`Request::TreeCreate::dilation_config`].
-        #[serde(default)]
-        dilation_config: Option<crate::dilation::DilationPolicyConfig>,
-        /// Same opt-in as [`Request::TreeCreateCluster::ksm`]. Off when
-        /// omitted. Inherited by forks. Same-tenant hosts only; k7d
-        /// never writes `/sys/kernel/mm/ksm`.
-        #[serde(default)]
-        ksm: bool,
-    },
-    /// Fork a new branch from a live or suspended tree node.
-    TreeFork {
-        /// Tree identifier from `tree_create*`.
-        tree_id: String,
-        /// Node to fork from.
-        source_id: String,
-        /// Human label for the new branch (also seeds its node id).
-        label: String,
-        /// Child dilation factor. `None` inherits the
-        /// source's. A cluster applies one factor to every
-        /// member. `0` is a loud error.
-        #[serde(default)]
-        dilation: Option<u32>,
-        /// Child dilation loop. `None` inherits the source node's
-        /// mode (a tree created without one inherits `fixed`).
-        #[serde(default)]
-        dilation_policy: Option<crate::dilation::DilationPolicyMode>,
-        /// Child knobs. `None` inherits the source node's. A set
-        /// `cadence_ms` is an error. See [`Request::TreeCreate::dilation_config`].
-        #[serde(default)]
-        dilation_config: Option<crate::dilation::DilationPolicyConfig>,
-    },
-    /// Fork N branches from the same source in one call.
-    /// Single-VM trees share one dirty-bitmap capture; cluster trees
-    /// run sequential warm forks (each gets its own bridge).
-    TreeForkBatch {
-        /// Tree identifier.
-        tree_id: String,
-        /// Node to fork from.
-        source_id: String,
-        /// One human label per new branch (also seeds each node id).
-        /// Empty is a loud error — never a silent no-op.
-        labels: Vec<String>,
-        /// One child factor for every branch in the batch.
-        /// `None` inherits the source's.
-        #[serde(default)]
-        dilation: Option<u32>,
-        /// One dilation loop mode for every branch in the batch.
-        /// `None` inherits the source node's. See [`Request::TreeFork`].
-        #[serde(default)]
-        dilation_policy: Option<crate::dilation::DilationPolicyMode>,
-        /// One knob set for every branch. `None` inherits. A set
-        /// `cadence_ms` refuses the batch before any branch boots.
-        #[serde(default)]
-        dilation_config: Option<crate::dilation::DilationPolicyConfig>,
-    },
-    /// Snapshot a live tree node so it can be a warm-fork source.
-    ///
-    /// Root nodes are prepared at `tree_create*`. Children from
-    /// `tree_fork*` are not. `tree_fork` / `tree_fork_batch` will call
-    /// this on demand; the explicit op exists so a controller can show
-    /// the checkpoint as its own (slow) step. Idempotent unless
-    /// `refresh` is set.
-    TreePrepareForkSource {
-        /// Tree identifier.
-        tree_id: String,
-        /// Live (or suspended — resumed first) node to checkpoint.
-        node_id: String,
-        /// Re-keyframe a node that already has one. The new files are a
-        /// new generation; live children keep the previous path. The
-        /// write is incremental against the node's own keyframe.
-        #[serde(default)]
-        refresh: bool,
-    },
-    /// Non-destructive rollback: create a new branch from `node_id`'s
-    /// state. Semantically equivalent to `tree_fork`.
-    TreeRollback {
-        /// Tree identifier.
-        tree_id: String,
-        /// Node whose state becomes the new branch's root.
-        node_id: String,
-        /// Human label for the new branch.
-        label: String,
-    },
-    /// Mark a node protected from auto-eviction.
-    TreeProtect {
-        /// Tree identifier.
-        tree_id: String,
-        /// Node to protect.
-        node_id: String,
-    },
-    /// Clear eviction protection on a node.
-    TreeUnprotect {
-        /// Tree identifier.
-        tree_id: String,
-        /// Node to unprotect.
-        node_id: String,
-    },
-    /// Suspend a live node: delta written to disk, RAM freed.
-    TreeSuspend {
-        /// Tree identifier.
-        tree_id: String,
-        /// Node to suspend.
-        node_id: String,
-    },
-    /// Resume a suspended node. Members get **fresh vsock CIDs** —
-    /// returned in the response.
-    ///
-    /// `clock` defaults to `wall`: the guest wakes at real now.
-    /// `frozen` does not add the time the snapshot spent at rest.
-    TreeResume {
-        /// Tree identifier.
-        tree_id: String,
-        /// Node to resume.
-        node_id: String,
-        /// `wall` (default) adds the at-rest gap to kvmclock.
-        /// `frozen` leaves the captured reading in place.
-        #[serde(default)]
-        clock: crate::fork::ClockMode,
-    },
-    /// Delete a node and its whole subtree (disk included).
-    TreePrune {
-        /// Tree identifier.
-        tree_id: String,
-        /// Root of the subtree to delete.
-        node_id: String,
-    },
-    /// Run budget-driven LRU eviction now.
-    TreeAutoEvict {
-        /// Tree identifier.
-        tree_id: String,
-    },
-    /// List all nodes of a tree with their metadata.
-    TreeNodes {
-        /// Tree identifier.
-        tree_id: String,
-    },
-    /// List all trees the daemon owns.
-    TreeList,
-    /// Subscribe this connection to tree mutations. The first response
-    /// is [`Response::TreeWatching`]; further lines are
-    /// [`Response::TreeEvent`] until the client hangs up. `tree_id`
-    /// omitted watches every tree. After this op the connection is
-    /// event-only — do not send more requests on it.
-    TreeWatch {
-        /// Restrict to one tree; omitted / `null` = all trees.
-        #[serde(default)]
-        tree_id: Option<String>,
-    },
-    /// Forget a tree: live payloads are torn down, on-disk state under
-    /// the tree's directory is kept (re-openable later).
-    TreeDrop {
-        /// Tree identifier.
-        tree_id: String,
-    },
-    /// Re-open an on-disk cluster tree left by `tree_drop` or a daemon
-    /// crash. Nodes come back [`crate::tree::NodeState::Suspended`]
-    /// — live KVM is not resurrected. Fails loud if `tree.json` is
-    /// missing, unparseable, or the id is already in memory.
-    TreeOpen {
-        /// On-disk tree identity: `{tree_root_dir()}/{tree_id}/tree.json`.
-        tree_id: String,
-    },
-    /// Report warm-pool sizing and hit/miss counters. Always
-    /// answers, even with the pool disabled
-    /// (`size: 0`).
-    PoolStatus,
-    /// Host readiness: `/dev/kvm`, `/dev/vhost-vsock`, `/dev/net/tun`,
-    /// cgroup v2. Same checks as `k7d doctor`. Does not create VMs.
-    Doctor,
-    /// Replace the dilation loop mode on one node, or on every live
-    /// node when `node_id` is omitted (`fixed` covers every listed
-    /// node, so a ladder can be stored before anything is sampled).
-    ///
-    /// `config` is the same knob struct as tree create. Omitted fields
-    /// stay at the module defaults. This does not ioctl the TSC
-    /// multiplier — the caller sets the rate with [`Request::SetDilation`].
-    /// `fixed` stores the ladder and starts no thread.
-    SetDilationPolicy {
-        /// Tree whose loop to arm.
-        tree_id: String,
-        /// One node. `None` is every live node, or every node when
-        /// `mode` is `fixed`.
-        #[serde(default)]
-        node_id: Option<String>,
-        /// `fixed`, `down`, or `track`.
-        mode: crate::dilation::DilationPolicyMode,
-        /// Ladder and the other #305 knobs. `None` is the module default.
-        #[serde(default)]
-        config: Option<crate::dilation::DilationPolicyConfig>,
-    },
-}
-
-impl Request {
-    /// Wire `op` name for the peer-cred audit log.
-    fn op_name(&self) -> &'static str {
-        match self {
-            Self::Ping => "ping",
-            Self::CreateVm { .. } => "create_vm",
-            Self::VmStatus { .. } => "vm_status",
-            Self::DumpSerial { .. } => "dump_serial",
-            Self::ListVms => "list_vms",
-            Self::StopVm { .. } => "stop_vm",
-            Self::DeleteDataDisk { .. } => "delete_data_disk",
-            Self::UpdateDrive { .. } => "update_drive",
-            Self::LookupSandbox { .. } => "lookup_sandbox",
-            Self::ReattachSandbox { .. } => "reattach_sandbox",
-            Self::ForkVm { .. } => "fork_vm",
-            Self::PauseVm { .. } => "pause_vm",
-            Self::ResumeVm { .. } => "resume_vm",
-            Self::WarpClock { .. } => "warp_clock",
-            Self::SetDilation { .. } => "set_dilation",
-            Self::AutoWarp { .. } => "auto_warp",
-            Self::AutoWarpStatus { .. } => "auto_warp_status",
-            Self::AutoWarpHold { .. } => "auto_warp_hold",
-            Self::TreeCreate { .. } => "tree_create",
-            Self::TreeCreateCluster { .. } => "tree_create_cluster",
-            Self::TreeAdoptCluster { .. } => "tree_adopt_cluster",
-            Self::TreeFork { .. } => "tree_fork",
-            Self::TreeForkBatch { .. } => "tree_fork_batch",
-            Self::TreePrepareForkSource { .. } => "tree_prepare_fork_source",
-            Self::TreeRollback { .. } => "tree_rollback",
-            Self::TreeProtect { .. } => "tree_protect",
-            Self::TreeUnprotect { .. } => "tree_unprotect",
-            Self::TreeSuspend { .. } => "tree_suspend",
-            Self::TreeResume { .. } => "tree_resume",
-            Self::TreePrune { .. } => "tree_prune",
-            Self::TreeAutoEvict { .. } => "tree_auto_evict",
-            Self::TreeNodes { .. } => "tree_nodes",
-            Self::TreeList => "tree_list",
-            Self::TreeWatch { .. } => "tree_watch",
-            Self::TreeDrop { .. } => "tree_drop",
-            Self::TreeOpen { .. } => "tree_open",
-            Self::PoolStatus => "pool_status",
-            Self::Doctor => "doctor",
-            Self::SetDilationPolicy { .. } => "set_dilation_policy",
-        }
-    }
-
-    /// VM / tree writes that get an `info` peer-cred line.
-    /// Reads log at `debug`.
-    fn is_mutating(&self) -> bool {
-        !matches!(
-            self,
-            Self::Ping
-                | Self::VmStatus { .. }
-                | Self::DumpSerial { .. }
-                | Self::ListVms
-                | Self::LookupSandbox { .. }
-                | Self::AutoWarpStatus { .. }
-                | Self::TreeNodes { .. }
-                | Self::TreeList
-                | Self::TreeWatch { .. }
-                | Self::PoolStatus
-                | Self::Doctor
-        )
-    }
-}
-
-/// One branch produced by [`Request::TreeForkBatch`].
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TreeForkedBranch {
-    /// The new branch's node id.
-    pub node_id: String,
-    /// Guest vsock CIDs of the new branch's members.
-    pub guest_cids: Vec<u64>,
-    /// How to reach each member's agent, in the same order. The only
-    /// handle on a Firecracker member, whose `guest_cids` entry is
-    /// absent.
-    #[serde(default)]
-    pub agent_endpoints: Vec<AgentEndpoint>,
-    /// Per-member `CoW` vs full-copy flag (see [`Response::TreeForked`]).
-    #[serde(default)]
-    pub fork_memory_full_copy: Vec<bool>,
-    /// Wall time of the whole batch (same value on every branch).
-    /// Per-branch work is not timed separately — the batch is one
-    /// dirty-bitmap capture.
-    #[serde(default)]
-    pub latency_ns: u64,
-    /// Child dilation factor after the fork.
-    #[serde(default = "default_dilation_one")]
-    pub dilation: u32,
-    /// Firecracker cluster-fork pause skew for this batch, when measured.
-    #[serde(default)]
-    pub pause_skew_ns: Option<u64>,
-}
-
-/// Summary of one VM in a `list_vms` response.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct VmInfo {
-    /// VM identifier.
-    pub vm_id: String,
-    /// Guest vsock CID.
-    pub guest_cid: u64,
-    /// Lifecycle state (currently always `running` while present).
-    pub state: String,
-    /// Caller-supplied sandbox identity, if any.
-    pub sandbox_id: Option<String>,
-    /// VMM engine this VM runs on.
-    #[serde(default)]
-    pub backend: Backend,
-    /// Host pid of the jailed Firecracker process, and the uid and
-    /// chroot it runs under. `None` for native VMs, whose VMM is the
-    /// daemon itself. `k7d doctor` prints these — for a jailed VMM
-    /// they are the only handles an operator has on it.
-    #[serde(default)]
-    pub jail: Option<JailInfo>,
-}
-
-/// Where a Firecracker VM's VMM process lives.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-pub struct JailInfo {
-    /// Host pid (pid 1 of its own pid namespace).
-    pub pid: u32,
-    /// Unprivileged uid == gid the jailer dropped it to.
-    pub uid: u32,
-    /// Host path of the directory it sees as `/`.
-    pub chroot: String,
-}
-
-/// One native member's CPU sample, as reported by `tree_nodes`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CpuMember {
-    /// Member index, 0 for a single-VM node.
-    pub member: u32,
-    /// vCPUs the VM was built with. The percent is of this count.
-    pub vcpus: u32,
-    /// 0..=100. `None` until a second sample 200 ms later.
-    #[serde(default)]
-    pub cpu_percent: Option<f64>,
-}
-
-/// A control-plane response.
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-pub enum Response {
-    /// Reply to `ping`.
-    Pong {
-        /// Daemon version.
-        version: String,
-        /// Process-wide count of forks that took a full dump because a
-        /// virtio-blk worker missed the 200 ms park deadline.
-        #[serde(default)]
-        fork_nonquiescent_blk: u64,
-        /// Same, for virtio-net.
-        #[serde(default)]
-        fork_nonquiescent_net: u64,
-    },
-    /// Reply to `create_vm`.
-    VmCreated {
-        /// New VM identifier.
-        vm_id: String,
-        /// Guest vsock CID clients connect to.
-        guest_cid: u64,
-        /// `vm_index` allocated on the cluster bridge (`None` when the
-        /// VM has no network). Determines the guest IP
-        /// `10.200.0.{2 + vm_index}`.
-        #[serde(default)]
-        vm_index: Option<u32>,
-        /// Whether the TAP was attached into the CNI pod netns.
-        /// `true` only when `NetConfig.pod_netns` was set and attach
-        /// succeeded; `false` when no netns was requested (host-bridge
-        /// is then correct). A requested attach that fails is an
-        /// error, not `false`.
-        #[serde(default)]
-        pod_netns_attached: bool,
-        /// Whether this VM was served from the warm pool instead
-        /// of cold-booted. Loud so tests can
-        /// assert the fast path was taken rather than inferring it
-        /// from timing.
-        #[serde(default)]
-        pooled: bool,
-        /// How to reach this VM's guest agent. `Vsock { cid }` for
-        /// native VMs (the same value as `guest_cid`), `FcUds { path }`
-        /// for Firecracker ones, whose `guest_cid` is meaningless to
-        /// the host. `None` only from a daemon without Firecracker support.
-        #[serde(default)]
-        agent_endpoint: Option<AgentEndpoint>,
-    },
-    /// Reply to `vm_status`.
-    VmState {
-        /// VM identifier.
-        vm_id: String,
-        /// Lifecycle state.
-        state: String,
-        /// Guest vsock CID.
-        guest_cid: u64,
-        /// Number of virtiofs shares attached (the
-        /// block-path suites assert this is 0 for normal pods and
-        /// non-zero exactly when the shim fell back to virtiofs).
-        #[serde(default)]
-        virtiofs_shares: usize,
-        /// Number of virtio-blk devices attached.
-        #[serde(default)]
-        block_devices: usize,
-        /// Whether this VM's memory is a full memfd copy of its fork
-        /// source rather than `CoW` `MAP_PRIVATE` (always `false` for
-        /// cold boots; the fork-path invariant probe).
-        #[serde(default)]
-        fork_memory_full_copy: bool,
-        /// The guest kernel this VM actually booted. Reported so
-        /// "which guest is this VM running" is a question the socket
-        /// answers, and so the suite can assert that nobody but the
-        /// daemon chose it (CHALLENGES #72).
-        #[serde(default)]
-        kernel: String,
-        /// VMM engine this VM runs on.
-        #[serde(default)]
-        backend: Backend,
-    },
-    /// Reply to `list_vms`.
-    VmList {
-        /// One entry per VM.
-        vms: Vec<VmInfo>,
-    },
-    /// Reply to `dump_serial`.
-    SerialDump {
-        /// VM identifier. Tree members use `{tree_id}/{node_id}`
-        /// (they carry no daemon-registry `vm_id`).
-        vm_id: String,
-        /// Guest vsock CID of the VM whose console was dumped.
-        #[serde(default)]
-        guest_cid: u64,
-        /// Everything the guest has written to its console so far
-        /// (lossy UTF-8).
-        console: String,
-    },
-    /// Reply to `lookup_sandbox` / `reattach_sandbox`.
-    SandboxFound {
-        /// Daemon-side VM identifier.
-        vm_id: String,
-        /// Guest vsock CID the agent answers on.
-        guest_cid: u64,
-        /// Guest vCPU count. Defaults to 1 for older peers.
-        #[serde(default = "default_vcpus")]
-        vcpus: u32,
-        /// `vm_index` on the cluster bridge, when networked.
-        #[serde(default)]
-        vm_index: Option<u32>,
-        /// Cluster bridge identity, when networked.
-        #[serde(default)]
-        cluster_id: Option<String>,
-        /// Whether the VM's TAP sits inside the CNI pod netns.
-        #[serde(default)]
-        pod_netns_attached: bool,
-        /// How to reach the guest agent — what a reattaching shim
-        /// dials. `None` only from a daemon without Firecracker support.
-        #[serde(default)]
-        agent_endpoint: Option<AgentEndpoint>,
-        /// VMM engine this sandbox's VM runs on.
-        #[serde(default)]
-        backend: Backend,
-    },
-    /// Reply to `fork_vm`.
-    VmForked {
-        /// New VM identifier.
-        vm_id: String,
-        /// The fork's guest vsock CID. Firecracker forks are not
-        /// reachable over `AF_VSOCK`; this is 0 (`VMADDR_CID_HYPERVISOR`)
-        /// and the shim must use `agent_endpoint`.
-        guest_cid: u64,
-        /// The source's guest vsock CID. Preserved across the first
-        /// fork's prepare swap — echoed back so
-        /// clients can assert it, not because it changes.
-        source_guest_cid: u64,
-        /// Child dilation factor after the fork.
-        #[serde(default = "default_dilation_one")]
-        dilation: u32,
-        /// How to reach the child's guest agent. Required for
-        /// Firecracker (`FcUds`); native is `Vsock`.
-        #[serde(default)]
-        agent_endpoint: Option<AgentEndpoint>,
-    },
-    /// Reply to `tree_create` / `tree_create_cluster` / `tree_adopt_cluster`.
-    TreeCreated {
-        /// Tree identifier.
-        tree_id: String,
-        /// Root node id (always `"root"` today).
-        root_id: String,
-        /// Guest vsock CIDs of the root payload's members, ordered by
-        /// `vm_index` (one entry for a single-VM tree).
-        guest_cids: Vec<u64>,
-        /// Agent endpoints of the same members, same order. Empty
-        /// `guest_cids` plus `FcUds` entries here is a Firecracker tree.
-        #[serde(default)]
-        agent_endpoints: Vec<AgentEndpoint>,
-        /// Per-member host-ns the guest did not run for the root
-        /// keyframe of a native cluster tree (same order as
-        /// `guest_cids`): pause, the coordinated parallel dump, and the
-        /// restore-swap. Empty for single-VM and Firecracker trees.
-        #[serde(default)]
-        pause_ns: Vec<u64>,
-        /// `max(pause_ns)`, or 0 when unmeasured.
-        #[serde(default)]
-        max_pause_ns: u64,
-    },
-    /// Reply to `tree_fork` / `tree_rollback`.
-    TreeForked {
-        /// The new branch's node id.
-        node_id: String,
-        /// Guest vsock CIDs of the new branch's members.
-        guest_cids: Vec<u64>,
-        /// Agent endpoints of the same members, same order.
-        #[serde(default)]
-        agent_endpoints: Vec<AgentEndpoint>,
-        /// Per-member (same order as `guest_cids`): whether the fork's
-        /// memory is a full memfd copy rather than `CoW` `MAP_PRIVATE`
-        /// (block-path cluster forks must be all-false;
-        /// only virtiofs-backed sources full-copy).
-        #[serde(default)]
-        fork_memory_full_copy: Vec<bool>,
-        /// Host wall time of the fork/rollback (control-plane
-        /// measurement; not stored in `tree.json`).
-        #[serde(default)]
-        latency_ns: u64,
-        /// Child dilation factor after the fork.
-        #[serde(default = "default_dilation_one")]
-        dilation: u32,
-        /// Firecracker cluster-fork pause skew (`max − min`), when this
-        /// fork paused members in parallel. `None` on native lockstep.
-        #[serde(default)]
-        pause_skew_ns: Option<u64>,
-    },
-    /// Reply to `tree_fork_batch`.
-    TreeForkBatch {
-        /// One entry per requested label, in the same order.
-        forks: Vec<TreeForkedBranch>,
-        /// Host wall time of the whole batch (one dirty-bitmap
-        /// capture + N forks). Same value is copied onto each
-        /// [`TreeForkedBranch::latency_ns`].
-        #[serde(default)]
-        latency_ns: u64,
-        /// Firecracker cluster-fork pause skew for the batch.
-        #[serde(default)]
-        pause_skew_ns: Option<u64>,
-    },
-    /// Reply to `tree_prepare_fork_source`.
-    TreePrepared {
-        /// Node that is now a warm-fork source.
-        node_id: String,
-        /// `true` when this call wrote a new base snapshot. `false` when
-        /// the node was already prepared (idempotent no-op).
-        wrote_base: bool,
-        /// `true` when the keyframe was written **incrementally** —
-        /// `FICLONE` of an ancestor `memory.bin` plus this node's dirty
-        /// pages, costing O(divergence) instead of O(guest RAM). A
-        /// refresh of an adopted root is incremental against that root's
-        /// own keyframe. `false` for a first full dump, a virtiofs
-        /// payload, an idempotent no-op, or a loud fallback because the
-        /// tree root is not on a reflink filesystem.
-        #[serde(default)]
-        wrote_base_incremental: bool,
-        /// Physical bytes the keyframe added to the filesystem — the
-        /// dirty set on the incremental path, the whole guest span on
-        /// the full one. The daemon reports it because nothing on the
-        /// host can measure it afterwards: a reflinked file's `stat`
-        /// reports its logical length and `st_blocks` counts extents it
-        /// only shares (CHALLENGES #152).
-        #[serde(default)]
-        base_disk_bytes: u64,
-        /// Host wall time of the prepare (includes snapshot + restore
-        /// when `wrote_base` is true).
-        latency_ns: u64,
-        /// Guest vsock CIDs after prepare (CID is preserved).
-        guest_cids: Vec<u64>,
-        /// Agent endpoints after prepare, same order.
-        #[serde(default)]
-        agent_endpoints: Vec<AgentEndpoint>,
-    },
-    /// Reply to `warp_clock`.
-    Warped {
-        /// Cluster whose VMs moved.
-        cluster_id: String,
-        /// The VMs that were warped, in `vm_index` order. All of them
-        /// or none — a warp that fails on one member rolls that member
-        /// back and errors.
-        vm_ids: Vec<String>,
-        /// The delta every guest's clock advanced by.
-        delta_ms: u64,
-        /// Daemon-side wall time of pause-all → warp-all → resume-all
-        /// (measured here, not around the socket).
-        latency_ns: u64,
-    },
-    /// Reply to `set_dilation`.
-    DilationSet {
-        /// Cluster whose members changed rate.
-        cluster_id: String,
-        /// The VMs that were switched, in `vm_index` order. All of them
-        /// or none — a member that refuses the factor puts the ones
-        /// already switched back before the error is returned. Members
-        /// owned by a `ClusterSnapshotTree` have no registry VM id and
-        /// are reported positionally as `{cluster_id}#{index}`.
-        vm_ids: Vec<String>,
-        /// The factor every member now runs at.
-        factor: u32,
-        /// Daemon-side wall time of pause-all → set-all → resume-all.
-        latency_ns: u64,
-    },
-    /// Reply to `auto_warp`, `auto_warp_status` and `auto_warp_hold`.
-    AutoWarp {
-        /// Cluster the counters belong to.
-        cluster_id: String,
-        /// Mode now in force.
-        mode: crate::autowarp::AutoWarpMode,
-        /// Holders currently blocking the loop, in name order.
-        holders: Vec<String>,
-        /// Host-time counters of the loop (of the *last* loop, when
-        /// `mode` is `off`). All zero for a cluster that never ran one.
-        stats: crate::autowarp::AutoWarpStats,
-    },
-    /// Reply to `tree_resume`.
-    TreeResumed {
-        /// The resumed node id.
-        node_id: String,
-        /// Fresh guest vsock CIDs of the resumed members.
-        guest_cids: Vec<u64>,
-        /// Agent endpoints of the resumed members, same order.
-        #[serde(default)]
-        agent_endpoints: Vec<AgentEndpoint>,
-        /// Guest-time milliseconds the snapshot spent at rest
-        /// (`(now − capture) × dilation`). Reported for `frozen` as
-        /// well — that mode does not add the gap, it only says how
-        /// long the lab sat. The longest member, for a cluster. `0`
-        /// when the snapshot has no kvmclock reading, and for a
-        /// Firecracker resume (that path does not rebase kvmclock).
-        #[serde(default)]
-        at_rest_ms: u64,
-    },
-    /// Reply to `tree_open`.
-    TreeOpened {
-        /// Tree identifier.
-        tree_id: String,
-        /// Root node id (always `"root"` today).
-        root_id: String,
-        /// Every node's metadata. `open()` forces previously-Live nodes
-        /// to Suspended — the caller must `tree_resume` to go live.
-        nodes: Vec<NodeInfo>,
-    },
-    /// Reply to `tree_auto_evict`.
-    TreeEvicted {
-        /// Node ids that were evicted (may be empty).
-        evicted: Vec<String>,
-    },
-    /// Reply to `tree_nodes`.
-    TreeNodeList {
-        /// Every node's metadata.
-        nodes: Vec<NodeInfo>,
-        /// Current resource usage (orchestrator-side; not Lean).
-        #[serde(default)]
-        usage: TreeUsageInfo,
-        /// Resource budget.
-        #[serde(default = "default_tree_budget")]
-        budget: TreeBudget,
-        /// Live vsock CIDs keyed by node id. Empty vec = no live
-        /// payload. Not persisted in `tree.json`.
-        #[serde(default)]
-        live_guest_cids: HashMap<String, Vec<u64>>,
-        /// Live agent endpoints keyed by node id, same shape.
-        #[serde(default)]
-        live_agent_endpoints: HashMap<String, Vec<AgentEndpoint>>,
-        /// Time dilation factor of each live node (a
-        /// cluster's members all share one). Absent for nodes with no
-        /// live payload. The gym reads this to check a reused source
-        /// tree runs at the factor its config promises.
-        #[serde(default)]
-        live_dilation: HashMap<String, u32>,
-        /// Dilation loop mode of each node, including `fixed`.
-        /// Absent for a node this daemon did not arm (a tree opened
-        /// from disk has none — the loop is not persisted).
-        #[serde(default)]
-        dilation_policy: HashMap<String, crate::dilation::DilationPolicyMode>,
-        /// Factors the loop has run this node at, oldest first,
-        /// including the factor it started at. A change appends one
-        /// rung. Empty for `fixed` and for a node whose loop has not
-        /// been armed. `live_dilation` is the factor the VM is at now
-        /// (the last entry, once the loop has applied a change).
-        #[serde(default)]
-        dilation_trajectory: Box<HashMap<String, Vec<u32>>>,
-        /// Per live node, one entry per native member, in member order.
-        /// `ksm_merging_pages` is that guest VMA's smaps KSM pages;
-        /// `ksm_stat` is the owning process's `/proc/<pid>/ksm_stat`
-        /// (process-wide, so it repeats). Empty when the node has no
-        /// live native members. A tree that did not opt in still
-        /// reports zeros, which is how "ksm off means no merging" is
-        /// observed.
-        #[serde(default)]
-        live_ksm: Box<HashMap<String, Vec<crate::ksm::KsmMember>>>,
-        /// Per live node, one entry per native member, in member
-        /// order. `cpu_percent` is absent until two samples at least
-        /// 200 ms apart exist. Firecracker members are omitted.
-        #[serde(default)]
-        live_cpu: Box<HashMap<String, Vec<CpuMember>>>,
-        /// Ladder currently stored for each node the loop knows,
-        /// highest rung first. Empty when this daemon never armed the
-        /// node. The UI highlights the rung equal to `live_dilation`.
-        #[serde(default)]
-        dilation_ladder: Box<HashMap<String, Vec<u32>>>,
-    },
-    /// Reply to `tree_list`.
-    TreeList {
-        /// One summary per tree.
-        trees: Vec<TreeSummary>,
-    },
-    /// First reply to `tree_watch` — current snapshot(s). Further
-    /// lines on the same connection are [`Response::TreeEvent`].
-    TreeWatching {
-        /// One snapshot per matched tree (empty if the daemon owns
-        /// none and the watch was unscoped).
-        trees: Vec<TreeWatchSnapshot>,
-    },
-    /// Streamed tree mutation (after [`Response::TreeWatching`]).
-    TreeEvent {
-        /// Tree that changed.
-        tree_id: String,
-        /// See [`TreeEvent::op`].
-        op: String,
-        /// Node the op targeted or produced.
-        #[serde(default)]
-        node_id: Option<String>,
-        /// Fork/rollback/batch wall time, when measured.
-        #[serde(default)]
-        latency_ns: Option<u64>,
-        /// Firecracker cluster-fork pause skew, when measured.
-        #[serde(default)]
-        pause_skew_ns: Option<u64>,
-    },
-    /// Reply to `set_dilation_policy`.
-    DilationPolicySet {
-        /// Tree that was armed.
-        tree_id: String,
-        /// Mode now stored on each listed node.
-        mode: crate::dilation::DilationPolicyMode,
-        /// Node ids the call armed, in list order.
-        nodes: Vec<String>,
-        /// Ladder stored with the call (module default when the
-        /// request omitted `config.ladder`).
-        ladder: Vec<u32>,
-    },
-    /// Reply to `pool_status`.
-    PoolStatus {
-        /// Configured target of idle warm VMs (0 = pool disabled).
-        size: usize,
-        /// Idle agent-ready VMs currently acquirable.
-        idle: usize,
-        /// `create_vm` requests served from the pool.
-        hits: u64,
-        /// Pool-enabled `create_vm` requests not served from the pool.
-        misses: u64,
-    },
-    /// Reply to `doctor`.
-    Doctor {
-        /// `/dev/kvm` is a character device.
-        kvm: bool,
-        /// `/dev/vhost-vsock` is a character device.
-        vhost_vsock: bool,
-        /// `/dev/net/tun` is a character device.
-        tun: bool,
-        /// Host is on the cgroup v2 unified hierarchy.
-        cgroup_v2: bool,
-        /// All four checks passed.
-        ok: bool,
-        /// `snapshot_type` Firecracker fork points are taken with
-        /// (`diff` | `full`, from `K7D_FC_FORK_SNAPSHOT`).
-        /// Reported here because a pin-around must be visible, not a
-        /// silent fallback.
-        #[serde(default)]
-        fc_fork_mode: String,
-        /// `/sys/kernel/mm/ksm/run` (`0` stopped, `1` ksmd scanning,
-        /// `2` unmerge). `None` when the kernel has no KSM sysfs.
-        /// Read-only: k7d never writes that directory. Does not decide
-        /// `ok` — a node with ksmd stopped is healthy.
-        #[serde(default)]
-        ksm_run: Option<u32>,
-        /// One line per check (`ok`/`FAIL` + name + detail).
-        details: Vec<String>,
-    },
-    /// Generic success (e.g. `stop_vm`).
-    Ok,
-    /// Any failure. Never silently swallowed.
-    Error {
-        /// Human-readable failure detail.
-        message: String,
-    },
-}
-
-/// Summary of one tree in a `tree_list` response.
-#[derive(Debug, Serialize, Deserialize)]
-pub struct TreeSummary {
-    /// Tree identifier.
-    pub tree_id: String,
-    /// `"vm"` or `"cluster"`.
-    pub kind: String,
-    /// Total node count (live + suspended + evicted).
-    pub nodes: usize,
-    /// Current resource usage.
-    #[serde(default)]
-    pub usage: TreeUsageInfo,
-    /// Resource budget.
-    #[serde(default = "default_tree_budget")]
-    pub budget: TreeBudget,
 }
 
 /// One VM owned by the daemon. The `vm` field is load-bearing even
@@ -1674,6 +159,29 @@ struct VmEntry {
     /// Pod netns the TAP was attached into, when the CNI attach
     /// succeeded. Detached (best-effort) on stop.
     pod_netns: Option<PathBuf>,
+    /// Kubernetes pod UID and named-snapshot lineage.
+    snap: SnapLink,
+}
+
+/// What the `sandbox_*` snapshot ops need on a registry entry.
+#[derive(Default)]
+struct SnapLink {
+    /// Kubernetes pod UID of the sandbox, when the creator gave one.
+    pod_uid: Option<String>,
+    /// Named snapshot this VM was forked from: its keyframe is this
+    /// VM's `MAP_PRIVATE` memory, so the snapshot cannot be deleted.
+    from_snapshot: Option<String>,
+    /// Paused by `sandbox_pause`, which (unlike `pause_vm`) asks the
+    /// shim to answer liveness and fail readiness for the guest.
+    /// Cleared by every resume. Not persisted: a native VM does not
+    /// outlive the daemon.
+    frozen: bool,
+    /// Kubernetes namespace, when the creator gave one.
+    pod_namespace: Option<String>,
+    /// Exec liveness commands captured at `sandbox_pause`.
+    liveness_exec: Vec<Vec<String>>,
+    /// Exec readiness commands captured at `sandbox_pause`.
+    readiness_exec: Vec<Vec<String>>,
 }
 
 /// A shared cluster bridge plus the number of live VMs using it.
@@ -1936,14 +444,10 @@ impl TreePayload {
     /// forked from one state, so the first member speaks for all.
     fn node_dilation(&self, node_id: &String) -> Option<u32> {
         match self {
-            Self::Single(t) => t
-                .get_vm(node_id)
-                .and_then(|g| g.as_native().ok().map(Vm::dilation)),
-            Self::Cluster(t) => t.get_payload(node_id).and_then(|p| {
-                p.members
-                    .first()
-                    .and_then(|g| g.as_native().ok().map(Vm::dilation))
-            }),
+            Self::Single(t) => t.get_vm(node_id).map(Guest::dilation),
+            Self::Cluster(t) => t
+                .get_payload(node_id)
+                .and_then(|p| p.members.first().map(Guest::dilation)),
         }
     }
 
@@ -1981,8 +485,8 @@ impl TreePayload {
         out
     }
 
-    /// Whether `node_id`'s live payload is a native VM. Firecracker has
-    /// no dilation ioctl, so an adaptive loop on one is refused.
+    /// Whether `node_id`'s live payload is a native VM. The adaptive
+    /// loop samples in-process vCPU state, so it is refused on Firecracker.
     fn node_is_native(&self, node_id: &str) -> bool {
         self.node_guests(node_id)
             .first()
@@ -2025,10 +529,11 @@ impl TreePayload {
     }
 
     fn budget(&self) -> TreeBudget {
-        match self {
+        let model = match self {
             Self::Single(t) => t.budget(),
             Self::Cluster(t) => t.budget(),
-        }
+        };
+        crate::wire::budget_to_wire(model)
     }
 
     /// Live guest CIDs keyed by node id. Suspended/evicted nodes map to
@@ -2426,28 +931,16 @@ fn deny_tree_payload_extras(config: &VmConfig) -> Result<(), String> {
 
 /// Fields `create_vm` cannot honour on Firecracker.
 ///
-/// Both of these are permanent, not increments: Firecracker has no
-/// vhost-user-fs device, and time dilation is a property of k7d owning
-/// the guest's kvmclock. Rejecting them is the
-/// point — a pod that asked for a hostPath mount and silently got a VM
-/// without one would fail much later, inside the guest, as an empty
-/// directory.
+/// Permanent, not an increment: Firecracker has no vhost-user-fs
+/// device. Rejecting it is the point — a pod that asked for a hostPath
+/// mount and silently got a VM without one would fail much later,
+/// inside the guest, as an empty directory.
 fn deny_fc_unsupported(config: &VmConfig) -> Result<(), String> {
-    let unsupported: &[(bool, &'static str)] = &[
-        (!config.virtiofs.is_empty(), "virtiofs"),
-        (config.dilation.is_some(), "dilation"),
-        // The in-process PCI bus is k7d's own; FC has `--enable-pci`
-        // but that is a different VMM's bus, not this knob.
-        (config.transport != Transport::Mmio, "transport=pci"),
-    ];
-    for (present, op) in unsupported {
-        if *present {
-            return Err(GuestError::Unsupported {
-                backend: Backend::Firecracker,
-                op,
-            }
-            .to_string());
-        }
+    if !config.virtiofs.is_empty() {
+        return Err(k7d_proto::unsupported(
+            Backend::Firecracker,
+            k7d_proto::Capability::VirtioFs,
+        ));
     }
     Ok(())
 }
@@ -2976,6 +1469,11 @@ impl Daemon {
                 cluster_id: saved.cluster_id.clone(),
                 vm_index: saved.vm_index,
                 pod_netns: saved.pod_netns.as_ref().map(PathBuf::from),
+                snap: SnapLink {
+                    pod_uid: saved.pod_uid.clone(),
+                    pod_namespace: saved.pod_namespace.clone(),
+                    ..SnapLink::default()
+                },
             },
         );
         self.sandboxes
@@ -3185,6 +1683,26 @@ impl Daemon {
                     fork_nonquiescent_net: c.virtio_net,
                 }
             }
+            Request::Hello { proto, version } => {
+                match k7d_proto::accept_control_hello(&proto, version) {
+                    Ok(()) => Response::Hello {
+                        proto: k7d_proto::CONTROL_PROTO_NAME.to_string(),
+                        version: k7d_proto::CONTROL_PROTO_VERSION,
+                        daemon_version: env!("CARGO_PKG_VERSION").to_string(),
+                    },
+                    Err(message) => Response::Error { message },
+                }
+            }
+            Request::Capabilities => {
+                let probe = crate::vm::host_supports_dilation();
+                Response::Capabilities {
+                    backends: vec![
+                        k7d_proto::for_backend(Backend::Native, probe.is_ok()),
+                        k7d_proto::for_backend(Backend::Firecracker, probe.is_ok()),
+                    ],
+                    dilation_probe_error: probe.err(),
+                }
+            }
             Request::CreateVm { config } => self.create_vm(config),
             Request::VmStatus { vm_id } => self.vm_status(&vm_id),
             Request::DumpSerial { vm_id, guest_cid } => {
@@ -3202,15 +1720,72 @@ impl Daemon {
             Request::ReattachSandbox { sandbox_id } => self.reattach_sandbox(&sandbox_id),
             Request::ForkVm {
                 vm_id,
+                snapshot_id,
                 sandbox_id,
+                pod_uid,
+                pod_namespace,
                 pod_netns,
                 dilation,
-            } => match validate_fork_dilation(dilation) {
-                Ok(d) => self.fork_vm(&vm_id, sandbox_id, pod_netns, d),
-                Err(message) => Response::Error { message },
+            } => match (validate_fork_dilation(dilation), vm_id, snapshot_id) {
+                (Err(message), _, _) => Response::Error { message },
+                (Ok(d), Some(vm_id), None) => {
+                    self.fork_vm(&vm_id, sandbox_id, pod_uid, pod_namespace, pod_netns, d)
+                }
+                (Ok(d), None, Some(snap)) => self.fork_from_snapshot(
+                    &snap,
+                    sandbox_id.as_ref(),
+                    pod_uid,
+                    pod_namespace,
+                    pod_netns.as_deref(),
+                    d,
+                ),
+                (Ok(_), vm, snap) => Response::Error {
+                    message: format!(
+                        "fork_vm takes exactly one of vm_id / snapshot_id (got vm_id={vm:?}, \
+                         snapshot_id={snap:?})"
+                    ),
+                },
             },
             Request::PauseVm { vm_id } => self.pause_vm(&vm_id),
             Request::ResumeVm { vm_id } => self.resume_vm(&vm_id),
+            Request::SandboxSnapshot {
+                sandbox_id,
+                pod_uid,
+                name,
+                labels,
+                if_name_exists,
+            } => self.sandbox_snapshot(
+                sandbox_id.as_deref(),
+                pod_uid.as_deref(),
+                &name,
+                labels,
+                if_name_exists.as_deref(),
+            ),
+            Request::SandboxSnapshotList {
+                sandbox_id,
+                pod_uid,
+            } => Self::sandbox_snapshot_list(sandbox_id.as_deref(), pod_uid.as_deref()),
+            Request::SandboxSnapshotDelete { snapshot_id } => {
+                self.sandbox_snapshot_delete(&snapshot_id)
+            }
+            Request::SnapshotExport { snapshot_id } => Self::snapshot_export(&snapshot_id),
+            Request::SnapshotImport { dir } => Self::snapshot_import(&dir),
+            Request::SnapshotExportRelease { snapshot_id } => {
+                Self::snapshot_export_release(&snapshot_id)
+            }
+            Request::SandboxRollback {
+                sandbox_id,
+                pod_uid,
+                snapshot_id,
+            } => self.sandbox_rollback(sandbox_id.as_deref(), pod_uid.as_deref(), &snapshot_id),
+            Request::SandboxPause {
+                sandbox_id,
+                pod_uid,
+            } => self.sandbox_set_paused(sandbox_id.as_deref(), pod_uid.as_deref(), true),
+            Request::SandboxResume {
+                sandbox_id,
+                pod_uid,
+            } => self.sandbox_set_paused(sandbox_id.as_deref(), pod_uid.as_deref(), false),
             Request::WarpClock {
                 cluster_id,
                 delta_ms,
@@ -3621,6 +2196,8 @@ impl Daemon {
                         None,
                         None,
                         config.sandbox_id,
+                        config.pod_uid,
+                        config.pod_namespace,
                         None,
                         None,
                         None,
@@ -3782,6 +2359,8 @@ impl Daemon {
             config.cpu_quota,
             config.cpu_period,
             config.sandbox_id,
+            config.pod_uid,
+            config.pod_namespace,
             cluster_id.clone(),
             vm_index,
             pod_netns,
@@ -3839,6 +2418,8 @@ impl Daemon {
             // k7 fork (`ForkVm`) snapshots this VM; Diff
             // needs dirty-page tracking. Tree roots already set this.
             track_dirty_pages: true,
+            share_load_mem: config.fc_shared_load_mem,
+            pci: config.transport == Transport::Pci,
         };
         // `create` takes the TAP: it gives the device to the VM's uid
         // and releases k7d's descriptor before Firecracker opens it, so
@@ -3847,6 +2428,10 @@ impl Daemon {
         fc.adopt_disks(attachments.disks);
         fc.start()
             .map_err(|e| fail(format!("start Firecracker VM: {e}")))?;
+        if let Some(factor) = config.dilation {
+            fc.dilate_running(factor)
+                .map_err(|e| fail(format!("dilate Firecracker VM: {e}")))?;
+        }
         Ok((fc, vm_index))
     }
 
@@ -4315,6 +2900,8 @@ impl Daemon {
             config.cpu_quota,
             config.cpu_period,
             config.sandbox_id,
+            config.pod_uid,
+            config.pod_namespace,
             cluster_id,
             vm_index,
             pod_netns,
@@ -4396,6 +2983,8 @@ impl Daemon {
         cpu_quota: Option<u64>,
         cpu_period: Option<u64>,
         sandbox_id: Option<String>,
+        pod_uid: Option<String>,
+        pod_namespace: Option<String>,
         cluster_id: Option<String>,
         vm_index: Option<u32>,
         pod_netns: Option<PathBuf>,
@@ -4404,6 +2993,7 @@ impl Daemon {
         let vcpus = vm.vcpu_count();
         let backend = vm.backend();
         let agent_endpoint = vm.agent_endpoint();
+        let agent_token = vm.agent_token();
         self.vms.lock().unwrap().insert(
             vm_id.clone(),
             VmEntry {
@@ -4416,12 +3006,19 @@ impl Daemon {
                 cluster_id: cluster_id.clone(),
                 vm_index,
                 pod_netns: pod_netns.clone(),
+                snap: SnapLink {
+                    pod_uid: pod_uid.clone(),
+                    pod_namespace: pod_namespace.clone(),
+                    ..SnapLink::default()
+                },
             },
         );
 
         if let Some(sandbox_id) = sandbox_id {
             let record = SandboxRecord {
                 sandbox_id: sandbox_id.clone(),
+                pod_uid,
+                pod_namespace,
                 vm_id: vm_id.clone(),
                 guest_cid,
                 vcpus,
@@ -4432,6 +3029,7 @@ impl Daemon {
                 pod_netns: pod_netns.map(|p| p.to_string_lossy().into_owned()),
                 agent_endpoint: Some(agent_endpoint),
                 backend,
+                agent_token,
                 created_at_unix: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -4463,6 +3061,8 @@ impl Daemon {
         &self,
         vm_id: &str,
         fork_sandbox_id: Option<String>,
+        fork_pod_uid: Option<String>,
+        fork_pod_namespace: Option<String>,
         pod_netns: Option<String>,
         dilation: Option<u32>,
     ) -> Response {
@@ -4478,10 +3078,22 @@ impl Daemon {
             }
         };
         match backend {
-            Backend::Firecracker => {
-                self.fork_vm_fc(vm_id, fork_sandbox_id, pod_netns.as_deref(), dilation)
-            }
-            Backend::Native => self.fork_vm_native(vm_id, fork_sandbox_id, pod_netns, dilation),
+            Backend::Firecracker => self.fork_vm_fc(
+                vm_id,
+                fork_sandbox_id,
+                fork_pod_uid,
+                fork_pod_namespace,
+                pod_netns.as_deref(),
+                dilation,
+            ),
+            Backend::Native => self.fork_vm_native(
+                vm_id,
+                fork_sandbox_id,
+                fork_pod_uid,
+                fork_pod_namespace,
+                pod_netns,
+                dilation,
+            ),
         }
     }
 
@@ -4497,6 +3109,8 @@ impl Daemon {
         &self,
         vm_id: &str,
         fork_sandbox_id: Option<String>,
+        fork_pod_uid: Option<String>,
+        fork_pod_namespace: Option<String>,
         pod_netns: Option<String>,
         dilation: Option<u32>,
     ) -> Response {
@@ -4600,9 +3214,20 @@ impl Daemon {
                     message: format!("start fork of {vm_id}: {e}"),
                 };
             }
-            (fork, entry.guest_cid, entry.cpu_quota, entry.cpu_period)
+            // A source still running on a named snapshot's keyframe
+            // hands the same `MAP_PRIVATE` base to the fork.
+            let inherited = native
+                .fork_source_base_path()
+                .and_then(crate::sandbox_snapshot::keyframe_snapshot_id);
+            (
+                fork,
+                entry.guest_cid,
+                entry.cpu_quota,
+                entry.cpu_period,
+                inherited,
+            )
         };
-        let (fork, source_guest_cid, cpu_quota, cpu_period) = forked;
+        let (fork, source_guest_cid, cpu_quota, cpu_period, from_snapshot) = forked;
         // A capped source's fork inherits the same CFS cap
         // across all N child vCPU threads — leaving the child uncapped
         // would be a silent quota escape on the kubectl fork path.
@@ -4638,6 +3263,7 @@ impl Daemon {
                 return Response::Error { message };
             }
         };
+        let agent_token = fork.agent_token();
         vms.insert(
             fork_id.clone(),
             VmEntry {
@@ -4650,6 +3276,13 @@ impl Daemon {
                 cluster_id: fork_net.as_ref().map(|_| fork_key.clone()),
                 vm_index: fork_net.as_ref().map(|(idx, _)| *idx),
                 pod_netns: fork_net.as_ref().and_then(|(_, p)| p.clone()),
+                snap: SnapLink {
+                    pod_uid: fork_pod_uid.clone(),
+                    pod_namespace: fork_pod_namespace.clone(),
+                    from_snapshot,
+                    frozen: false,
+                    ..SnapLink::default()
+                },
             },
         );
         if let Some(r) = bridge_ref.as_mut() {
@@ -4662,6 +3295,8 @@ impl Daemon {
         if let Some(sandbox_id) = fork_sandbox_id {
             let record = SandboxRecord {
                 sandbox_id: sandbox_id.clone(),
+                pod_uid: fork_pod_uid,
+                pod_namespace: fork_pod_namespace,
                 vm_id: fork_id.clone(),
                 guest_cid,
                 vcpus,
@@ -4675,6 +3310,7 @@ impl Daemon {
                     .map(|p| p.to_string_lossy().into_owned()),
                 agent_endpoint: Some(AgentEndpoint::Vsock { cid: guest_cid }),
                 backend: Backend::Native,
+                agent_token,
                 created_at_unix: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -4716,6 +3352,8 @@ impl Daemon {
         &self,
         vm_id: &str,
         fork_sandbox_id: Option<String>,
+        fork_pod_uid: Option<String>,
+        fork_pod_namespace: Option<String>,
         pod_netns: Option<&str>,
         dilation: Option<u32>,
     ) -> Response {
@@ -4773,7 +3411,7 @@ impl Daemon {
                     message: format!("prepare_fork_source({vm_id}): {e}"),
                 };
             }
-            match fc.spawn_child(tap) {
+            match fc.spawn_child(tap, None) {
                 Ok(child) => (child, cpu_quota, cpu_period, source_guest_cid),
                 Err(e) => {
                     return Response::Error {
@@ -4797,6 +3435,7 @@ impl Daemon {
 
         let guest = Guest::from(child);
         let agent_endpoint = guest.agent_endpoint();
+        let agent_token = guest.agent_token();
         let guest_cid = registry_cid(&guest);
         let vcpus = guest.vcpu_count();
         {
@@ -4813,6 +3452,11 @@ impl Daemon {
                     cluster_id: child_cluster_id.clone(),
                     vm_index: child_vm_index,
                     pod_netns: child_pod_netns.clone(),
+                    snap: SnapLink {
+                        pod_uid: fork_pod_uid.clone(),
+                        pod_namespace: fork_pod_namespace.clone(),
+                        ..SnapLink::default()
+                    },
                 },
             );
         }
@@ -4822,6 +3466,8 @@ impl Daemon {
         if let Some(sandbox_id) = fork_sandbox_id {
             let record = SandboxRecord {
                 sandbox_id: sandbox_id.clone(),
+                pod_uid: fork_pod_uid,
+                pod_namespace: fork_pod_namespace,
                 vm_id: fork_id.clone(),
                 guest_cid,
                 vcpus,
@@ -4834,6 +3480,7 @@ impl Daemon {
                     .map(|p| p.to_string_lossy().into_owned()),
                 agent_endpoint: Some(agent_endpoint.clone()),
                 backend: Backend::Firecracker,
+                agent_token,
                 created_at_unix: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -4903,6 +3550,9 @@ impl Daemon {
                 message: format!("resume({vm_id}): {e}"),
             };
         }
+        entry.snap.frozen = false;
+        entry.snap.liveness_exec.clear();
+        entry.snap.readiness_exec.clear();
         if let Err(message) = Self::reattach_cpu_cgroup(entry, "resume", vm_id) {
             return Response::Error { message };
         }
@@ -4975,6 +3625,12 @@ impl Daemon {
         members.sort_by(|a, b| (a.1.vm_index, a.0).cmp(&(b.1.vm_index, b.0)));
         let vm_ids: Vec<String> = members.iter().map(|(id, _)| (*id).clone()).collect();
 
+        if members
+            .iter()
+            .any(|(_, e)| e.vm.backend() == Backend::Firecracker)
+        {
+            return Self::warp_clock_fc(cluster_id, delta_ms, &mut members, vm_ids);
+        }
         if let Some(message) = deny_non_native_members(
             members.iter().map(|(id, e)| (id.as_str(), &e.vm)),
             "warp_clock",
@@ -5023,6 +3679,52 @@ impl Daemon {
         }
     }
 
+    /// [`Self::warp_clock`] for a Firecracker cluster: the same lockstep
+    /// and reply, through fds taken from each jailed VMM
+    /// ([`crate::fc::warp_clock_lockstep`]). A cluster mixing backends is
+    /// refused — one lockstep pause cannot span both.
+    fn warp_clock_fc(
+        cluster_id: &str,
+        delta_ms: u64,
+        members: &mut [(&String, &mut VmEntry)],
+        vm_ids: Vec<String>,
+    ) -> Response {
+        let mut targets = match members
+            .iter_mut()
+            .map(|(id, e)| {
+                e.vm.as_fc_mut().map_err(|_| {
+                    format!(
+                        "warp_clock({cluster_id}): VM {id} is native on a Firecracker \
+                         cluster — one lockstep pause cannot span two backends"
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()
+        {
+            Ok(t) => t,
+            Err(message) => return Response::Error { message },
+        };
+        let latency =
+            match crate::fc::warp_clock_lockstep(&mut targets, Duration::from_millis(delta_ms)) {
+                Ok(latency) => latency,
+                Err(e) => {
+                    return Response::Error {
+                        message: format!("warp_clock({cluster_id}, +{delta_ms}ms): {e}"),
+                    }
+                }
+            };
+        log::info!(
+            "warped firecracker cluster {cluster_id} by {delta_ms}ms across {} VMs in {latency:?}",
+            vm_ids.len()
+        );
+        Response::Warped {
+            cluster_id: cluster_id.to_string(),
+            vm_ids,
+            delta_ms,
+            latency_ns: u64::try_from(latency.as_nanos()).unwrap_or(u64::MAX),
+        }
+    }
+
     /// Change the dilation factor of every VM on `cluster_id`, atomically
     /// under pause.
     ///
@@ -5059,15 +3761,8 @@ impl Daemon {
             let vm_ids: Vec<String> = (0..tree_members.len())
                 .map(|i| format!("{cluster_id}#{i}"))
                 .collect();
-            let mut natives = match native_vms_mut(tree_members) {
-                Ok(v) => v,
-                Err(e) => {
-                    return Response::Error {
-                        message: e.to_string(),
-                    }
-                }
-            };
-            return match crate::vm::set_dilation_lockstep(&mut natives, factor) {
+            let mut targets: Vec<&mut Guest> = tree_members.iter_mut().collect();
+            return match crate::guest::set_dilation_lockstep(&mut targets, factor) {
                 // Tree members have no CreateVm CFS cgroup to reattach.
                 Ok(latency) => Self::dilation_set(cluster_id, vm_ids, factor, latency),
                 Err(e) => Response::Error {
@@ -5079,25 +3774,8 @@ impl Daemon {
         members.sort_by(|a, b| (a.1.vm_index, a.0).cmp(&(b.1.vm_index, b.0)));
         let vm_ids: Vec<String> = members.iter().map(|(id, _)| (*id).clone()).collect();
 
-        if let Some(message) = deny_non_native_members(
-            members.iter().map(|(id, e)| (id.as_str(), &e.vm)),
-            "set_dilation",
-        ) {
-            return Response::Error { message };
-        }
-        let mut targets: Vec<&mut crate::vm::Vm> = match members
-            .iter_mut()
-            .map(|(_, e)| e.vm.as_native_mut())
-            .collect()
-        {
-            Ok(t) => t,
-            Err(e) => {
-                return Response::Error {
-                    message: e.to_string(),
-                }
-            }
-        };
-        let latency = match crate::vm::set_dilation_lockstep(&mut targets, factor) {
+        let mut targets: Vec<&mut Guest> = members.iter_mut().map(|(_, e)| &mut e.vm).collect();
+        let latency = match crate::guest::set_dilation_lockstep(&mut targets, factor) {
             Ok(latency) => latency,
             Err(e) => {
                 return Response::Error {
@@ -5132,16 +3810,7 @@ impl Daemon {
                 message: format!("set_dilation: no VM on cluster {cluster_id}"),
             };
         };
-        let vm = match guest.as_native_mut() {
-            Ok(vm) => vm,
-            Err(e) => {
-                return Response::Error {
-                    message: format!("set_dilation({cluster_id}, x{factor}): {e}"),
-                };
-            }
-        };
-        let mut natives = [vm];
-        match crate::vm::set_dilation_lockstep(&mut natives, factor) {
+        match crate::guest::set_dilation_lockstep(&mut [guest], factor) {
             Ok(latency) => {
                 Self::dilation_set(cluster_id, vec![format!("{cluster_id}#0")], factor, latency)
             }
@@ -5565,10 +4234,16 @@ impl Daemon {
             drives,
             net,
             track_dirty_pages: true,
+            share_load_mem: config.fc_shared_load_mem,
+            pci: config.transport == Transport::Pci,
         };
         let mut fc = crate::fc::FcVm::create(&fc_config, tap).map_err(|e| e.to_string())?;
         fc.start()
             .map_err(|e| format!("start Firecracker tree root: {e}"))?;
+        if let Some(factor) = config.dilation {
+            fc.dilate_running(factor)
+                .map_err(|e| format!("dilate Firecracker tree root: {e}"))?;
+        }
         let agent = fc
             .connect_agent(Duration::from_secs(90))
             .map_err(|e| format!("guest agent never became ready: {e}"))?;
@@ -5689,6 +4364,13 @@ impl Daemon {
                     .to_string(),
             };
         }
+        if config.fc_shared_load_mem && config.backend != Backend::Firecracker {
+            return Response::Error {
+                message: "tree_create: fc_shared_load_mem is a Firecracker option; native \
+                          siblings already map one keyframe file"
+                    .to_string(),
+            };
+        }
         let tree_id = match self.mint_tree_id(tree_id) {
             Ok(id) => id,
             Err(message) => return Response::Error { message },
@@ -5704,18 +4386,15 @@ impl Daemon {
             Err(message) => return Response::Error { message },
         };
         let root_dir = tree_root_dir().join(&tree_id);
-        let (tree, root_id) = match SnapshotTree::new_guest(
-            root,
-            root_dir,
-            budget.unwrap_or_else(default_tree_budget),
-        ) {
-            Ok(v) => v,
-            Err(e) => {
-                return Response::Error {
-                    message: format!("SnapshotTree::new: {e}"),
+        let (tree, root_id) =
+            match SnapshotTree::new_guest(root, root_dir, crate::wire::budget_or_default(budget)) {
+                Ok(v) => v,
+                Err(e) => {
+                    return Response::Error {
+                        message: format!("SnapshotTree::new: {e}"),
+                    }
                 }
-            }
-        };
+            };
         // The pre-snapshot connection has served its purpose (see
         // boot_tree_member) — the snapshot has been taken.
         drop(agent);
@@ -6002,6 +4681,7 @@ impl Daemon {
                 cluster_id: _,
                 vm_index: _,
                 pod_netns: _,
+                snap: _,
             } = entry;
             if let Some(cg) = cpu_cgroup {
                 cgroups.push(cg);
@@ -6018,7 +4698,7 @@ impl Daemon {
         let result = ClusterSnapshotTree::new_cluster(
             root,
             root_dir,
-            budget.unwrap_or_else(default_tree_budget),
+            crate::wire::budget_or_default(budget),
         );
         // Original vCPU threads are joined by the prepare swap inside
         // `new_cluster` (success or failure) — safe to remove the
@@ -6147,7 +4827,7 @@ impl Daemon {
         let (mut tree, root_id) = match ClusterSnapshotTree::new_cluster(
             root,
             root_dir,
-            budget.unwrap_or_else(default_tree_budget),
+            crate::wire::budget_or_default(budget),
         ) {
             Ok(v) => v,
             Err(e) => {
@@ -6757,7 +5437,7 @@ impl Daemon {
         }
         if config.backend != Backend::Native {
             return Err(format!(
-                "dilation_policy {} needs the native backend — Firecracker has no dilation ioctl",
+                "dilation_policy {} needs the native backend — it samples in-process vCPU state a Firecracker VM does not expose",
                 mode.as_str()
             ));
         }
@@ -6820,7 +5500,7 @@ impl Daemon {
         }
         if !tree.node_is_native(source_id) {
             return Err(format!(
-                "dilation_policy {} needs the native backend — Firecracker has no dilation ioctl",
+                "dilation_policy {} needs the native backend — it samples in-process vCPU state a Firecracker VM does not expose",
                 mode.as_str()
             ));
         }
@@ -7042,6 +5722,9 @@ impl Daemon {
                 pod_netns_attached: entry.pod_netns.is_some(),
                 agent_endpoint: Some(entry.vm.agent_endpoint()),
                 backend: entry.vm.backend(),
+                frozen: entry.snap.frozen,
+                liveness_exec: entry.snap.liveness_exec.clone(),
+                readiness_exec: entry.snap.readiness_exec.clone(),
             },
             // Index says the VM exists but the registry disagrees —
             // should be unreachable (both are updated under stop_vm).
@@ -7060,6 +5743,7 @@ impl Daemon {
         let Response::SandboxFound {
             ref vm_id,
             ref agent_endpoint,
+            frozen,
             ..
         } = found
         else {
@@ -7089,6 +5773,12 @@ impl Daemon {
             return Response::Error {
                 message: format!("sandbox {sandbox_id}: VM has no agent endpoint"),
             };
+        }
+        // A paused guest cannot answer the ping, and tearing down a
+        // sandbox because it was frozen on purpose would lose it.
+        if frozen {
+            log::info!("reattach_sandbox({sandbox_id}): VM {vm_id} is paused; not pinging");
+            return found;
         }
         // Liveness check outside any lock — the connect can
         // legitimately take a moment and must not stall the control
@@ -7396,14 +6086,6 @@ impl Daemon {
     }
 }
 
-/// Resolve the control-socket path from the environment: `K7D_SOCKET`
-/// if set, else [`DEFAULT_SOCKET`]. Used by both the daemon and
-/// clients (shim, tests) so they always agree.
-#[must_use]
-pub fn socket_path_from_env() -> String {
-    std::env::var("K7D_SOCKET").unwrap_or_else(|_| DEFAULT_SOCKET.to_string())
-}
-
 /// Resolve the tree storage root: `K7D_TREE_ROOT` if set, else
 /// [`DEFAULT_TREE_ROOT`].
 #[must_use]
@@ -7436,7 +6118,28 @@ fn write_sandbox_record(record: &SandboxRecord) -> Result<(), String> {
     std::fs::write(&tmp, json).map_err(|e| format!("write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path)
         .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), path.display()))?;
+    let mut perms = std::fs::metadata(&path)
+        .map_err(|e| format!("stat {}: {e}", path.display()))?
+        .permissions();
+    perms.set_mode(0o600);
+    std::fs::set_permissions(&path, perms).map_err(|e| format!("chmod {}: {e}", path.display()))?;
     Ok(())
+}
+
+/// `created_at_unix` of a sandbox's record, for rewriting it. A record
+/// that cannot be read is logged and dated now.
+fn read_sandbox_created(sandbox_id: &str) -> u64 {
+    let path = sandbox_record_path(sandbox_id);
+    let read = std::fs::read(&path)
+        .map_err(|e| e.to_string())
+        .and_then(|b| serde_json::from_slice::<SandboxRecord>(&b).map_err(|e| e.to_string()));
+    match read {
+        Ok(r) => r.created_at_unix,
+        Err(e) => {
+            log::warn!("read {}: {e}; rewriting it dated now", path.display());
+            crate::sandbox_snapshot::now_unix().unwrap_or(0)
+        }
+    }
 }
 
 /// Remove one sandbox's record file. Missing file is fine (record may
@@ -7485,50 +6188,6 @@ fn dump_node_guest<'a>(
 
 fn serial_dump_tree(tree_id: &str, node_id: &str, guest: &Guest) -> Response {
     serial_dump_guest(format!("{tree_id}/{node_id}"), guest)
-}
-
-/// Synchronous control-plane client (one Unix connection, JSON-lines).
-///
-/// Used by the containerd shim and by tests. Each [`Client::call`]
-/// writes one request line and reads one response line; the connection
-/// carries as many pairs as the caller wants.
-pub struct Client {
-    stream: UnixStream,
-}
-
-impl Client {
-    /// Connect to the daemon at `socket_path`.
-    pub fn connect(socket_path: &str) -> std::io::Result<Self> {
-        let stream = UnixStream::connect(socket_path)?;
-        Ok(Self { stream })
-    }
-
-    /// Connect using [`socket_path_from_env`].
-    pub fn connect_env() -> std::io::Result<Self> {
-        Self::connect(&socket_path_from_env())
-    }
-
-    /// Send one request and read its response. IO or serialization
-    /// failures are returned as `Err(String)`; a daemon-side failure
-    /// comes back as `Ok(Response::Error { .. })`.
-    pub fn call(&mut self, req: &Request) -> Result<Response, String> {
-        let mut line = serde_json::to_string(req).map_err(|e| format!("serialize request: {e}"))?;
-        line.push('\n');
-        self.stream
-            .write_all(line.as_bytes())
-            .and_then(|()| self.stream.flush())
-            .map_err(|e| format!("write to k7d control socket: {e}"))?;
-
-        let mut reader = BufReader::new(&self.stream);
-        let mut resp_line = String::new();
-        reader
-            .read_line(&mut resp_line)
-            .map_err(|e| format!("read from k7d control socket: {e}"))?;
-        if resp_line.is_empty() {
-            return Err("k7d closed the control connection".to_string());
-        }
-        serde_json::from_str(resp_line.trim()).map_err(|e| format!("parse k7d response: {e}"))
-    }
 }
 
 /// Serve the control plane on `socket_path` until `shutdown` is set.
@@ -7795,6 +6454,120 @@ mod tests {
     use super::*;
 
     #[test]
+    fn hello_accepts_this_version_and_one_behind_and_names_a_refusal() {
+        let daemon = Daemon::new();
+        let current = k7d_proto::CONTROL_PROTO_VERSION;
+        match daemon.handle(Request::Hello {
+            proto: k7d_proto::CONTROL_PROTO_NAME.to_string(),
+            version: current,
+        }) {
+            Response::Hello {
+                proto,
+                version,
+                daemon_version,
+            } => {
+                assert_eq!(proto, k7d_proto::CONTROL_PROTO_NAME);
+                assert_eq!(version, current);
+                assert!(!daemon_version.is_empty());
+            }
+            other => panic!("hello: {other:?}"),
+        }
+        match daemon.handle(Request::Hello {
+            proto: k7d_proto::CONTROL_PROTO_NAME.to_string(),
+            version: current.saturating_sub(1),
+        }) {
+            Response::Hello { version, .. } => assert_eq!(version, current),
+            other => panic!("hello one behind: {other:?}"),
+        }
+        match daemon.handle(Request::Hello {
+            proto: k7d_proto::CONTROL_PROTO_NAME.to_string(),
+            version: current + 1,
+        }) {
+            Response::Error { message } => {
+                assert!(message.contains(&current.to_string()), "{message}");
+                assert!(message.contains(&(current + 1).to_string()), "{message}");
+            }
+            other => panic!("hello ahead: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hello_fixture_two_behind_is_refused_by_the_daemon() {
+        let raw = include_str!("../../k7d-proto/fixtures/control-hello-two-behind.json");
+        let hello: Request = serde_json::from_str(raw).expect("fixture hello");
+        let Request::Hello { version, .. } = hello else {
+            panic!("fixture is not a hello: {raw}");
+        };
+        assert_eq!(version, k7d_proto::CONTROL_PROTO_VERSION - 2);
+        match Daemon::new().handle(Request::Hello {
+            proto: k7d_proto::CONTROL_PROTO_NAME.to_string(),
+            version,
+        }) {
+            Response::Error { message } => {
+                assert!(
+                    message.contains(&k7d_proto::CONTROL_PROTO_VERSION.to_string()),
+                    "{message}"
+                );
+                assert!(message.contains(&version.to_string()), "{message}");
+                assert!(
+                    message.contains(&(k7d_proto::CONTROL_PROTO_VERSION - 1).to_string()),
+                    "{message}"
+                );
+            }
+            other => panic!("hello two behind: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn capabilities_names_both_backends_and_does_not_hide_a_probe_failure() {
+        let Response::Capabilities {
+            backends,
+            dilation_probe_error,
+        } = Daemon::new().handle(Request::Capabilities)
+        else {
+            panic!("capabilities did not answer");
+        };
+        let native = backends
+            .iter()
+            .find(|b| b.kind == Backend::Native)
+            .expect("native row");
+        let fc = backends
+            .iter()
+            .find(|b| b.kind == Backend::Firecracker)
+            .expect("firecracker row");
+        assert!(
+            native.capabilities.fork_live
+                && native.capabilities.pause
+                && native.capabilities.snapshot
+                && native.capabilities.rollback
+                && native.capabilities.virtio_fs
+                && native.capabilities.ksm
+                && native.capabilities.share_memory
+        );
+        assert!(
+            fc.capabilities.fork_live
+                && fc.capabilities.clock_warp
+                && fc.capabilities.dilation
+                && fc.capabilities.vm_isolation
+        );
+        assert!(!fc.capabilities.virtio_fs);
+        assert!(!fc.capabilities.ksm);
+        assert!(!fc.capabilities.share_memory);
+        assert!(!native.capabilities.vm_isolation);
+        assert!(!native.capabilities.snapshot_export && !fc.capabilities.snapshot_export);
+        assert!(!native.capabilities.fork_cross_node && !fc.capabilities.replicate);
+        assert!(!native.capabilities.guest_debug && !fc.capabilities.guest_debug);
+        assert_eq!(
+            native.capabilities.dilation_kvm_patch,
+            dilation_probe_error.is_none()
+        );
+        assert_eq!(
+            fc.capabilities.dilation_kvm_patch,
+            dilation_probe_error.is_none()
+        );
+    }
+
+    #[test]
     fn vm_config_missing_backend_deserialises_to_native() {
         let cfg: VmConfig = serde_json::from_str(r#"{"memory_mb":256}"#).unwrap();
         assert_eq!(cfg.backend, Backend::Native);
@@ -7802,43 +6575,25 @@ mod tests {
 
     #[test]
     fn create_vm_firecracker_rejects_devices_it_cannot_honour() {
-        // Every one of these must be named in the error rather than
-        // dropped: a pod that asked for a disk and got a VM without one
-        // fails later, in the guest, as a missing mount.
-        for (cfg, want) in [
-            (
-                VmConfig {
-                    virtiofs: vec![ShareConfig {
-                        host_dir: "/tmp".to_string(),
-                        guest_mount: "/mnt".to_string(),
-                        readonly: true,
-                    }],
-                    ..VmConfig::default()
-                },
-                "virtiofs",
-            ),
-            (
-                VmConfig {
-                    dilation: Some(4),
-                    ..VmConfig::default()
-                },
-                "dilation",
-            ),
-            (
-                VmConfig {
-                    transport: Transport::Pci,
-                    ..VmConfig::default()
-                },
-                "transport=pci",
-            ),
-        ] {
-            let err = deny_fc_unsupported(&cfg).expect_err("must be refused");
-            assert_eq!(
-                err,
-                format!("{want} is not supported on backend Firecracker")
-            );
-        }
+        // Named in the error rather than dropped: a pod that asked for a
+        // hostPath mount and got a VM without one fails later, in the
+        // guest, as a missing mount.
+        let err = deny_fc_unsupported(&VmConfig {
+            virtiofs: vec![ShareConfig {
+                host_dir: "/tmp".to_string(),
+                guest_mount: "/mnt".to_string(),
+                readonly: true,
+            }],
+            ..VmConfig::default()
+        })
+        .expect_err("must be refused");
+        assert_eq!(err, "virtiofs is not supported on backend Firecracker");
         deny_fc_unsupported(&VmConfig::default()).expect("a plain FC VM is fine");
+        deny_fc_unsupported(&VmConfig {
+            dilation: Some(4),
+            ..VmConfig::default()
+        })
+        .expect("dilation is set on a booted Firecracker VM through its VM fd");
 
         // Disks are drives on this backend — they must
         // no longer be refused.

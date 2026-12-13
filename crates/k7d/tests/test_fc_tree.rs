@@ -23,10 +23,9 @@ use std::process::{Child, Command};
 use std::time::{Duration, Instant};
 
 use k7d::api::AgentClient;
-use k7d::control::{BlockDeviceConfig, Client, Request, Response, VmConfig};
+use k7d::control::{BlockDeviceConfig, Client, Request, Response, TreeBudget, VmConfig};
 use k7d::fc::snapshot::{extent_sharing, is_cow};
 use k7d::guest::{AgentEndpoint, Backend};
-use k7d::tree::TreeBudget;
 
 /// A forked child must answer `ping` this soon after `fork_batch`
 /// returns.
@@ -503,7 +502,7 @@ fn fork_suite(mode: Option<&str>) {
     // `full` the number is recorded and not asserted (LATENCY_BUDGETS).
     if mode.is_none() {
         assert!(
-            per_child < PER_CHILD_BUDGET,
+            k7d::latency::within_budget(per_child, PER_CHILD_BUDGET, "per child"),
             "fork_batch n=2 took {batch:?} ({per_child:?} per child)"
         );
     }
@@ -672,7 +671,10 @@ fn test_fc_tree_rollback_is_the_point_and_clock_is_realtime() {
 
     let (child_id, child_ep, took) = rollback(&guard, &tree_id, "root", "again");
     println!("FC-LATENCY rollback: {took:?}");
-    assert!(took < PER_CHILD_BUDGET, "rollback took {took:?}");
+    assert!(
+        k7d::latency::within_budget(took, PER_CHILD_BUDGET, "rollback"),
+        "rollback took {took:?}"
+    );
     let mut child = agent(&child_ep, CHILD_READY);
     let host_now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -751,9 +753,18 @@ fn test_fc_tree_latency_table() {
         fork8_t / 8,
         ready8.iter().max().unwrap()
     );
-    assert!(fork1_t < PER_CHILD_BUDGET, "fork n=1 {fork1_t:?}");
-    assert!(fork8_t / 8 < PER_CHILD_BUDGET, "fork n=8 {fork8_t:?}");
-    assert!(rollback_t < PER_CHILD_BUDGET, "rollback {rollback_t:?}");
+    assert!(
+        k7d::latency::within_budget(fork1_t, PER_CHILD_BUDGET, "fork n=1"),
+        "fork n=1 {fork1_t:?}"
+    );
+    assert!(
+        k7d::latency::within_budget(fork8_t / 8, PER_CHILD_BUDGET, "fork n=8 per child"),
+        "fork n=8 {fork8_t:?}"
+    );
+    assert!(
+        k7d::latency::within_budget(rollback_t, PER_CHILD_BUDGET, "rollback"),
+        "rollback {rollback_t:?}"
+    );
     // Every child of one point shares that point's extents.
     let restore = restore_mem_of(&vm_dir_of(&root_ep));
     for (_, ep) in &eight {
@@ -763,10 +774,13 @@ fn test_fc_tree_latency_table() {
 
 // ── Refusals ─────────────────────────────────────────────────────────
 
-/// Suspend and dilation have no Firecracker implementation;
-/// both must fail naming the backend rather than degrade.
+/// Suspend has no Firecracker implementation and must fail naming the
+/// backend. A dilated fork works on a host carrying the KVM patch's
+/// foreign-caller attribute and must fail naming that patch elsewhere —
+/// never come up at x1 (`test_dilation.rs` measures the rate itself).
 #[test]
-fn test_fc_tree_refuses_suspend_and_dilation() {
+fn test_fc_tree_refuses_suspend_and_gates_dilation() {
+    let patched = k7d::vm::host_dilation_foreign().expect("probe /dev/kvm");
     let guard = spawn_daemon("refuse", None);
     let (tree_id, _) = create_tree(&guard, "refuse");
     match call(
@@ -793,11 +807,12 @@ fn test_fc_tree_refuses_suspend_and_dilation() {
             dilation_config: None,
         },
     ) {
-        Response::Error { message } => assert!(
-            message.contains("Firecracker") && message.contains("dilation"),
-            "{message}"
+        Response::TreeForked { .. } if patched => {}
+        Response::Error { message } if !patched => assert!(
+            message.contains("KVM_VM_DILATION_FOREIGN") && message.contains("install.sh"),
+            "a dilated FC fork on stock modules must name the patch: {message}"
         ),
-        other => panic!("dilation on an FC node must be refused: {other:?}"),
+        other => panic!("dilated FC fork with foreign support={patched}: {other:?}"),
     }
 }
 

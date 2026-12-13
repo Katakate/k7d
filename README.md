@@ -1,26 +1,31 @@
 # k7d
 
-Fork a live Kubernetes cluster. A copy-on-write fork of a running 3-node k3s cluster takes about 105 ms on the minimal CI guest and about 1.1 s on Ubuntu k3s with Cilium and Tetragon. Nothing inside reboots. Fifty forks share one machine's RAM until they diverge.
+Sandboxed Kubernetes clusters. Fork · Rewind · Fast-forward.
 
-[![docs](https://img.shields.io/badge/docs-docs.katakate.org-blue)](https://docs.katakate.org/k7d)
+[![ci](https://github.com/Katakate/k7d/actions/workflows/ci.yml/badge.svg)](https://github.com/Katakate/k7d/actions/workflows/ci.yml)
+[![docs](https://img.shields.io/badge/docs-k7d.org-blue)](https://k7d.org/k7d)
 [![release](https://img.shields.io/github/v/release/Katakate/k7d)](https://github.com/Katakate/k7d/releases)
 [![license](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
 [![verification](https://img.shields.io/badge/verified-Kani%20%2F%20Aeneas-informational.svg)](#verification)
 
-k7d is a small Rust VMM (about 8k lines for the machine, 13k with live fork and the clock owner; see [Size](#size)) with one primitive: pause a set of KVM guests, map their memory copy-on-write, give the copy its own L2 bridge with the same addresses, and resume both. Applied to a whole cluster, that primitive gives you many byte-identical copies of a running Kubernetes system, each on its own bridge, each paying only for the pages it changes.
+<p align="center">
+  <img src="assets/brand/png/k7d-social-1280x640.png" alt="k7d: sandboxed Kubernetes clusters. Fork, rewind, fast-forward." width="800">
+</p>
 
-Every latency figure in this repository is an integration-test assertion, not a benchmark paste. See [LATENCY_BUDGETS.md](LATENCY_BUDGETS.md) and the [benchmark write-up](docs/blog/2026-08-07-k7d-cluster-fork-benchmark.md).
+k7d is a microVM runtime and fork engine. It boots a VM or a cluster once, then forks the running system: memory, disks, IPs, TLS sessions, and TCP. On the native backend, forks share memory until they diverge. A daemon manages forks as a tree under a RAM and disk budget (`fork_batch`, `rollback`, `protect`, `prune`, `auto_evict`). Guest-clock control compresses waiting. The default backend is native (`k7`). `k7-fc` is stock Firecracker, one jailed process per VM.
+
+A budget below is what the named test asserts. A typical is what that run recorded in [LATENCY_BUDGETS.md](LATENCY_BUDGETS.md). Firecracker rows measured on a debug build are marked as such.
 
 ## What it is for
 
-Any workflow that needs many copies of a running system that start from exactly the same state.
+Any workflow that needs many copies of a running system from the same cut.
 
-- **RL environments and agent evaluation.** GRPO and other group-relative methods compare rewards within a group; forks give every member the same etcd revision, the same caches, the same half-finished reconcile loop. The daemon manages forks as a tree under a RAM and disk budget: `fork_batch`, `rollback`, `protect`, `prune`, `auto_evict`. A minimal trainer-side client is in [`examples/cluster-tree-search/`](examples/cluster-tree-search/); the gym and MCP server are in [`gym/`](gym/) and [`examples/k7d-mcp/`](examples/k7d-mcp/).
-- **Runtime security testing.** Run the same attack in N copies and compare what Tetragon or a network policy reports in each. The Ubuntu guest ships Cilium and Tetragon; `test_ubuntu_tetragon_fork_event_diff` is the proving test.
-- **Platform and scheduler testing.** Fork a cluster with mock GPUs (device plugin, per-pod DCGM, flavors and topology), Kueue, JobSet, KubeRay, RayJob or Kubeflow Trainer installed, and replay job storms against the copy. See the `test_ubuntu_ml_*` suites under [`crates/k7d/tests/`](crates/k7d/tests/).
-- **Agent sandboxes.** The same engine warm-forks a single VM in about 5 ms, and pods can run as k7d VMs through `runtimeClassName: k7` or `k7-fc`. For Kubernetes-orchestrated sandboxes with a Python SDK, see [Katakate k7](https://github.com/Katakate/k7).
+- **RL environments and agent evaluation.** Forks start from the same etcd revision, the same caches, and the same half-finished reconcile. A trainer-side client is in [`examples/cluster-tree-search/`](examples/cluster-tree-search/); the gym and MCP server are in [`gym/`](gym/) and [`examples/k7d-mcp/`](examples/k7d-mcp/).
+- **Runtime security testing.** Run one attack in N copies. `test_ubuntu_tetragon_fork_event_diff` forks an Ubuntu k3s cluster with Cilium and Tetragon and diffs the events.
+- **Platform and scheduler testing.** Fork a cluster that already has mock GPUs, Kueue, JobSet, KubeRay, RayJob, or Kubeflow Trainer. The proving tests are `test_ubuntu_ml_*` under [`crates/k7d/tests/`](crates/k7d/tests/). Forking several clusters as one unit is tested: `test_ubuntu_two_clusters_one_network_fork`, `test_ubuntu_multikueue_storm_fork` (MultiKueue), and `test_ubuntu_clustermesh_fork` (Cilium Cluster Mesh).
+- **Agent sandboxes.** `test_agent_sandbox_k7` and `test_agent_sandbox_k7_fc` run a pod as a k7d VM through `runtimeClassName: k7` or `k7-fc`. A native warm fork of a small guest is about 5 ms (`test_fork_warm_under_50ms`). For Kubernetes-orchestrated sandboxes with a Python SDK, see [Katakate k7](https://github.com/Katakate/k7).
 
-k7d also owns the guest clock. Episodes that are mostly waiting (probe periods, backoffs, reconcile ticks) can be compressed: lockstep clock jumps with no fidelity cost (1.83x on a 3-node k3s episode), or continuous dilation at up to 8x wall time with a carried KVM patch. Compute is never compressed, only waiting. Details on the [docs site](https://docs.katakate.org/k7d).
+On the native backend, k7d owns the guest clock. Only waiting is compressible. Compute does not speed up. Lockstep jumps are `test_warp_clock_moves_a_live_cluster_in_lockstep`. A recorded `warp_bench` (native, 3-node Ubuntu k3s, one bare-metal node, three runs per arm) measured 1.83× wall time on the jump-only arm, with a fidelity delta of zero. Continuous dilation needs the carried KVM patch: `test_dilation_single_vm_runs_guest_time_8x` asserts that guest clocks advance at 8× wall. Firecracker refuses warp and dilation (`test_fc_tree_refuses_suspend_and_dilation`).
 
 ## Quickstart
 
@@ -42,32 +47,52 @@ To build from source: Rust and Docker, then `make release`. To run Kubernetes po
 
 ## How it works
 
-A fork is a short critical section on the source: pause every vCPU, drain in-flight virtio I/O, read the dirty bitmap (KVM dirty log plus device-written pages), map the child's RAM as a copy-on-write view of the parent and copy only the dirty pages, create a new bridge replaying the source's IPs and MACs, restore vCPUs and timers with `KVM_SET_CLOCK`, resume. From inside the guest nothing moved: same addresses, same TLS, same TCP.
+A fork pauses the set of VMs together, drains in-flight virtio I/O, and resumes both sides from that cut. Each network lives in its own netns. The fork replays the source's IPs and MACs on a new bridge and takes a new vsock CID. The source keeps its CID. Memory and disks are copy-on-write. The daemon is split into a root node broker and a VM broker running as uid `k7d` (`K7D_PRIVSEP` defaults on).
 
-The non-obvious parts, and the roughly 200 bugs that had to be fixed to make "byte-identical" true, are in [CHALLENGES.md](CHALLENGES.md). Architecture and concepts are on the [docs site](https://docs.katakate.org/k7d).
+Lean checks the snapshot-tree model, not the VMM. `verif/Verif/TreeEviction.lean` proves which nodes the eviction policy may pick, that the RAM loop terminates, and that it stops under budget or with only protected live nodes. Kani checks selected `unsafe` and address-arithmetic harnesses. Neither is a proof of the fork or of the guest. The bugs behind keeping addresses, TLS, and TCP are in [CHALLENGES.md](CHALLENGES.md). Architecture is on the [docs site](https://k7d.org/k7d).
+
+## Backends
+
+Native keeps every VM of a tree in one process: a fork is a memory copy, cross-VM operations stay in-process, and the VMM is code this repository can change. Firecracker gives each VM a jail and audited code. The default is native, because Firecracker is not at parity on the rows below. The choice is the serde default of `VmConfig.backend`. There is no separate decision record.
+
+### Today
+
+| | Native `k7` (default) | Firecracker `k7-fc` |
+|---|---|---|
+| Process | one process for the tree | stock Firecracker under its jailer, one VM each |
+| Warm fork | ~5 ms typical, minimal guest, budget 50 ms. `test_fork_warm_under_50ms` | debug build, 256 MiB busybox: `fork_batch` of one child, 190 ms (budget 500 ms). `test_fc_tree_latency_table` |
+| Cluster fork | yes; see Measured | debug build, 3 × 256 MiB busybox: ~0.67 s. `test_fc_cluster_fork_ping_and_skew_p99`. Ubuntu k3s on Firecracker: not yet tested |
+| Shared guest RAM | copy-on-write until a page is written | default is one reflink per child, and that does not share page cache. Opt-in `fc_shared_load_mem` hard-links the point file. `test_a_shared_load_mem_fork_child_maps_the_parents_point_under_the_split` checks the inode. No test asserts an smaps figure |
+| Guest clock | warp and dilation | unsupported. Create fails |
+| virtiofs | yes | unsupported. Create fails |
+| virtio PCI, RHCOS, OKD as the guest | yes. `test_pci_boot_fork_resume`, `test_rhcos_4_22_live_boots_on_virtio_pci_and_forks`, `test_okd_single_node_comes_up_on_virtio_pci_and_runs_a_pod` (single-node OKD 4.22) | `transport=pci` unsupported |
+| Several clusters as one fork, KubeVirt | not yet tested | not yet tested |
 
 ## Measured
 
-One bare-metal box: Ryzen 5 3600, 6 cores, 64 GiB, NVMe.
+Native, except the last two rows. Hosts are bare-metal x86_64 bare metal. The 2026-08-07 minimal-guest write-up used a Ryzen 5 3600, 6 cores, 64 GiB, NVMe ([benchmark note](docs/blog/2026-08-07-k7d-cluster-fork-benchmark.md)). Later dates are the ones [LATENCY_BUDGETS.md](LATENCY_BUDGETS.md) records. Full tables live there.
 
-| Guest | Fork | Source bring-up |
-|---|---|---|
-| Minimal CI guest (busybox / inner k3s) | ~105 ms | warm |
-| Ubuntu k3s + Cilium + Tetragon | ~1.1 s | 48 s |
-| Warm single-VM fork | ~5 ms | |
-| 50 x 3-VM cluster forks, shared pause | ~4.1 s | warm |
+| What | Guest | Typical | Budget the test asserts | Test |
+|---|---|---|---|---|
+| Warm fork, under 25% dirty | minimal CI guest, 256 MiB | ~5 ms | 50 ms | `test_fork_warm_under_50ms` |
+| 3-node inner k3s, with load churn | busybox | ~104 ms (2026-08-08) | 1 s | `test_inner_k3s_cluster_warm_fork_no_restart` |
+| 50 × 3-VM cluster-tree batch, net jail on | minimal | ~3.85 s, ~77 ms each (2026-08-24) | 20 s | `test_cluster_tree_fork_batch_50` |
+| Ubuntu k3s, 3 × 2 GiB, flannel | Ubuntu 24.04 | 488 ms (2026-08-19) | 1 s | `test_ubuntu_k3s_cluster_warm_fork_no_restart` |
+| Same cluster plus Cilium 1.16.10 | Ubuntu | 416 ms (2026-08-19) | 1 s | `test_ubuntu_cilium_datapath_fork` |
+| Same cluster plus Tetragon 1.7.0 | Ubuntu | 453 ms in the suite, 551 ms isolated | 1 s | `test_ubuntu_tetragon_fork_event_diff` |
+| One Ubuntu node, 2 GiB | Ubuntu 24.04 | ~112 ms (2026-08-18) | 250 ms | `test_ubuntu_guest_warm_fork` |
+| Firecracker `fork_batch` of one child, debug build | busybox, 256 MiB, Firecracker 1.16.1 | 190 ms (2026-09-08) | 500 ms | `test_fc_tree_latency_table` |
+| Firecracker 3-member cluster fork, debug build | busybox, 256 MiB each | ~0.67 s | recorded, no tight ceiling | `test_fc_cluster_fork_ping_and_skew_p99` |
+
+Older notes say ~1.1 s for Ubuntu k3s with Cilium and Tetragon, and ~4.1 s for the 50-cluster batch. Those are not the current rows. The Tetragon and Cilium lines above replace the 1.1 s figure. The 4.1 s figure is the pre-reflink baseline; the 2026-08-24 row replaces it.
 
 ## Supported
 
-Inside a forked cluster: k3s control plane with N nodes, Flannel or Cilium, CoreDNS, Ingress, PVCs, NetworkPolicy, HPA, embedded etcd, ArgoCD, Longhorn, Tetragon, and an ML platform fixture with mock GPUs, Kueue, JobSet, KubeRay, RayJob, Kubeflow Trainer and soft-RoCE. Each row has a proving integration test in [`crates/k7d/tests/`](crates/k7d/tests/).
+Inside a forked cluster on the native backend, with a proving test in [`crates/k7d/tests/`](crates/k7d/tests/): k3s with N nodes, Flannel or Cilium, CoreDNS, Ingress, PVCs, NetworkPolicy, HPA, embedded etcd, ArgoCD, Longhorn, Tetragon, and a mock-GPU fixture (device plugin, per-pod DCGM, Kueue, JobSet, KubeRay, RayJob, Kubeflow Trainer, soft-RoCE).
 
-Two VMM backends: native (in-process, ~5 ms single-VM fork, time warp, virtiofs) and Firecracker (stock jailer, for multi-tenant or hostile guests). One daemon, chosen per VM. See [Backends](https://docs.katakate.org/k7d/concepts/backends).
-
-Not supported today: nested `hostNetwork` pods, cross-node fork, non-x86_64 hosts.
+Not supported today: `hostNetwork: true` sandboxes (the shim refuses them), nested `hostNetwork` workloads in the inner-k3s fixture, a fork that spans hosts, and non-x86_64 hosts. Firecracker gaps are in the table above.
 
 ## Verification
-
-Selected critical paths are machine-checked: Kani bounded proofs over `unsafe` and address-arithmetic harnesses, and an Aeneas-to-Lean proof of the snapshot-tree budget and eviction model. This is not a claim that the runtime is proven.
 
 ```bash
 make kani
@@ -76,26 +101,31 @@ make verif-gen verif-build
 
 ## Size
 
-Counted by `make loc`: non-blank, non-comment lines outside test and Kani modules, grouped by an explicit file manifest that fails on any file it does not list.
+Counted by `make loc` on this tree: non-blank, non-comment lines outside test and Kani modules. The manifest fails if a file is not listed.
 
 | | Lines |
 |---|---:|
-| Machine: vCPU, KVM, boot, virtio-MMIO and PCI transports, blk / net / vsock, memory layout, snapshot | ~7.8k |
-| Live copy-on-write fork | ~2.5k |
-| Clock owner (warp, dilation) and virtio-fs | ~2.6k |
-| **VMM** | **~12.9k** |
-| Daemon: snapshot tree, control plane, privilege separation, Firecracker backend, host networking and storage | ~26k |
-| Shim and guest agent | ~6.4k |
+| Machine: vCPU, KVM, boot, virtio-MMIO and PCI, blk / net / vsock, memory layout, snapshot | 7,831 |
+| Live copy-on-write fork | 2,490 |
+| Clock owner (warp, dilation) | 1,800 |
+| virtio-fs | 752 |
+| **VMM** | **12,873** |
+| Daemon: snapshot tree, control plane, privilege separation, Firecracker backend, host networking and storage | 26,114 |
+| Shim | 4,426 |
+| Guest agent | 2,235 |
 
-For scale, `make loc-firecracker` applies the same rules to Firecracker's matching machine (x86_64, virtio-MMIO and PCI transports, blk / net / vsock, legacy devices, vCPU and VM state, builder, snapshot): about 30k lines, roughly 3.8 times k7d's machine, out of about 71k in the whole tree (`cc88013`, November 2026). Part of the difference is scope rather than economy. k7d uses the kernel's vhost-vsock where Firecracker has a 2.3k-line userspace device (without it the ratio is about 3.5); k7d's PCI bus is legacy INTx with no MSI-X or PCIe (those Firecracker files are left out of the count); and k7d has no ACPI, balloon, rate limiter, device metrics or aarch64. Firecracker is independently audited; k7d is not.
+`make loc-firecracker` was last run for the #329 size claim, against Firecracker `cc88013` (November 2026). It is not re-run here (`reference/firecracker` is not in this checkout). That run counted about 30k lines for Firecracker's matching machine, roughly 3.8 times k7d's machine, out of about 71k in the whole Firecracker tree. Part of the difference is scope. k7d uses the kernel's vhost-vsock where Firecracker has a 2.3k-line userspace device (without it the ratio was about 3.5). k7d's PCI bus is legacy INTx, with no MSI-X or PCIe, and those Firecracker files were left out of the count. k7d has no ACPI, balloon, rate limiter, device metrics, or aarch64. Firecracker is independently audited. k7d's own VMM is not.
 
 ## Security
 
-Native and Firecracker backends have different isolation stories; native is for fleets you control, Firecracker for guests that may try to escape. Single host, x86_64 Linux with KVM, no external security audit yet. See [SECURITY.md](SECURITY.md).
+Native is one trust domain per host: every VM of a tree shares the process. Firecracker is a jail per VM (uid, chroot, pid namespace, cgroup, Firecracker's seccomp). Sharing page cache (`fc_shared_load_mem`) and KSM are opt-in and same-tenant only. Both are cross-VM side channels. Turning KSM off does not close the others. There is no external audit of k7d's own VMM. See [SECURITY.md](SECURITY.md).
+
+In-guest Docker on CRI-O was tested on single-node OKD 4.22 in a VM with nested QEMU KVM, not bare metal. A3 used a 29Gi limit and a 25600 MiB heap, not 32 GiB.
 
 ## Learn more
 
-- Documentation: [docs.katakate.org/k7d](https://docs.katakate.org/k7d)
+- Documentation: [k7d.org/k7d](https://k7d.org/k7d)
+- Backends: [Backends](https://k7d.org/k7d/concepts/backends)
 - Demos and recordings: [docs/demo/](docs/demo/README.md)
 - Design notes on building k7d: [beci.me/blog](https://beci.me/blog)
 - Contributing: [CONTRIBUTING.md](CONTRIBUTING.md)

@@ -75,12 +75,20 @@ BUCKETS = [
     ]),
     ("control", "daemon", "Control socket, API, config, daemon main", [
         "crates/k7d/src/control.rs",
+        "crates/k7d/src/control/",
+        "crates/k7d/src/sandbox_snapshot.rs",
         "crates/k7d/src/api.rs",
+        "crates/k7d/src/wire.rs",
+        "crates/k7d-proto/src/",
         "crates/k7d/src/config.rs",
         "crates/k7d/src/main.rs",
         "crates/k7d/src/lib.rs",
         "crates/k7d/src/latency.rs",
         "crates/k7d/src/guest.rs",
+        "crates/k7d/src/cpu_profile.rs",
+    ]),
+    ("bundle", "tools", "Snapshot export bundle and mover", [
+        "crates/k7d-bundle/src/",
     ]),
     ("security", "daemon", "Privsep brokers, spawner, seccomp, netjail, cgroup, KSM", [
         "crates/k7d/src/broker/",
