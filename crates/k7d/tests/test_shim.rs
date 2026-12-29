@@ -3031,6 +3031,226 @@ spec:
     let _ = kubectl_delete("pod", &src);
 }
 
+fn daemon_call(req: &k7d::control::Request) -> k7d::control::Response {
+    k7d::control::Client::connect_env()
+        .expect("connect k7d daemon")
+        .call(req)
+        .expect("k7d call")
+}
+
+fn pod_uid(pod: &str) -> String {
+    let out = std::process::Command::new("kubectl")
+        .args(["get", "pod", pod, "-o", "jsonpath={.metadata.uid}"])
+        .output()
+        .expect("kubectl get pod uid");
+    let uid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    assert!(!uid.is_empty(), "pod {pod} has no uid");
+    uid
+}
+
+/// The pod's CNI netns path, from the sandbox's runtime spec (what k7
+/// reads from the CRI state dir).
+fn pod_netns_path(sandbox_id: &str) -> String {
+    let out = std::process::Command::new("k3s")
+        .args(["crictl", "inspectp", sandbox_id])
+        .output()
+        .expect("crictl inspectp");
+    let v: serde_json::Value = serde_json::from_slice(&out.stdout).expect("inspectp json");
+    v.pointer("/info/runtimeSpec/linux/namespaces")
+        .and_then(|n| n.as_array())
+        .and_then(|n| {
+            n.iter()
+                .find(|ns| ns["type"] == "network")
+                .and_then(|ns| ns["path"].as_str())
+        })
+        .unwrap_or_else(|| panic!("sandbox {sandbox_id} has no network namespace path"))
+        .to_string()
+}
+
+fn replicate_fork(snap: &str, pod: &str) -> k7d::control::Response {
+    let sandbox_id = common::pod_sandbox_id(pod);
+    daemon_call(&k7d::control::Request::ReplicateFork {
+        snapshot_ids: vec![snap.to_string()],
+        pod_netns: Some(pod_netns_path(&sandbox_id)),
+        sandbox_id: Some(sandbox_id),
+        pod_uid: Some(pod_uid(pod)),
+        pod_namespace: Some("default".to_string()),
+    })
+}
+
+/// k7's resume: the replacement pod carries `k7.katakate.org/resume`
+/// and `k7.katakate.org/fork-of` (the keyframe id) and exists before
+/// `replicate_fork` names its sandbox. The shim must fork the imported
+/// keyframe at sandbox Create, never boot fresh, and `replicate_fork`
+/// then returns that VM (twice: k7 retries). It used to boot fresh and
+/// `replicate_fork` failed with `bridge <sandbox> already exists`.
+#[test]
+fn test_kubectl_resume_pod_forks_snapshot_before_replicate_fork() {
+    resume_pod_forks_snapshot_before_replicate_fork("k7");
+}
+
+/// The same resume on Firecracker, the backend of the two-node run that
+/// failed.
+#[test]
+fn test_kubectl_fc_resume_pod_forks_snapshot_before_replicate_fork() {
+    common::ensure_firecracker_installed();
+    resume_pod_forks_snapshot_before_replicate_fork("k7-fc");
+}
+
+fn resume_pod_forks_snapshot_before_replicate_fork(runtime_class: &str) {
+    use k7d::control::{Request, Response};
+    let _leak_guard = ensure_shim_installed();
+    common::ensure_pod_annotations_forwarded();
+    if runtime_class == "k7-fc" {
+        common::ensure_k7_fc_runtime_registered();
+    }
+
+    let src = common::unique_name("test-k7d-resume-a");
+    let resumed = common::unique_name("test-k7d-resume-b");
+    let fresh = common::unique_name("test-k7d-resume-c");
+    for p in [&src, &resumed, &fresh] {
+        let _ = kubectl_delete("pod", p);
+    }
+    let pod = |name: &str, annotations: &str| {
+        common::pin_to_local_node(&format!(
+            r#"
+apiVersion: v1
+kind: Pod
+metadata:
+  name: {name}
+  annotations:{annotations}
+spec:
+  runtimeClassName: {runtime_class}
+  restartPolicy: Never
+  containers:
+  - name: app
+    image: alpine:3.20
+    command: ["sleep", "infinity"]
+"#
+        ))
+    };
+
+    kubectl_apply(&pod(&src, " {}")).expect("apply source");
+    wait_for_pod_ready(&src, Duration::from_secs(120)).expect("source Running");
+    let marker = format!("resumed-{}", std::process::id());
+    kubectl_exec(
+        &src,
+        &["sh", "-c", &format!("echo {marker} > /dev/shm/marker")],
+    )
+    .expect("write marker in guest memory");
+
+    let src_sandbox = common::pod_sandbox_id(&src);
+    let snap = match daemon_call(&Request::SandboxSnapshot {
+        sandbox_id: Some(src_sandbox),
+        pod_uid: None,
+        name: format!("resume-{}", std::process::id()),
+        labels: std::collections::BTreeMap::new(),
+        if_name_exists: None,
+    }) {
+        Response::SnapshotTaken { snapshot_id, .. } => snapshot_id,
+        other => panic!("sandbox_snapshot: {other:?}"),
+    };
+
+    // Move the snapshot out and back in, as the second node sees it:
+    // export, copy the hold, drop the original, import the copy.
+    match daemon_call(&Request::SnapshotExport {
+        snapshot_id: snap.clone(),
+    }) {
+        Response::SnapshotExported { .. } => {}
+        other => panic!("snapshot_export {snap}: {other:?}"),
+    }
+    let staging = std::path::Path::new("/var/lib/k7d/replicate-staging").join(&resumed);
+    let _ = std::fs::remove_dir_all(&staging);
+    let copied = std::process::Command::new("cp")
+        .args(["-a", "--sparse=always"])
+        .arg(format!("/var/lib/k7d/exports/{snap}"))
+        .arg(&staging)
+        .status()
+        .expect("cp hold");
+    assert!(
+        copied.success(),
+        "copy export hold to {}",
+        staging.display()
+    );
+    let chowned = std::process::Command::new("chown")
+        .args(["-R", "--reference=/var/lib/k7d/replicate-staging"])
+        .arg(&staging)
+        .status()
+        .expect("chown staging");
+    assert!(chowned.success());
+    for req in [
+        Request::SnapshotExportRelease {
+            snapshot_id: snap.clone(),
+        },
+        Request::SandboxSnapshotDelete {
+            snapshot_id: snap.clone(),
+        },
+    ] {
+        let resp = daemon_call(&req);
+        assert!(
+            !matches!(resp, Response::Error { .. }),
+            "{}: {resp:?}",
+            req.op_name()
+        );
+    }
+    let _ = kubectl_delete("pod", &src);
+    match daemon_call(&Request::SnapshotImport {
+        dir: staging.to_string_lossy().into_owned(),
+    }) {
+        Response::SnapshotImported { snapshot_id } => assert_eq!(snapshot_id, snap),
+        other => panic!("snapshot_import: {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+
+    kubectl_apply(&pod(
+        &resumed,
+        &format!("\n    k7.katakate.org/resume: {snap}\n    k7.katakate.org/fork-of: {snap}"),
+    ))
+    .expect("apply resume pod");
+    wait_for_pod_ready(&resumed, Duration::from_secs(180)).expect("resume pod Running");
+    let vm_id = common::pod_vm_id(&resumed);
+    for attempt in ["first", "retry"] {
+        match replicate_fork(&snap, &resumed) {
+            Response::ReplicateForked { vm_ids } => assert_eq!(
+                vm_ids,
+                vec![vm_id.clone()],
+                "{attempt} replicate_fork must return the VM the shim forked"
+            ),
+            other => panic!("{attempt} replicate_fork {snap}: {other:?}"),
+        }
+    }
+    let seen = kubectl_exec(&resumed, &["cat", "/dev/shm/marker"]);
+    assert!(
+        matches!(seen, Ok(ref s) if s.trim() == marker),
+        "the resume pod booted fresh instead of forking {snap}: {seen:?}"
+    );
+    match daemon_call(&Request::SandboxPostFork {
+        sandbox_id: None,
+        pod_uid: Some(pod_uid(&resumed)),
+    }) {
+        Response::SandboxPostFork { vm_id: v, .. } => assert_eq!(v, vm_id),
+        other => panic!("sandbox_post_fork: {other:?}"),
+    }
+    let alive = kubectl_exec(&resumed, &["cat", "/dev/shm/marker"]).expect("exec after fork");
+    assert_eq!(alive.trim(), marker);
+
+    // A pod that booted fresh is refused, and its VM is left running.
+    kubectl_apply(&pod(&fresh, " {}")).expect("apply fresh pod");
+    wait_for_pod_ready(&fresh, Duration::from_secs(120)).expect("fresh pod Running");
+    match replicate_fork(&snap, &fresh) {
+        Response::Error { message } => assert!(
+            message.contains("k7.katakate.org/resume"),
+            "refusal must name the annotation: {message}"
+        ),
+        other => panic!("replicate_fork onto a fresh VM must be refused: {other:?}"),
+    }
+    kubectl_exec(&fresh, &["true"]).expect("fresh pod still runs");
+
+    let _ = kubectl_delete("pod", &fresh);
+    let _ = kubectl_delete("pod", &resumed);
+    let _ = daemon_call(&Request::SandboxSnapshotDelete { snapshot_id: snap });
+}
+
 /// Half-specified `fork-source-*` annotations fail
 /// sandbox Create loudly (events name the annotation keys).
 #[test]

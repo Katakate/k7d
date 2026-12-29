@@ -170,7 +170,7 @@
       ],
       "properties": {
         "backend": {
-          "description": "VMM engine this VM runs on.",
+          "description": "VMM engine this VM runs on. Absent in a reply from a daemon that predates the field: those VMs are native.",
           "default": "native",
           "allOf": [
             {
@@ -301,7 +301,7 @@
           ]
         },
         "backend": {
-          "description": "VMM engine this sandbox's VM runs on.",
+          "description": "VMM engine this sandbox's VM runs on. Absent in a reply from a daemon that predates the field: those VMs are native.",
           "default": "native",
           "allOf": [
             {
@@ -412,7 +412,7 @@
           "minimum": 0.0
         },
         "content_digest": {
-          "description": "`sha256:` plus 64 hex digits over the keyframe files.",
+          "description": "`sha256-v2:` plus 64 hex digits over the keyframe files. rc1 and rc2 stored `sha256:`, which is not this format.",
           "type": "string"
         },
         "created_at_unix": {
@@ -610,6 +610,93 @@
         "vm_id": {
           "description": "Its VM.",
           "type": "string"
+        }
+      }
+    },
+    {
+      "description": "Reply to `sandbox_post_fork`, after the guest has finished.",
+      "type": "object",
+      "required": [
+        "garp",
+        "hooks",
+        "hostname",
+        "machine_id",
+        "reseeded",
+        "sandbox_id",
+        "ssh_host_keys",
+        "status",
+        "vm_id"
+      ],
+      "properties": {
+        "garp": {
+          "description": "Interfaces a gratuitous ARP went out on.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hooks": {
+          "description": "`post-fork.d` scripts that ran, in order.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "hostname": {
+          "description": "Hostname set by this call. Empty: this op does not rename.",
+          "type": "string"
+        },
+        "machine_id": {
+          "description": "The new `/etc/machine-id`, without the trailing newline.",
+          "type": "string"
+        },
+        "reseeded": {
+          "description": "The CRNG was re-keyed from host entropy.",
+          "type": "boolean"
+        },
+        "sandbox_id": {
+          "description": "The sandbox.",
+          "type": "string"
+        },
+        "ssh_host_keys": {
+          "description": "Host key files regenerated. Empty when the guest has none.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "sandbox_post_fork"
+          ]
+        },
+        "vm_id": {
+          "description": "Its VM.",
+          "type": "string"
+        }
+      }
+    },
+    {
+      "description": "Reply to `usage`. Rows are ordered by `sandbox_id`.",
+      "type": "object",
+      "required": [
+        "sandboxes",
+        "status"
+      ],
+      "properties": {
+        "sandboxes": {
+          "description": "One row per sandbox. Empty when the daemon has none.",
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/SandboxUsageInfo"
+          }
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "sandbox_usage"
+          ]
         }
       }
     },
@@ -1524,6 +1611,95 @@
       }
     },
     {
+      "description": "Reply to `replicate_copy`.",
+      "type": "object",
+      "required": [
+        "holes",
+        "members",
+        "sent",
+        "skipped",
+        "status"
+      ],
+      "properties": {
+        "holes": {
+          "description": "Logical hole bytes that were not written.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "members": {
+          "description": "VM directories. One for a VM, one per member for a cluster.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "sent": {
+          "description": "Bytes written.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "skipped": {
+          "description": "Bytes already on the target, or extents that still match.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "replicate_copied"
+          ]
+        }
+      }
+    },
+    {
+      "description": "Reply to `replicate_restore`.",
+      "type": "object",
+      "required": [
+        "snapshot_ids",
+        "status"
+      ],
+      "properties": {
+        "snapshot_ids": {
+          "description": "One id per VM, in member order.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "status": {
+          "type": "string",
+          "enum": [
+            "replicate_restored"
+          ]
+        }
+      }
+    },
+    {
+      "description": "Reply to `replicate_fork`.",
+      "type": "object",
+      "required": [
+        "status",
+        "vm_ids"
+      ],
+      "properties": {
+        "status": {
+          "type": "string",
+          "enum": [
+            "replicate_forked"
+          ]
+        },
+        "vm_ids": {
+          "description": "New VM ids, in the same order as `snapshot_ids`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    {
       "description": "Generic success (e.g. `stop_vm`).",
       "type": "object",
       "required": [
@@ -1757,10 +1933,10 @@
       }
     },
     "Backend": {
-      "description": "VMM engine a VM is created on.\n\nSerde names are `\"native\"` and `\"firecracker\"`. Omitted fields deserialise as [`Backend::Native`].",
+      "description": "VMM engine a VM runs on.\n\nSerde names are `\"native\"` and `\"firecracker\"`. [`Default`] is [`Backend::Native`], which is what an omitted field means on a persisted record. A new create uses `default_create_backend` in `control` instead, and that is Firecracker.",
       "oneOf": [
         {
-          "description": "In-process KVM VMM (`crates/k7d/src/vm.rs`).",
+          "description": "In-process KVM VMM (`crates/k7d/src/vm.rs`). One trust domain per host: every VM of the host shares the daemon process.",
           "type": "string",
           "enum": [
             "native"
@@ -1861,14 +2037,14 @@
           ]
         },
         {
-          "description": "Erofs image keyed in [`IMAGES_DIR`]. `digest` is that cache key, not the sha256 of the erofs bytes.",
+          "description": "Erofs image. `digest` is the sha256 of its bytes, and [`IMAGES_DIR`]`/<digest>.erofs` is its name on import.",
           "type": "string",
           "enum": [
             "base_image"
           ]
         },
         {
-          "description": "Docker payload. `digest` is the content hash in the `docker-payload-<hash>.erofs` file name.",
+          "description": "Docker payload. `digest` is the sha256 of its bytes, and [`IMAGES_DIR`]`/docker-payload-<digest>.erofs` is its name on import.",
           "type": "string",
           "enum": [
             "docker_payload"
@@ -1965,7 +2141,7 @@
       }
     },
     "Capabilities": {
-      "description": "The capability bits of one backend.\n\nJSON names match k7 v1 one-to-one. Bits that are false here are operations this tree does not serve: cross-node fork, replicate, and migrate land with the replica ops, and snapshot export lands with the export bundle. Egress policy is CIDR, not FQDN.",
+      "description": "The capability bits of one backend.\n\nJSON names match k7 v1 one-to-one. Cross-node fork, replicate, and migrate stay false. Snapshot export is true: a snapshot can be copied without a dense dump, then restored and forked on the target. Egress policy is CIDR, not FQDN.",
       "type": "object",
       "required": [
         "clock-warp",
@@ -2064,7 +2240,7 @@
           "type": "boolean"
         },
         "snapshot-export": {
-          "description": "Export a snapshot as a bundle a mover can carry. Not in this tree.",
+          "description": "Copy a snapshot without a dense dump, then restore and fork it on the target.",
           "type": "boolean"
         },
         "virtio_fs": {
@@ -2176,7 +2352,7 @@
       ],
       "properties": {
         "cpuid_hash": {
-          "description": "Hex sha256 of the guest-visible CPUID leaves and the XSAVE mask. The preimage is not named by the spec; `k7d-bundle` documents the bytes it hashes.",
+          "description": "Hex sha256 of the guest-visible CPUID leaves and the XSAVE mask, after host APIC ids are cleared: leaf 1 `ebx` bits 31:24, leaf `0xB` and `0x1F` `edx`, and leaf `0x8000001E` `eax` and `ebx`. The preimage is not named by the spec; `k7d-bundle` documents the bytes it hashes.",
           "type": "string"
         },
         "family": {
@@ -2574,6 +2750,81 @@
         }
       }
     },
+    "SandboxRunState": {
+      "description": "Whether a sandbox's vCPUs are executing guest code.",
+      "oneOf": [
+        {
+          "description": "vCPUs are in guest code. Not paused.",
+          "type": "string",
+          "enum": [
+            "running"
+          ]
+        },
+        {
+          "description": "vCPUs are parked (`sandbox_pause` or `pause_vm`).",
+          "type": "string",
+          "enum": [
+            "paused"
+          ]
+        }
+      ]
+    },
+    "SandboxUsageInfo": {
+      "description": "One sandbox's resident memory, CPU time, and run state.\n\n`private_memory_bytes` is resident guest RAM that is not shared with a keyframe file. A cold boot is entirely private: its memfd is `MAP_SHARED`, and that sharing is not a keyframe. `shared_memory_bytes` is resident guest RAM still shared with a keyframe file. KSM pages are private here. They are shared with other processes, not with the keyframe.",
+      "type": "object",
+      "required": [
+        "cpu_time_ns",
+        "private_memory_bytes",
+        "sandbox_id",
+        "shared_memory_bytes",
+        "state",
+        "vm_id"
+      ],
+      "properties": {
+        "cpu_time_ns": {
+          "description": "Cumulative vCPU utime+stime, in nanoseconds.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "pod_uid": {
+          "description": "Pod UID, when the sandbox was created with one.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "private_memory_bytes": {
+          "description": "Resident guest RAM not shared with a keyframe, in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "sandbox_id": {
+          "description": "CRI sandbox id.",
+          "type": "string"
+        },
+        "shared_memory_bytes": {
+          "description": "Resident guest RAM still shared with a keyframe, in bytes.",
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0.0
+        },
+        "state": {
+          "description": "`running` or `paused`.",
+          "allOf": [
+            {
+              "$ref": "#/definitions/SandboxRunState"
+            }
+          ]
+        },
+        "vm_id": {
+          "description": "Daemon VM id.",
+          "type": "string"
+        }
+      }
+    },
     "SnapshotDisk": {
       "description": "One writable disk captured with the snapshot.",
       "type": "object",
@@ -2632,7 +2883,6 @@
       "description": "On-disk record of one named snapshot.",
       "type": "object",
       "required": [
-        "backend",
         "bytes_disk",
         "bytes_mem",
         "created_at_unix",
@@ -2647,7 +2897,8 @@
       ],
       "properties": {
         "backend": {
-          "description": "VMM engine; a snapshot loads only on the engine that wrote it.",
+          "description": "VMM engine; a snapshot loads only on the engine that wrote it.\n\nOmitted means native. A 0.11.0 record that leaves the field out, and any record written before the field existed, stays native.",
+          "default": "native",
           "allOf": [
             {
               "$ref": "#/definitions/Backend"
@@ -2667,7 +2918,7 @@
           "minimum": 0.0
         },
         "content_digest": {
-          "description": "`sha256:` plus 64 hex digits over the keyframe files (everything in the snapshot directory except the record file). Empty on a record written before the field existed.",
+          "description": "Content digest of the keyframe files (everything in the snapshot directory except this record). Current writers store `sha256-v2:` plus 64 hex digits. rc1 and rc2 stored `sha256:` over those files; that prefix is a different format and is not compared with `sha256-v2:`. Empty on a record written before the field existed.",
           "default": "",
           "type": "string"
         },
@@ -3071,7 +3322,7 @@
       ],
       "properties": {
         "backend": {
-          "description": "VMM engine this VM runs on.",
+          "description": "VMM engine this VM runs on. Absent in a reply from a daemon that predates the field: those VMs are native.",
           "default": "native",
           "allOf": [
             {

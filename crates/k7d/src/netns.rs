@@ -111,9 +111,7 @@ fn validate_netns(path: &Path) -> Result<(), NetnsError> {
 
 /// Run a command and surface stderr as a structured error.
 ///
-/// Uses [`run_capture`] internally so callers running inside a Tokio
-/// runtime (the shim) don't race the runtime's SIGCHLD reaper. See
-/// the [`run_capture`] docstring for the full background.
+/// Uses [`run_capture`], which waits for the right process.
 fn run(cmd: &str, args: &[&str]) -> Result<(), NetnsError> {
     let (status, _stdout, stderr) = run_capture(cmd, args)?;
     if !status.success() {
@@ -130,22 +128,13 @@ fn run(cmd: &str, args: &[&str]) -> Result<(), NetnsError> {
 ///
 /// ## Why not `std::process::Command::output()`
 ///
-/// Two independent reasons, both about *who* the child is.
-///
 /// In the daemon it is not a child at all: `spawner.rs` execs helpers
 /// from a process forked before the daemon's seccomp filter, so an `ip`
 /// invocation is the daemon's *grand*child and `waitpid` on it would
 /// fail with `ECHILD` even without a reaper in play. The spawner owns
 /// the wait.
 ///
-/// In the shim it is a child, but the shim's Tokio runtime installs a
-/// SIGCHLD handler that reaps every child via `waitpid(-1, …, WNOHANG)`.
-/// If ours exits before our thread calls `waitpid(pid)`, Tokio has
-/// already collected the status and `waitpid` returns `ECHILD` —
-/// which surfaced as `"netns IO: No child processes (os error 10)"` and
-/// silently broke every `attach_to_pod_netns` call on a live cluster.
-/// `spawner` waits on a `pidfd` for that reason, which is race-free
-/// under any signal-handling regime.
+/// In the shim it is a child, and `spawner` execs it in-process.
 pub(crate) fn run_capture(
     cmd: &str,
     args: &[&str],
@@ -193,15 +182,97 @@ fn capture_in_netns(netns: &Path, cmd: &str, args: &[&str]) -> Result<String, Ne
 ///
 /// Equivalent to `ip link set <ifname> netns <target>`. iproute2
 /// accepts an absolute netns path here directly (works on iproute2
-/// 4.15+, which the bare-metal node runs); no need for fd plumbing.
+/// 4.15+, which the build host runs); no need for fd plumbing.
 ///
 /// On success, the link continues to exist with the same name in the
 /// destination netns; in particular the TAP fd held by k7d remains
 /// valid (TAP fds are netns-agnostic — only the link is moved).
 pub fn move_link_to_netns(ifname: &str, target: &Path) -> Result<(), NetnsError> {
     validate_netns(target)?;
+    iface_token(ifname)?;
     let target_str = target.to_string_lossy().into_owned();
-    run("ip", &["link", "set", ifname, "netns", &target_str])
+    let args = ["link", "set", ifname, "netns", target_str.as_str()];
+    match run("ip", &args) {
+        Ok(()) => Ok(()),
+        // TAP names are a pure function of the bridge and vm index, so
+        // a taken name here is the previous VM's link, still in the
+        // pod netns after a daemon restart that did not move it back.
+        // Delete that name and move the new link. A second failure is
+        // returned as-is.
+        Err(NetnsError::Cmd { ref stderr, .. }) if link_name_taken(stderr) => {
+            delete_link(Some(target), ifname)?;
+            run("ip", &args)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether `ip link set … netns …` failed because the target already has
+/// a link of that name. Newer kernels explain the bare `EEXIST`.
+fn link_name_taken(stderr: &str) -> bool {
+    stderr.contains("File exists") || stderr.contains("interface with the same name exists")
+}
+
+/// Rename `from` to `to` inside `netns`, or in the host when `netns` is
+/// `None`.
+///
+/// The device stays: a VMM that already holds the TAP fd keeps its NIC.
+/// Rollback uses this to free the canonical name without destroying the
+/// running VM (issue 376).
+pub fn rename_link(netns: Option<&Path>, from: &str, to: &str) -> Result<(), NetnsError> {
+    iface_token(from)?;
+    iface_token(to)?;
+    let args = ["link", "set", "dev", from, "name", to];
+    match netns {
+        Some(ns) => run_in_netns(ns, "ip", &args),
+        None => run("ip", &args),
+    }
+}
+
+/// Delete `name` inside `netns`, or in the host when `netns` is `None`.
+///
+/// Waits through the spawner's pidfd, unlike a raw `Command::output`,
+/// so the link is gone before the caller creates another of the same
+/// name.
+pub fn delete_link(netns: Option<&Path>, name: &str) -> Result<(), NetnsError> {
+    iface_token(name)?;
+    let args = ["link", "delete", "dev", name];
+    match netns {
+        Some(ns) => run_in_netns(ns, "ip", &args),
+        None => run("ip", &args),
+    }
+}
+
+/// Move `name` from `from` back to the host init netns.
+///
+/// `ip link set DEV netns …` looks the device up in the caller's netns,
+/// and after a CNI move the device is not in the host. Enter `from`
+/// first. `/proc/1/ns/net` is the host init netns; `nsenter` changes
+/// only the network namespace, so `/proc` is still the host's.
+pub fn return_link_to_host(name: &str, from: &Path) -> Result<(), NetnsError> {
+    iface_token(name)?;
+    run_in_netns(
+        from,
+        "ip",
+        &["link", "set", "dev", name, "netns", "/proc/1/ns/net"],
+    )
+}
+
+/// An interface name that can be passed to `ip` as one argument.
+fn iface_token(name: &str) -> Result<(), NetnsError> {
+    let ok = !name.is_empty()
+        && name.len() < libc::IFNAMSIZ
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    if ok {
+        Ok(())
+    } else {
+        Err(NetnsError::Cmd {
+            cmd: format!("ip link {name}"),
+            stderr: format!("{name:?} is not an interface name"),
+        })
+    }
 }
 
 /// Bring a link up inside the given netns (`ip link set DEV up`).
@@ -357,7 +428,7 @@ mod tests {
     /// Each test creates and tears down its own throwaway netns under
     /// `/var/run/netns/k7d-netns-<name>`. Required: root or
     /// CAP_NET_ADMIN. The integration test suite already runs as root
-    /// on the bare-metal node.
+    /// on the build host.
     fn fresh_netns(name: &str) -> PathBuf {
         // Best-effort cleanup from any prior failed run.
         let _ = crate::spawner::command("ip")
@@ -474,6 +545,15 @@ mod tests {
     }
 
     #[test]
+    fn link_name_taken_reads_both_kernel_messages() {
+        assert!(link_name_taken("RTNETLINK answers: File exists"));
+        assert!(link_name_taken(
+            "Error: An interface with the same name exists in the target netns."
+        ));
+        assert!(!link_name_taken("Cannot find device \"t0\""));
+    }
+
+    #[test]
     fn move_link_to_netns_round_trip() {
         // Move a host-side dummy into a fresh netns, then pull it back.
         // Verifies the fd-based netns argument path works.
@@ -496,6 +576,14 @@ mod tests {
             listing.contains(dummy_name),
             "dummy not in pod netns: {listing}"
         );
+
+        // A second link of that name replaces the one left there.
+        let index = |l: &str| l.split(':').next().map(str::to_string);
+        run("ip", &["link", "add", dummy_name, "type", "dummy"]).unwrap();
+        move_link_to_netns(dummy_name, &path).expect("replace the stale link");
+        let replaced = capture_in_netns(&path, "ip", &["-o", "link", "show", dummy_name])
+            .expect("show in pod netns");
+        assert_ne!(index(&listing), index(&replaced), "still the old link");
 
         // Cleanup: dummy goes away with the netns.
     }

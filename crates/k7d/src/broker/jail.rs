@@ -108,6 +108,9 @@ struct Jail {
     tap: bool,
     /// `--enable-pci`, for `fc.list`.
     pci: bool,
+    /// Release spawned (`v1.18.0`), for `fc.list` when the exe hash
+    /// cannot be read.
+    firecracker_version: String,
     chroot: stage::Chroot,
     uid: stage::UidLease,
 }
@@ -183,6 +186,9 @@ pub struct SpawnRequest<'a> {
     pub restore_from: Option<&'a FcRestore>,
     /// `--enable-pci`.
     pub pci: bool,
+    /// `v1.18.0` to exec, or `None` for the build pin. Resolved here,
+    /// not taken as a path from the VM broker.
+    pub firecracker_version: Option<&'a str>,
 }
 
 /// `fc.spawn`: stage a jail, load a point into it when there is one, and
@@ -225,6 +231,7 @@ fn spawn_jail_inner(
         base,
         fc_binary,
         jailer_binary,
+        firecracker_version: staged_version,
     } = staged;
 
     let vm_dir = chroot.vm_dir().to_path_buf();
@@ -301,6 +308,7 @@ fn spawn_jail_inner(
                 initrd: images.initrd,
                 tap: req.tap,
                 pci: req.pci,
+                firecracker_version: staged_version,
                 chroot,
                 uid: lease,
             },
@@ -317,6 +325,7 @@ struct Staged {
     base: PathBuf,
     fc_binary: PathBuf,
     jailer_binary: PathBuf,
+    firecracker_version: String,
 }
 
 /// Build the chroot, link every image into it, hand `snap/` to the VM
@@ -328,8 +337,14 @@ fn stage_jail(
     owner: (u32, u32),
 ) -> Result<Staged, Reply> {
     let vm_id = req.vm_id;
-    let fc_binary = crate::fc::firecracker_binary().map_err(|e| staging_failed("fc.spawn", &e))?;
-    let jailer_binary = crate::fc::jailer_binary().map_err(|e| staging_failed("fc.spawn", &e))?;
+    let bins = match req.firecracker_version {
+        Some(ver) => crate::fc::versions::resolve_running(ver),
+        None => crate::fc::versions::resolve_default(),
+    }
+    .map_err(|e| staging_failed("fc.spawn", &e))?;
+    let fc_binary = bins.firecracker;
+    let jailer_binary = bins.jailer;
+    let firecracker_version = bins.version;
     let exec_name =
         spawn::exec_file_name(&fc_binary).map_err(|e| staging_failed("fc.spawn", &e))?;
     let base = stage::chroot_base();
@@ -385,6 +400,7 @@ fn stage_jail(
         base,
         fc_binary,
         jailer_binary,
+        firecracker_version,
     })
 }
 
@@ -519,7 +535,7 @@ fn open_the_jail_to_the_vm_broker(
 ///
 /// The mirror of what `FcVm::stage_from_point` did in one process: the
 /// memory image is **reflinked** (so the child's RAM is copy-on-write of
-/// its parent's point and `is_cow` holds), `vmstate` is hard-linked, and
+/// its parent's point and `is_cow` holds), `vmstate` is copied `0444`, and
 /// each writable disk is reflinked into `disk/` and handed to the jail
 /// uid. `load.mem` also gets a reflink into the VM broker's own `snap/`,
 /// which is the handle it keeps: the copy inside the chroot is the
@@ -579,7 +595,7 @@ fn stage_restore(
     // `snap/` is root's until it is handed over by name.
     stage::chown_gid(&own_load, owner.0, owner.1)
         .map_err(|e| staging_failed(&named("load.mem"), &e))?;
-    crate::fc::hard_link_or_copy(&vmstate, &jail_snap.join("vmstate"))
+    crate::fc::stage_vmstate(&vmstate, &jail_snap.join("vmstate"))
         .map_err(|e| staging_failed(&named("vmstate"), &e))?;
     for (src, name) in disks {
         let dst = chroot.disk_path(&name);
@@ -910,6 +926,33 @@ pub fn is_live(vm_id: &str) -> bool {
     })
 }
 
+/// A jail whose process has not exited, named so `smaps` can be read
+/// without accepting a caller-supplied pid.
+pub struct LiveJail {
+    /// Pid checked against the pidfd immediately before it is returned.
+    pub pid: u32,
+    /// vCPUs the jail was spawned with.
+    pub vcpus: u32,
+}
+
+/// The live jail of `vm_id`, when its pidfd has not exited.
+///
+/// The pid is the one stored at spawn. The pidfd is checked first, so
+/// a dead jail is `None` rather than a reused pid.
+#[must_use]
+pub fn live_jail(vm_id: &str) -> Option<LiveJail> {
+    jails(|jails| {
+        let jail = jails.get(vm_id)?;
+        if crate::seqmsg::pidfd_exited(jail.pidfd.as_fd(), 0).unwrap_or(true) {
+            return None;
+        }
+        Some(LiveJail {
+            pid: jail.pid,
+            vcpus: jail.vcpus,
+        })
+    })
+}
+
 /// The jail uid of `vm_id`, when a jail is held for it.
 #[must_use]
 pub fn uid_of(vm_id: &str) -> Option<u32> {
@@ -950,6 +993,40 @@ fn record_of(vm_id: &str, jail: &Jail) -> super::FcJailRecord {
             .collect(),
         restored_from: jail.restored_from,
         pci: jail.pci,
+        firecracker_version: firecracker_version_of(jail),
+    }
+}
+
+/// The release whose bytes are mapped, when they match an installed
+/// version. The version stored at spawn is the fallback: the node
+/// broker is root and can usually read `/proc/<pid>/exe`, and a 0.11.0
+/// jail's copied bytes still match v1.18.0 after the installer moves
+/// that binary into its version directory.
+fn firecracker_version_of(jail: &Jail) -> Option<String> {
+    match crate::fc::versions::version_of_pid(jail.pid) {
+        Ok(hashed) => {
+            if !jail.firecracker_version.is_empty() && hashed != jail.firecracker_version {
+                log::error!(
+                    "fc.list: pid {} exe is {hashed}, spawn recorded {}",
+                    jail.pid,
+                    jail.firecracker_version
+                );
+            }
+            Some(hashed)
+        }
+        Err(e) => {
+            if jail.firecracker_version.is_empty() {
+                log::error!("fc.list: pid {} version: {e}", jail.pid);
+                None
+            } else {
+                log::warn!(
+                    "fc.list: pid {} exe hash failed ({e}); using {}",
+                    jail.pid,
+                    jail.firecracker_version
+                );
+                Some(jail.firecracker_version.clone())
+            }
+        }
     }
 }
 
@@ -1105,6 +1182,7 @@ mod tests {
                 }],
                 restore_from: None,
                 pci: false,
+                firecracker_version: None,
             },
             &|_| Ok(PathBuf::from("/dev/null")),
         );

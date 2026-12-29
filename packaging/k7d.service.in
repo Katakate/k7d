@@ -22,6 +22,12 @@ Environment=RUST_LOG=info
 # (CHALLENGES #72).
 Environment=K7D_KERNEL=@KERNEL@
 Environment=K7D_INITRD=@INITRD@
+# Guest DNS, package or registry mirror, and CA. Unset keeps
+# 1.1.1.1 / 8.8.8.8 and the payload CA, and does not rewrite apt
+# or dockerd. Set K7D_GUEST_DNS, K7D_GUEST_MIRROR, or K7D_GUEST_CA
+# to replace that one. An empty value refuses to start. This is
+# not the metal host apt mirror in your node provisioning.
+#
 # Soft default without this is 1024 — far too low for multi-cluster
 # fork batches (EMFILE on /dev/vhost-vsock; CHALLENGES #49).
 LimitNOFILE=524288

@@ -705,10 +705,11 @@ pub fn wait_for_k3s_ready() {
     }
 }
 
-/// Make containerd forward `k7d.katakate.org/*` pod
-/// annotations into the sandbox OCI spec (`pod_annotations` in the k7
-/// and, when registered, k7-fc runtime config). Without it the shim
-/// never sees `cluster-id` / `tree-*` / `backend` / `fork-vm-index` on
+/// Make containerd forward `k7d.katakate.org/*` and
+/// `k7.katakate.org/resume` pod annotations into the sandbox OCI spec
+/// (`pod_annotations` in the k7 and, when registered, k7-fc runtime
+/// config). Without it the shim never sees `cluster-id` / `tree-*` /
+/// `backend` / `fork-vm-index`, or k7's resume keyframe, on
 /// kubectl-deployed pods. A narrower key list counts as missing.
 /// Idempotent: patches the k3s containerd config template only when
 /// the wildcard is missing, then restarts k3s and waits for full
@@ -755,11 +756,10 @@ pub fn ensure_pod_annotations_forwarded() {
 }
 
 /// `text` with the `[...runtimes.<table>]` table forwarding
-/// `k7d.katakate.org/*`, or `None` when it already does or the table is
+/// [`POD_ANNOTATIONS`], or `None` when it already does or the table is
 /// absent. Only that table is read or edited: the k7 and k7-fc blocks
 /// share a `runtime_type` line, and one node had a docker-only list.
 fn forward_all_annotations(text: &str, table: &str, path: &str) -> Option<String> {
-    const LINE: &str = "pod_annotations = [\"k7d.katakate.org/*\"]";
     let header = format!("runtimes.{table}]");
     let start = text.find(&header)?;
     let body = start + header.len();
@@ -768,20 +768,28 @@ fn forward_all_annotations(text: &str, table: &str, path: &str) -> Option<String
         .find(|(i, _)| text[body + i + 1..].trim_start().starts_with('['))
         .map_or(text.len(), |(i, _)| body + i);
     let block = &text[start..end];
-    if block.contains("\"k7d.katakate.org/*\"") {
+    if block.contains("\"k7d.katakate.org/*\"") && block.contains("\"k7.katakate.org/resume\"") {
         return None;
     }
     let line_end = |i: usize| start + block[i..].find('\n').map_or(block.len(), |n| i + n);
     Some(if let Some(i) = block.find("pod_annotations") {
-        format!("{}{LINE}{}", &text[..start + i], &text[line_end(i)..])
+        format!(
+            "{}{POD_ANNOTATIONS}{}",
+            &text[..start + i],
+            &text[line_end(i)..]
+        )
     } else {
         let i = block.find("runtime_type").unwrap_or_else(|| {
             panic!("{table} runtime block in {path} has no `runtime_type` line to anchor the patch")
         });
         let at = line_end(i);
-        format!("{}\n  {LINE}{}", &text[..at], &text[at..])
+        format!("{}\n  {POD_ANNOTATIONS}{}", &text[..at], &text[at..])
     })
 }
+
+/// The k7 runtime blocks' `pod_annotations`, as `install.sh` writes it.
+const POD_ANNOTATIONS: &str =
+    "pod_annotations = [\"k7d.katakate.org/*\", \"k7.katakate.org/resume\"]";
 
 /// Shim toml the `k7-fc` containerd runtime's `ConfigPath` points at.
 pub const SHIM_FC_CONFIG_PATH: &str = "/etc/k7d/shim-k7-fc.toml";
@@ -796,7 +804,7 @@ pub const K7_FC_OVERHEAD_CPU: &str = "50m";
 const K7_FC_RUNTIME_BLOCK: &str = r#"
 [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.k7-fc]
   runtime_type = "io.containerd.k7.v1"
-  pod_annotations = ["k7d.katakate.org/*"]
+  pod_annotations = ["k7d.katakate.org/*", "k7.katakate.org/resume"]
   privileged_without_host_devices = true
   snapshotter = "overlayfs"
   [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.k7-fc.options]
@@ -989,11 +997,14 @@ pub fn pod_vm_network(pod: &str) -> (Option<String>, Option<u32>, bool) {
 }
 
 /// Assert kubectl pod `pod` reaches the internet by raw IP (no DNS in
-/// the way). Busybox `wget` in the pod's first container; the verdict
-/// is an echoed sentinel, not the exec exit code. Three tries absorb a
-/// cold neighbour table, nothing more.
+/// the way). One HTTP request with busybox `nc` in the pod's first
+/// container: that address redirects to https, and busybox `wget`
+/// cannot verify the certificate it gets there. The verdict is an
+/// echoed sentinel, not the exec exit code. Three tries absorb a cold
+/// neighbour table, nothing more.
 pub fn assert_pod_egress(pod: &str, what: &str) {
-    let probe = "wget -q -T 5 -O /dev/null http://1.1.1.1/ && echo EGRESS_OK || echo EGRESS_FAIL";
+    let probe = "printf 'HEAD / HTTP/1.0\\r\\nHost: 1.1.1.1\\r\\n\\r\\n' | nc -w 5 1.1.1.1 80 \
+                 | grep '^HTTP/' && echo EGRESS_OK || echo EGRESS_FAIL";
     let mut last = String::new();
     for _ in 0..3 {
         let out = Command::new("kubectl")

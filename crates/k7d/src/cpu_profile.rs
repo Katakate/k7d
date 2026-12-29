@@ -1,8 +1,9 @@
 //! Host CPU profile written to [`k7d_bundle::CPU_PROFILE_PATH`].
 //!
 //! The hash covers `KVM_GET_SUPPORTED_CPUID` after
-//! [`crate::vm::patch_cpuid_for_kvm_guest`]. `virt` is the host's own
-//! CPUID hypervisor bit, which that patch sets on the guest view.
+//! [`k7d_bundle::cpu::prepare_profile_leaves`]: the hypervisor bit, the
+//! KVM paravirt leaf, and the host APIC ids cleared. `virt` is the
+//! host's own CPUID hypervisor bit, not that guest view.
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -10,7 +11,7 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
-use k7d_bundle::cpu::{cpuid_hash, CpuidLeaf};
+use k7d_bundle::cpu::{cpuid_hash, on_lowest_cpu, CpuidLeaf};
 use k7d_bundle::{CpuProfile, Virt};
 use kvm_ioctls::Kvm;
 
@@ -29,11 +30,9 @@ pub fn collect() -> Result<CpuProfile, String> {
     // kvm-bindings 0.10 fam-wrappers) with ENOMEM before the ioctl.
     // 256 never reaches KVM. The host lists are smaller than the cap
     // (measured 59 on AMD, 52 on Intel).
-    let mut supported = kvm
-        .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
+    let supported = on_lowest_cpu(|| kvm.get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES))?
         .map_err(|e| format!("KVM_GET_SUPPORTED_CPUID: {e}"))?;
-    crate::vm::patch_cpuid_for_kvm_guest(&mut supported);
-    let leaves: Vec<CpuidLeaf> = supported
+    let mut leaves: Vec<CpuidLeaf> = supported
         .as_slice()
         .iter()
         .map(|entry| CpuidLeaf {
@@ -46,6 +45,8 @@ pub fn collect() -> Result<CpuProfile, String> {
             edx: entry.edx,
         })
         .collect();
+    // Same bytes `k7-host-cpu` hashes. APIC ids are not the model.
+    k7d_bundle::cpu::prepare_profile_leaves(&mut leaves);
     let leaf0 = find_leaf(&leaves, 0, 0)?;
     let leaf1 = find_leaf(&leaves, 1, 0)?;
     let xsave = find_leaf(&leaves, 0xD, 0)?;

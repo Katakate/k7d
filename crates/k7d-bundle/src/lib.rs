@@ -29,7 +29,8 @@ pub mod oci;
 pub mod s3;
 
 pub use export::{
-    reflink_or_copy, snapshot_host_files, verify_bundle, write_export, ExportRequest, HostFile,
+    install_images, reflink_or_copy, snapshot_host_files, verify_bundle, write_export,
+    ExportRequest, HostFile,
 };
 pub use k7d_proto::bundle::{
     check_chunk_size, BundleFile, BundleFileKind, BundleManifest, ChunkRecord, CpuProfile, Virt,
@@ -38,8 +39,8 @@ pub use k7d_proto::bundle::{
     MEDIA_TYPE_CHUNK_ZSTD, MEDIA_TYPE_CONFIG, MIN_CHUNK_SIZE, SCHEMA_VERSION, ZSTD_LEVEL,
 };
 pub use mover::{
-    cache_cap_bytes, gc, pull, push, verify, Encoding, Layout, PullOutcome, PullRequest,
-    PushOutcome,
+    cache_cap_bytes, delete_all, gc, pull, push, verify, Encoding, Layout, PullOutcome,
+    PullRequest, PushOutcome,
 };
 pub use store::{BlobStore, MemoryStore};
 

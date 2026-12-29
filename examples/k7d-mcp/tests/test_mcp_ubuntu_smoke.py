@@ -1,6 +1,6 @@
 """Ubuntu end-to-end MCP smoke: fork n=2, exec, tetragon_diff, prune.
 
-Runs on the bare-metal node under `make gym-test` / `make remote-check`.
+Runs on the build host under `make gym-test` / `make remote-check`.
 No skip, no #[ignore]. Teardown prunes+drops the tree in finally.
 """
 
@@ -17,7 +17,7 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(REPO / "gym"))
 sys.path.insert(0, str(REPO / "examples" / "cluster-tree-search"))
 
-from host import list_bridges, list_taps  # noqa: E402
+from host import list_bridges, list_taps, require_guest_subnet_free  # noqa: E402
 from k7d_client import K7dClient  # noqa: E402
 from logutil import JsonlLog  # noqa: E402
 from tools import K7dMcp  # noqa: E402
@@ -38,6 +38,10 @@ class TestMcpUbuntuSmoke(unittest.TestCase):
         pong = client.ping()
         if pong.get("status") != "pong":
             raise RuntimeError(f"k7d ping failed: {pong}")
+        # bring_up dials 10.200.0.2. The daemon has no other guest
+        # prefix, so a bridge that already holds 10.200.0.0/24 is a
+        # hard stop here rather than a 600s dial to the wrong cluster.
+        self.assertEqual(require_guest_subnet_free(), "10.200.0.0/24")
         tree_id = f"k7mcp-smoke-{os.getpid()}"
         log_path = Path(f"/tmp/{tree_id}.jsonl")
         cluster = None

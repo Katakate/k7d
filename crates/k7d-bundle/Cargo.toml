@@ -6,7 +6,7 @@ license.workspace = true
 description = "Snapshot bundle format, export/import, and k7d-snapshot-mover"
 
 [dependencies]
-k7d-proto = { path = "../k7d-proto", version = "=0.11.0" }
+k7d-proto = { path = "../k7d-proto", version = "=0.12.0" }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
@@ -25,3 +25,7 @@ net = ["dep:ureq"]
 name = "k7d-snapshot-mover"
 path = "src/bin/k7d-snapshot-mover.rs"
 required-features = ["net"]
+
+[[bin]]
+name = "k7-host-cpu"
+path = "src/bin/k7-host-cpu.rs"

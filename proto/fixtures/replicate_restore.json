@@ -1,0 +1,13 @@
+{
+  "read_only": false,
+  "request": {
+    "op": "replicate_restore",
+    "dir": "/var/lib/k7d/replicate-staging/snap-aa"
+  },
+  "reply": {
+    "status": "replicate_restored",
+    "snapshot_ids": [
+      "snap-aa"
+    ]
+  }
+}

@@ -79,6 +79,8 @@ pub mod quickstart;
 #[cfg(not(feature = "verif"))]
 pub mod sandbox_snapshot;
 #[cfg(not(feature = "verif"))]
+pub mod sandbox_usage;
+#[cfg(not(feature = "verif"))]
 pub mod seccomp;
 #[cfg(not(feature = "verif"))]
 pub mod seqmsg;
@@ -88,6 +90,8 @@ pub mod snapshot;
 pub mod spawner;
 #[cfg(not(feature = "verif"))]
 pub mod tree;
+#[cfg(not(feature = "verif"))]
+pub mod upgrade_handoff;
 #[cfg(not(feature = "verif"))]
 pub mod virtio_mmio;
 #[cfg(not(feature = "verif"))]

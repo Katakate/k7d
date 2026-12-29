@@ -22,6 +22,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use k7d::api::AgentClient;
 use k7d::control::{Client, NetConfig, Request, Response, VmConfig};
+use k7d::guest::{AgentEndpoint, Backend};
 use k7d::tree::NodeState;
 
 fn workspace_path(relative: &str) -> PathBuf {
@@ -120,7 +121,9 @@ fn default_config() -> VmConfig {
     VmConfig {
         kernel: Some(kernel.to_string_lossy().into_owned()),
         initrd: Some(initrd.to_string_lossy().into_owned()),
-        // Default: 256 MB, 1 vCPU, uncapped, vsock on.
+        // This suite's VMs are explicit native. A create that omits
+        // the field is Firecracker.
+        backend: Backend::Native,
         ..VmConfig::default()
     }
 }
@@ -2110,6 +2113,176 @@ fn test_daemon_sandbox_persist_and_lookup() {
     drop(guard);
 }
 
+/// `sandbox_post_fork` reseeds the guest and gives it a new machine id,
+/// then does that again on a second call. A frozen sandbox is refused
+/// until it is resumed. `fork_vm` is not involved: this is the call the
+/// driver has to make, because a fork keeps the source's RNG and
+/// machine id.
+#[test]
+fn test_sandbox_post_fork_reseeds_identity_and_is_idempotent() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let guard = spawn_daemon("sbpostfork");
+    let sandbox_id = "sb-post-fork";
+    let mut config = default_config();
+    config.sandbox_id = Some(sandbox_id.to_string());
+    let (vm_id, guest_cid, _) = create_vm(&guard, config);
+
+    let source_id = "0123456789abcdef0123456789abcdef";
+    guest_exec(
+        guest_cid,
+        &["sh", "-c", &format!("echo {source_id} > /etc/machine-id")],
+    );
+    let keygen = guest_exec(guest_cid, &["sh", "-c", "command -v ssh-keygen || true"]);
+    if !keygen.is_empty() {
+        guest_exec(
+            guest_cid,
+            &[
+                "sh",
+                "-c",
+                "mkdir -p /etc/ssh && echo old > /etc/ssh/ssh_host_ed25519_key \
+                 && echo old > /etc/ssh/ssh_host_ed25519_key.pub",
+            ],
+        );
+    }
+    let before_token = sandbox_token(&guard, sandbox_id);
+    let before_random = guest_exec(
+        guest_cid,
+        &[
+            "sh",
+            "-c",
+            "head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \\n'",
+        ],
+    );
+
+    let first = call_post_fork(&guard, sandbox_id);
+    assert_eq!(first.0, vm_id);
+    assert!(first.1, "the CRNG was not reseeded");
+    assert!(first.2.is_empty(), "this op does not rename the guest");
+    assert_machine_id(&first.3, source_id);
+    assert_eq!(guest_exec(guest_cid, &["cat", "/etc/machine-id"]), first.3);
+    let after_random = guest_exec(
+        guest_cid,
+        &[
+            "sh",
+            "-c",
+            "head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \\n'",
+        ],
+    );
+    assert_ne!(
+        before_random, after_random,
+        "reseeded guest read the same /dev/urandom"
+    );
+    if keygen.is_empty() {
+        assert!(
+            first.4.is_empty(),
+            "a guest with no host keys regenerated some: {:?}",
+            first.4
+        );
+    } else {
+        assert!(!first.4.is_empty(), "ssh host keys were not regenerated");
+        assert_ne!(
+            guest_exec(guest_cid, &["cat", "/etc/ssh/ssh_host_ed25519_key"]),
+            "old"
+        );
+    }
+    let mid_token = sandbox_token(&guard, sandbox_id);
+    assert_ne!(
+        before_token, mid_token,
+        "the sandbox record kept the pre-call agent token"
+    );
+
+    let second = call_post_fork(&guard, sandbox_id);
+    assert_eq!(second.0, vm_id);
+    assert!(second.1);
+    assert_machine_id(&second.3, &first.3);
+    assert_eq!(guest_exec(guest_cid, &["cat", "/etc/machine-id"]), second.3);
+    assert_ne!(sandbox_token(&guard, sandbox_id), mid_token);
+
+    match call(
+        &guard,
+        &Request::SandboxPause {
+            sandbox_id: Some(sandbox_id.to_string()),
+            pod_uid: None,
+            pod: None,
+        },
+    ) {
+        Response::SandboxState { frozen: true, .. } => {}
+        other => panic!("pause: {other:?}"),
+    }
+    match call(
+        &guard,
+        &Request::SandboxPostFork {
+            sandbox_id: Some(sandbox_id.to_string()),
+            pod_uid: None,
+        },
+    ) {
+        Response::Error { message } => assert!(message.contains("frozen"), "{message}"),
+        other => panic!("a frozen sandbox must be refused, got {other:?}"),
+    }
+    match call(
+        &guard,
+        &Request::SandboxResume {
+            sandbox_id: Some(sandbox_id.to_string()),
+            pod_uid: None,
+        },
+    ) {
+        Response::SandboxState { frozen: false, .. } => {}
+        other => panic!("resume: {other:?}"),
+    }
+    let third = call_post_fork(&guard, sandbox_id);
+    assert_machine_id(&third.3, &second.3);
+    assert_eq!(guest_exec(guest_cid, &["cat", "/etc/machine-id"]), third.3);
+
+    assert!(matches!(
+        call(&guard, &Request::StopVm { vm_id }),
+        Response::Ok
+    ));
+}
+
+/// `(vm_id, reseeded, hostname, machine_id, ssh_host_keys)`.
+fn call_post_fork(
+    guard: &DaemonGuard,
+    sandbox_id: &str,
+) -> (String, bool, String, String, Vec<String>) {
+    match call(
+        guard,
+        &Request::SandboxPostFork {
+            sandbox_id: Some(sandbox_id.to_string()),
+            pod_uid: None,
+        },
+    ) {
+        Response::SandboxPostFork {
+            vm_id,
+            reseeded,
+            hostname,
+            machine_id,
+            ssh_host_keys,
+            ..
+        } => (vm_id, reseeded, hostname, machine_id, ssh_host_keys),
+        other => panic!("sandbox_post_fork: {other:?}"),
+    }
+}
+
+fn sandbox_token(guard: &DaemonGuard, sandbox_id: &str) -> String {
+    let path = guard.sandbox_root.join(format!("{sandbox_id}.json"));
+    let record: k7d::control::SandboxRecord =
+        serde_json::from_str(&std::fs::read_to_string(&path).expect("read sandbox record"))
+            .expect("parse sandbox record");
+    record
+        .agent_token
+        .expect("native sandbox record has an agent token")
+}
+
+fn assert_machine_id(got: &str, previous: &str) {
+    assert_eq!(got.len(), 32, "{got}");
+    assert!(
+        got.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "{got}"
+    );
+    assert_ne!(got, previous);
+}
+
 /// A multi-vCPU sandbox create persists `vcpus` (and the CFS
 /// cap) on the reattach record and surfaces the count via
 /// `lookup_sandbox` — crash-recovery metadata must not silently assume
@@ -2141,6 +2314,7 @@ fn test_daemon_sandbox_record_carries_vcpus() {
     let legacy_rec: k7d::control::SandboxRecord =
         serde_json::from_str(legacy).expect("legacy record");
     assert_eq!(legacy_rec.vcpus, 1);
+    assert_eq!(legacy_rec.backend, Backend::Native);
 
     match call(
         &guard,
@@ -2928,6 +3102,109 @@ fn test_daemon_dilation_policy_and_cpu_sample() {
 
     assert!(matches!(
         call(&guard, &Request::TreeDrop { tree_id }),
+        Response::Ok
+    ));
+}
+
+/// A create that omits `backend` boots Firecracker. An explicit
+/// `backend: native` still boots native. The JSON is built by hand so
+/// the omitted field is absent on the wire.
+#[test]
+fn test_omitted_backend_boots_firecracker_and_explicit_native_still_boots() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    common::ensure_firecracker_installed();
+    let guard = spawn_daemon("defbe");
+    let kernel = workspace_path("guest/kernel/vmlinux");
+    let initrd = workspace_path("guest/rootfs/initramfs.cpio.gz");
+    let pid = std::process::id();
+
+    let omitted = serde_json::json!({
+        "op": "create_vm",
+        "config": {
+            "kernel": kernel,
+            "initrd": initrd,
+            "sandbox_id": format!("sb-omit-{pid}"),
+            "memory_mb": 256,
+            "vcpus": 1
+        }
+    });
+    assert!(
+        omitted["config"].get("backend").is_none(),
+        "the wire request must omit backend"
+    );
+    let omitted: Request = serde_json::from_value(omitted).expect("omitted create_vm");
+    let (fc_id, fc_ep) = match call(&guard, &omitted) {
+        Response::VmCreated {
+            vm_id,
+            agent_endpoint: Some(ep),
+            ..
+        } => (vm_id, ep),
+        other => panic!("omitted backend create: {other:?}"),
+    };
+    assert!(
+        matches!(fc_ep, AgentEndpoint::FcUds { .. }),
+        "omitted backend must be Firecracker, got {fc_ep:?}"
+    );
+    match call(
+        &guard,
+        &Request::LookupSandbox {
+            sandbox_id: format!("sb-omit-{pid}"),
+        },
+    ) {
+        Response::SandboxFound { backend, .. } => {
+            assert_eq!(backend, Backend::Firecracker);
+        }
+        other => panic!("lookup omitted sandbox: {other:?}"),
+    }
+    let mut fc_agent = AgentClient::connect_endpoint(&fc_ep, Duration::from_secs(90))
+        .expect("connect Firecracker agent");
+    let out = fc_agent
+        .exec(&["echo", "fc"])
+        .expect("exec in Firecracker guest");
+    assert_eq!(out.exit_code, 0, "{}", out.stderr);
+    assert_eq!(out.stdout.trim(), "fc");
+
+    let explicit: Request = serde_json::from_value(serde_json::json!({
+        "op": "create_vm",
+        "config": {
+            "kernel": kernel,
+            "initrd": initrd,
+            "sandbox_id": format!("sb-native-{pid}"),
+            "memory_mb": 256,
+            "vcpus": 1,
+            "backend": "native"
+        }
+    }))
+    .expect("explicit native create_vm");
+    let (native_id, native_cid) = match call(&guard, &explicit) {
+        Response::VmCreated {
+            vm_id,
+            guest_cid,
+            agent_endpoint: Some(AgentEndpoint::Vsock { cid }),
+            ..
+        } => {
+            assert_eq!(guest_cid, cid);
+            (vm_id, guest_cid)
+        }
+        other => panic!("explicit native create: {other:?}"),
+    };
+    match call(
+        &guard,
+        &Request::LookupSandbox {
+            sandbox_id: format!("sb-native-{pid}"),
+        },
+    ) {
+        Response::SandboxFound { backend, .. } => assert_eq!(backend, Backend::Native),
+        other => panic!("lookup native sandbox: {other:?}"),
+    }
+    assert_eq!(guest_exec(native_cid, &["echo", "native"]), "native");
+
+    assert!(matches!(
+        call(&guard, &Request::StopVm { vm_id: fc_id }),
+        Response::Ok
+    ));
+    assert!(matches!(
+        call(&guard, &Request::StopVm { vm_id: native_id }),
         Response::Ok
     ));
 }

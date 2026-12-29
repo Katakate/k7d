@@ -1,0 +1,15 @@
+{
+  "read_only": false,
+  "request": {
+    "op": "replicate_copy",
+    "src": "/var/lib/k7d/disks/snapshots/snap-aa",
+    "dst": "/var/lib/k7d/replicate-staging/snap-aa"
+  },
+  "reply": {
+    "status": "replicate_copied",
+    "sent": 4096,
+    "skipped": 0,
+    "holes": 0,
+    "members": 1
+  }
+}

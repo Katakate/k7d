@@ -70,6 +70,7 @@ use std::time::{Duration, Instant};
 use k7d::api::AgentClient;
 use k7d::control::{BlockDeviceConfig, NetConfig, Request, Response, VmConfig};
 use k7d::dilation::DilationPolicyMode;
+use k7d::guest::Backend;
 use k7d::latency::BOOT_UBUNTU_K3S_CLUSTER_3NODE;
 use k7d::vm::{TimeSample, Vm};
 
@@ -3003,6 +3004,7 @@ fn test_dilation_fork_batch_shares_one_factor() {
         config: VmConfig {
             kernel: Some(workspace_path("guest/kernel/vmlinux")),
             initrd: Some(workspace_path("guest/rootfs/initramfs.cpio.gz")),
+            backend: Backend::Native,
             ..VmConfig::default()
         },
         budget: None,
@@ -3092,6 +3094,7 @@ fn test_dilation_set_through_the_daemon_finds_exactly_one_cluster() {
             vm_index: None,
             pod_netns: None,
         }),
+        backend: Backend::Native,
         ..VmConfig::default()
     };
 
@@ -3389,6 +3392,7 @@ fn test_dilation_policy_loop_inherits_and_stops() {
             kernel: Some(workspace_path("guest/kernel/vmlinux")),
             initrd: Some(workspace_path("guest/rootfs/initramfs.cpio.gz")),
             dilation: Some(RATE_N),
+            backend: Backend::Native,
             ..VmConfig::default()
         },
         budget: None,
@@ -3494,6 +3498,8 @@ fn minimal_guest(factor: u32) -> VmConfig {
         kernel: Some(workspace_path("guest/kernel/vmlinux")),
         initrd: Some(workspace_path("guest/rootfs/initramfs.cpio.gz")),
         dilation: Some(factor),
+        // Adaptive policy samples in-process vCPU state, native only.
+        backend: Backend::Native,
         ..VmConfig::default()
     }
 }
@@ -3824,6 +3830,7 @@ fn ubuntu_member_config(
             vm_index: Some(index),
             pod_netns: None,
         }),
+        backend: Backend::Native,
         ..VmConfig::default()
     }
 }

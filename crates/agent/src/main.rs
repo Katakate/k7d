@@ -736,6 +736,8 @@ fn handle_connection<R, W>(
             term,
             rows,
             cols,
+            tty,
+            resume,
         } = req
         {
             exec::run_pty_session(
@@ -749,6 +751,8 @@ fn handle_connection<R, W>(
                     term,
                     rows,
                     cols,
+                    tty,
+                    resume,
                 },
             );
             return;
@@ -760,6 +764,36 @@ fn handle_connection<R, W>(
             break;
         }
     }
+}
+
+/// Virtio device id for virtio-vsock (`VIRTIO_ID_VSOCK`).
+const VIRTIO_ID_VSOCK: u32 = 19;
+
+/// `true` when `id` is the sysfs `device` attribute of a virtio-vsock.
+///
+/// The kernel prints that attribute as `0x%04x`. A decimal `19` is
+/// accepted so a guest that prints the raw id still matches.
+fn device_id_is_vsock(id: &str) -> bool {
+    let id = id.trim();
+    let parsed = id
+        .strip_prefix("0x")
+        .or_else(|| id.strip_prefix("0X"))
+        .map_or_else(|| id.parse::<u32>(), |hex| u32::from_str_radix(hex, 16));
+    parsed == Ok(VIRTIO_ID_VSOCK)
+}
+
+/// A virtio-vsock device the host can actually dial.
+///
+/// `/dev/vsock` is created when the kernel registers `PF_VSOCK`, with
+/// or without a device. Binding it then succeeds, the helper never
+/// falls back to serial, and the host is left with CID 0.
+fn virtio_vsock_present() -> bool {
+    let Ok(entries) = fs::read_dir("/sys/bus/virtio/devices") else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        fs::read_to_string(entry.path().join("device")).is_ok_and(|id| device_id_is_vsock(&id))
+    })
 }
 
 fn try_vsock_listener(
@@ -1181,18 +1215,17 @@ fn main() {
         supervisor.start_docker();
     }
 
-    // On virtio-mmio the devices are named on the cmdline; on
-    // virtio-pci the guest probes the bus and the only trace is the
-    // transport's own `/dev/vsock` (vhost-vsock in the guest).
-    let cmdline = fs::read_to_string("/proc/cmdline").unwrap_or_default();
-    let has_vsock_device =
-        cmdline.contains("virtio_mmio.device=") || std::path::Path::new("/dev/vsock").exists();
-    match if has_vsock_device {
+    // `/dev/vsock` exists as soon as the kernel registers PF_VSOCK,
+    // and a bind on it succeeds with no virtio-vsock device behind
+    // it. The host then has no vhost to dial (CID stays 0) while the
+    // helper sits on an unreachable listener and never falls back to
+    // serial. Only virtio device id 19 is a real vsock.
+    match if virtio_vsock_present() {
         try_vsock_listener(&containers, &supervisor)
     } else {
         Err(std::io::Error::new(
             std::io::ErrorKind::NotFound,
-            "no virtio-mmio devices and no /dev/vsock",
+            "no virtio-vsock device",
         ))
     } {
         Ok(()) => {}
@@ -1209,14 +1242,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        authenticate, decode_token_hex, parse_agent_token, parse_blk_mounts, parse_mkdir_dirs,
-        parse_virtiofs_shares, sanitize_cmdline, AgentToken, Request,
+        authenticate, decode_token_hex, device_id_is_vsock, parse_agent_token, parse_blk_mounts,
+        parse_mkdir_dirs, parse_virtiofs_shares, sanitize_cmdline, AgentToken, Request,
     };
 
     const TOKEN: &str = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
 
     fn required() -> AgentToken {
         AgentToken::Required(decode_token_hex(TOKEN).unwrap())
+    }
+
+    #[test]
+    fn vsock_device_id_is_nineteen() {
+        assert!(device_id_is_vsock("0x0013\n"));
+        assert!(device_id_is_vsock("19"));
+        assert!(!device_id_is_vsock("0x0001"));
+        assert!(!device_id_is_vsock(""));
+        assert!(!device_id_is_vsock("not-a-device"));
     }
 
     #[test]

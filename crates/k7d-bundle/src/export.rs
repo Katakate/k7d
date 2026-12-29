@@ -5,10 +5,11 @@
 //! is in place. `delta.pack` is never copied. A snapshot with no
 //! `memory.bin` is refused rather than reconstructed from a delta.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use k7d_proto::bundle::{
@@ -29,9 +30,8 @@ pub struct HostFile {
     pub kind: BundleFileKind,
     /// File to read.
     pub src: PathBuf,
-    /// Image-cache key for a base image or the Docker payload. Empty
-    /// for the kernel and the initrd; those digests are the sha256 of
-    /// the file.
+    /// Sha256 of a base image's or the Docker payload's bytes, its
+    /// name in the image cache. Empty for the kernel and the initrd.
     pub cache_key: Option<String>,
 }
 
@@ -47,6 +47,12 @@ pub struct ExportRequest<'a> {
     pub profile: &'a CpuProfile,
     /// Kernel, initrd, and erofs images, already classified.
     pub host_files: &'a [HostFile],
+    /// Image cache. The export's `vm_state.json` and `fc.json` name
+    /// every read-only image by the sha256 of its bytes in this
+    /// directory. A shim slot's `/tmp` path exists only on the
+    /// exporting node, and a `walk-…` or `sha256-…` cache name can
+    /// hold other bytes on another node.
+    pub images_dir: &'a Path,
     /// Chunk size, 4 MiB to 16 MiB.
     pub chunk_size: u64,
 }
@@ -95,19 +101,26 @@ pub fn snapshot_host_files(
             snapshot_dir.display()
         ));
     }
-    Ok(hosts.into_iter().map(host_file_from).collect())
+    hosts.into_iter().map(host_file_from).collect()
 }
 
-fn host_file_from(host: ReferencedHost) -> HostFile {
+fn host_file_from(host: ReferencedHost) -> Result<HostFile, String> {
     let cache_key = match host.kind {
-        BundleFileKind::BaseImage | BundleFileKind::DockerPayload => Some(host.digest),
+        BundleFileKind::BaseImage | BundleFileKind::DockerPayload
+            if is_shim_image_slot(&host.path) =>
+        {
+            Some(host.digest)
+        }
+        BundleFileKind::BaseImage | BundleFileKind::DockerPayload => {
+            Some(chunk::plan_file(&host.path, crate::DEFAULT_CHUNK_SIZE)?.sha256)
+        }
         BundleFileKind::Kernel | BundleFileKind::Initrd | BundleFileKind::Snapshot => None,
     };
-    HostFile {
+    Ok(HostFile {
         kind: host.kind,
         src: host.path,
         cache_key,
-    }
+    })
 }
 
 /// Write the export view and return the manifest now on disk.
@@ -134,13 +147,30 @@ pub fn write_export(req: &ExportRequest<'_>) -> Result<BundleManifest, String> {
             .map_err(|e| format!("remove {}: {e}", staging_path.display()))?;
     }
     fs::create_dir(&staging_path).map_err(|e| format!("create {}: {e}", staging_path.display()))?;
+    set_mode(&staging_path, 0o750)?;
     let staging = RmDir::new(staging_path);
+    let mut renames = BTreeMap::new();
+    for host in req.host_files {
+        if !matches!(
+            host.kind,
+            BundleFileKind::BaseImage | BundleFileKind::DockerPayload
+        ) {
+            continue;
+        }
+        let key = host
+            .cache_key
+            .as_deref()
+            .filter(|k| !k.is_empty())
+            .ok_or_else(|| format!("{} has no image-cache key", host.src.display()))?;
+        renames.insert(host.src.clone(), cache_path(req.images_dir, host.kind, key));
+    }
     let mut described = Vec::new();
     let mut saw_memory = false;
     copy_snapshot_files(
         req.snapshot_dir,
         staging.path(),
         req.chunk_size,
+        &renames,
         &mut described,
         &mut saw_memory,
     )?;
@@ -149,8 +179,14 @@ pub fn write_export(req: &ExportRequest<'_>) -> Result<BundleManifest, String> {
             "snapshot {id} has no memory.bin; refusing to ship a delta.pack chain"
         ));
     }
+    // The bundle path is the content digest, so two empty slots of one
+    // size are one file.
+    let mut shipped = BTreeSet::new();
     for host in req.host_files {
-        described.push(copy_host_file(staging.path(), host, req.chunk_size)?);
+        let rel = host_rel_path(host)?;
+        if shipped.insert(rel.clone()) {
+            described.push(copy_host_file(staging.path(), host, rel, req.chunk_size)?);
+        }
     }
     let manifest = BundleManifest {
         schema_version: SCHEMA_VERSION,
@@ -167,6 +203,7 @@ pub fn write_export(req: &ExportRequest<'_>) -> Result<BundleManifest, String> {
         media_type_config: k7d_proto::bundle::MEDIA_TYPE_CONFIG.to_string(),
     };
     write_manifest(staging.path(), &manifest)?;
+    set_export_modes(staging.path())?;
     let final_path = req.export_dir.to_path_buf();
     fs::rename(staging.path(), &final_path).map_err(|e| {
         format!(
@@ -223,28 +260,20 @@ pub fn verify_bundle(
         for chunk in &file.chunks {
             check_span(&path, chunk)?;
         }
-        match file.kind {
-            BundleFileKind::Kernel | BundleFileKind::Initrd | BundleFileKind::Snapshot => {
-                let plan = chunk::plan_file(&path, manifest.chunk_size)?;
-                if plan.sha256 != file.digest {
-                    return Err(format!(
-                        "{} sha256 {} != manifest {}",
-                        path.display(),
-                        plan.sha256,
-                        file.digest
-                    ));
-                }
-            }
-            BundleFileKind::BaseImage | BundleFileKind::DockerPayload => {
-                let stem = cache_key_of(&path, file.kind)?;
-                if stem != file.digest {
-                    return Err(format!(
-                        "{} cache key {stem} != manifest {}",
-                        path.display(),
-                        file.digest
-                    ));
-                }
-            }
+        // The chunks above cover every byte of a snapshot file.
+        if file.kind == BundleFileKind::Snapshot {
+            continue;
+        }
+        // An image's digest is its cache name, so it must be the
+        // sha256 of these bytes.
+        let plan = chunk::plan_file(&path, manifest.chunk_size)?;
+        if plan.sha256 != file.digest {
+            return Err(format!(
+                "{} sha256 {} != manifest {}",
+                path.display(),
+                plan.sha256,
+                file.digest
+            ));
         }
     }
     for host in &hosts {
@@ -261,11 +290,89 @@ pub fn verify_bundle(
                 )
             })?;
         let resolved = resolve_payload(dir, images_dir, bundled)?;
-        if host.path != resolved {
-            check_same_bytes(&host.path, &resolved, bundled)?;
+        if host.path == resolved {
+            continue;
         }
+        // A cache image this host lacks is in the bundle, its sha256
+        // checked above. `install_images` puts it at `host.path`.
+        let carried = matches!(
+            host.kind,
+            BundleFileKind::BaseImage | BundleFileKind::DockerPayload
+        ) && resolved.starts_with(dir)
+            && host.path == image_cache_path(images_dir, bundled);
+        if carried && !host.path.exists() {
+            continue;
+        }
+        check_same_bytes(&host.path, &resolved, bundled)?;
     }
     Ok(manifest)
+}
+
+/// Copy every base image and Docker payload of `manifest` that is not
+/// yet in `images_dir` from the bundle in `dir`, named by its sha256.
+/// Run after [`verify_bundle`]. Returns the files it created.
+///
+/// A cache file of that name is reused only when its sha256 matches.
+/// One that does not is refused, never replaced: another snapshot may
+/// be using it.
+pub fn install_images(
+    dir: &Path,
+    images_dir: &Path,
+    manifest: &BundleManifest,
+) -> Result<Vec<PathBuf>, String> {
+    let mut installed = Vec::new();
+    let result = (|| {
+        for file in &manifest.files {
+            if !matches!(
+                file.kind,
+                BundleFileKind::BaseImage | BundleFileKind::DockerPayload
+            ) {
+                continue;
+            }
+            let dst = image_cache_path(images_dir, file);
+            if dst.exists() {
+                check_cached(&dst, file, manifest.chunk_size)?;
+                continue;
+            }
+            let src = dir.join(&file.path);
+            fs::create_dir_all(images_dir)
+                .map_err(|e| format!("create {}: {e}", images_dir.display()))?;
+            let tmp = images_dir.join(format!(".{}.import-{}", file.digest, std::process::id()));
+            let _ = fs::remove_file(&tmp);
+            reflink_or_copy(&src, &tmp)?;
+            let linked = set_mode(&tmp, 0o644).and_then(|()| {
+                fs::hard_link(&tmp, &dst)
+                    .map_err(|e| format!("install {} -> {}: {e}", src.display(), dst.display()))
+            });
+            let _ = fs::remove_file(&tmp);
+            match linked {
+                Ok(()) => installed.push(dst),
+                Err(_) if dst.exists() => check_cached(&dst, file, manifest.chunk_size)?,
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(installed),
+        Err(e) => {
+            for path in &installed {
+                let _ = fs::remove_file(path);
+            }
+            Err(e)
+        }
+    }
+}
+
+fn check_cached(path: &Path, file: &BundleFile, chunk_size: u64) -> Result<(), String> {
+    let sha256 = chunk::plan_file(path, chunk_size)?.sha256;
+    if sha256 != file.digest {
+        return Err(format!(
+            "image cache file {} has sha256 {sha256}, not its name; refusing to replace it",
+            path.display()
+        ));
+    }
+    Ok(())
 }
 
 struct ReferencedHost {
@@ -345,6 +452,12 @@ fn classify_image(
         .and_then(|n| n.to_str())
         .ok_or_else(|| format!("image path {} is not utf-8", path.display()))?;
     if path.parent() != Some(images_dir) {
+        // A k7 pod's extra images ride shim slots, not the cache.
+        // The slot file name is not a cache key, so the digest is the
+        // sha256 of the slot bytes. Any other host path stays refused.
+        if is_shim_image_slot(path) {
+            return classify_shim_slot(path);
+        }
         return Err(format!(
             "read-only image {} is not in {}; it has no image-cache digest",
             path.display(),
@@ -375,33 +488,74 @@ fn classify_image(
     })
 }
 
+/// True for `…/k7d-shim-<id>/image-slots/slot-<n>.img`, and for the copy
+/// a snapshot keeps at `…/snap-<id>/image-slots/slot-<n>.img`.
+///
+/// The shim declares those backing files at sandbox create. The path
+/// is not under the image cache and the file name is not a digest.
+fn is_shim_image_slot(path: &Path) -> bool {
+    if !path.is_absolute() {
+        return false;
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return false;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some(index) = name
+        .strip_prefix("slot-")
+        .and_then(|rest| rest.strip_suffix(".img"))
+    else {
+        return false;
+    };
+    if index.is_empty() || !index.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let Some(slots_dir) = path.parent() else {
+        return false;
+    };
+    if slots_dir.file_name().and_then(|n| n.to_str()) != Some("image-slots") {
+        return false;
+    }
+    let Some(state_dir) = slots_dir.parent() else {
+        return false;
+    };
+    let Some(state_name) = state_dir.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    ["k7d-shim-", "snap-"]
+        .iter()
+        .any(|p| state_name.len() > p.len() && state_name.starts_with(p))
+}
+
+/// Record a shim slot as a base image keyed by the sha256 of its bytes.
+fn classify_shim_slot(path: &Path) -> Result<ReferencedHost, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("stat shim image slot {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "shim image slot {} is not a regular file",
+            path.display()
+        ));
+    }
+    let digest = chunk::plan_file(path, crate::DEFAULT_CHUNK_SIZE)?.sha256;
+    Ok(ReferencedHost {
+        kind: BundleFileKind::BaseImage,
+        path: path.to_path_buf(),
+        digest,
+    })
+}
+
 fn check_same_bytes(host: &Path, bundled: &Path, file: &BundleFile) -> Result<(), String> {
     for chunk in &file.chunks {
         check_span(host, chunk).map_err(|e| format!("host {} vs bundle: {e}", host.display()))?;
         let _ = bundled;
     }
     Ok(())
-}
-
-fn cache_key_of(path: &Path, kind: BundleFileKind) -> Result<String, String> {
-    let name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| format!("{} is not utf-8", path.display()))?;
-    match kind {
-        BundleFileKind::DockerPayload => name
-            .strip_prefix("docker-payload-")
-            .and_then(|rest| rest.strip_suffix(".erofs"))
-            .map(str::to_string)
-            .ok_or_else(|| {
-                format!(
-                    "docker payload {} is not named docker-payload-<content-hash>.erofs",
-                    path.display()
-                )
-            }),
-        BundleFileKind::BaseImage => Ok(name.strip_suffix(".erofs").unwrap_or(name).to_string()),
-        _ => Err(format!("{kind:?} has no image-cache key")),
-    }
 }
 
 fn resolve_payload(dir: &Path, images_dir: &Path, file: &BundleFile) -> Result<PathBuf, String> {
@@ -432,11 +586,13 @@ fn resolve_payload(dir: &Path, images_dir: &Path, file: &BundleFile) -> Result<P
 }
 
 pub fn image_cache_path(images_dir: &Path, file: &BundleFile) -> PathBuf {
-    match file.kind {
-        BundleFileKind::DockerPayload => {
-            images_dir.join(format!("docker-payload-{}.erofs", file.digest))
-        }
-        _ => images_dir.join(format!("{}.erofs", file.digest)),
+    cache_path(images_dir, file.kind, &file.digest)
+}
+
+fn cache_path(images_dir: &Path, kind: BundleFileKind, key: &str) -> PathBuf {
+    match kind {
+        BundleFileKind::DockerPayload => images_dir.join(format!("docker-payload-{key}.erofs")),
+        _ => images_dir.join(format!("{key}.erofs")),
     }
 }
 
@@ -471,6 +627,7 @@ fn copy_snapshot_files(
     src: &Path,
     dst: &Path,
     chunk_size: u64,
+    renames: &BTreeMap<PathBuf, PathBuf>,
     out: &mut Vec<BundleFile>,
     saw_memory: &mut bool,
 ) -> Result<(), String> {
@@ -479,6 +636,10 @@ fn copy_snapshot_files(
     rels.sort();
     for rel in rels {
         if rel == DELTA_PACK || rel.ends_with(&format!("/{DELTA_PACK}")) {
+            continue;
+        }
+        // Shipped as images, under their digests.
+        if rel.starts_with("image-slots/") {
             continue;
         }
         if rel == "memory.bin" {
@@ -490,7 +651,11 @@ fn copy_snapshot_files(
             fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
         }
         reflink_or_copy(&from, &to)?;
-        let plan = chunk::plan_file(&to, chunk_size)?;
+        if rel == "vm_state.json" || rel == "fc.json" {
+            rename_images(&to, renames)?;
+        }
+        set_mode(&to, 0o640)?;
+        let plan = chunk::plan_sparse(&to, chunk_size)?;
         out.push(BundleFile {
             kind: BundleFileKind::Snapshot,
             path: rel,
@@ -501,29 +666,35 @@ fn copy_snapshot_files(
     Ok(())
 }
 
-fn copy_host_file(staging: &Path, host: &HostFile, chunk_size: u64) -> Result<BundleFile, String> {
-    let rel = host_rel_path(host)?;
+fn copy_host_file(
+    staging: &Path,
+    host: &HostFile,
+    rel: String,
+    chunk_size: u64,
+) -> Result<BundleFile, String> {
     let dst = staging.join(&rel);
     if let Some(parent) = dst.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
     }
     reflink_or_copy(&host.src, &dst)?;
+    set_mode(&dst, 0o640)?;
     let plan = chunk::plan_file(&dst, chunk_size)?;
-    let digest = match host.kind {
-        BundleFileKind::Kernel | BundleFileKind::Initrd => plan.sha256,
-        BundleFileKind::BaseImage | BundleFileKind::DockerPayload => host
-            .cache_key
-            .clone()
-            .filter(|key| !key.is_empty())
-            .ok_or_else(|| format!("{} has no image-cache key", host.src.display()))?,
-        BundleFileKind::Snapshot => {
-            return Err("a host file cannot have snapshot kind".into());
+    if host.kind == BundleFileKind::Snapshot {
+        return Err("a host file cannot have snapshot kind".into());
+    }
+    if let Some(key) = &host.cache_key {
+        if *key != plan.sha256 {
+            return Err(format!(
+                "{} has sha256 {}, not its image-cache key {key}",
+                host.src.display(),
+                plan.sha256
+            ));
         }
-    };
+    }
     Ok(BundleFile {
         kind: host.kind,
         path: rel,
-        digest,
+        digest: plan.sha256,
         chunks: plan.chunks,
     })
 }
@@ -595,6 +766,10 @@ fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), S
 
 /// Reflink `src` onto a new `dst`. Copy only when the filesystem
 /// refuses the clone (`EXDEV` or `EOPNOTSUPP`). Any other error is returned.
+///
+/// The copy keeps holes. The export root and `/tmp` are ext4 on the
+/// nodes, and `fs::copy` there allocates every byte of a sparse disk
+/// or an empty image slot.
 pub fn reflink_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
     let from = File::open(src).map_err(|e| format!("open {}: {e}", src.display()))?;
     let to = OpenOptions::new()
@@ -610,24 +785,72 @@ pub fn reflink_or_copy(src: &Path, dst: &Path) -> Result<(), String> {
         return Ok(());
     }
     let err = std::io::Error::last_os_error();
-    drop(to);
-    let _ = fs::remove_file(dst);
-    match err.raw_os_error() {
-        Some(libc::EXDEV) | Some(libc::EOPNOTSUPP) => {
-            fs::copy(src, dst).map_err(|e| {
-                format!(
-                    "FICLONE {} -> {} failed ({err}); copy failed too: {e}",
-                    src.display(),
-                    dst.display()
-                )
-            })?;
-            Ok(())
-        }
+    let result = match err.raw_os_error() {
+        Some(libc::EXDEV) | Some(libc::EOPNOTSUPP) => sparse_copy(&from, &to).map_err(|e| {
+            format!(
+                "FICLONE {} -> {} failed ({err}); copy failed too: {e}",
+                src.display(),
+                dst.display()
+            )
+        }),
         _ => Err(format!(
             "FICLONE {} -> {}: {err}",
             src.display(),
             dst.display()
         )),
+    };
+    if result.is_err() {
+        drop(to);
+        let _ = fs::remove_file(dst);
+    }
+    result
+}
+
+const COPY_BUF: usize = 1 << 20;
+
+/// Copy the data extents of `from` into the empty `to` and give it the
+/// same length. All-zero blocks inside an extent are not written.
+fn sparse_copy(from: &File, to: &File) -> std::io::Result<()> {
+    let len = from.metadata()?.len();
+    to.set_len(len)?;
+    let mut buf = vec![0u8; COPY_BUF];
+    let mut offset = 0u64;
+    while offset < len {
+        let Some(start) = seek(from, offset, libc::SEEK_DATA)? else {
+            break;
+        };
+        let end = seek(from, start, libc::SEEK_HOLE)?.map_or(len, |hole| hole.min(len));
+        let mut at = start;
+        while at < end {
+            let n = usize::try_from(end - at).map_or(COPY_BUF, |left| left.min(COPY_BUF));
+            from.read_exact_at(&mut buf[..n], at)?;
+            if buf[..n].iter().any(|b| *b != 0) {
+                to.write_all_at(&buf[..n], at)?;
+            }
+            at += n as u64;
+        }
+        offset = end;
+    }
+    Ok(())
+}
+
+/// `lseek` with `SEEK_DATA` or `SEEK_HOLE`. `None` past the last data.
+/// A filesystem without either is one data extent: `offset` itself for
+/// `SEEK_DATA`, and `None` for `SEEK_HOLE`, which the caller reads as EOF.
+fn seek(file: &File, offset: u64, whence: libc::c_int) -> std::io::Result<Option<u64>> {
+    let at = i64::try_from(offset).map_err(|_| std::io::Error::other("offset exceeds i64"))?;
+    // SAFETY: `file` is open for the duration of the lseek. Reads use
+    // `pread`, so moving the file offset changes nothing else.
+    let rc = unsafe { libc::lseek(file.as_raw_fd(), at, whence) };
+    if rc >= 0 {
+        return Ok(Some(rc as u64));
+    }
+    let err = std::io::Error::last_os_error();
+    match err.raw_os_error() {
+        Some(libc::ENXIO) => Ok(None),
+        Some(libc::EINVAL) if whence == libc::SEEK_DATA => Ok(Some(offset)),
+        Some(libc::EINVAL) => Ok(None),
+        _ => Err(err),
     }
 }
 
@@ -644,12 +867,33 @@ fn write_manifest(dir: &Path, manifest: &BundleManifest) -> Result<(), String> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o600)
+        .mode(0o640)
         .open(&path)
         .map_err(|e| format!("create {}: {e}", path.display()))?;
     file.write_all(&bytes)
         .and_then(|()| file.sync_all())
         .map_err(|e| format!("write {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(path, fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("chmod {mode:o} {}: {e}", path.display()))
+}
+
+/// Hold directories 0750, files 0640. Group `k7d` is the export caller.
+fn set_export_modes(path: &Path) -> Result<(), String> {
+    let meta = fs::symlink_metadata(path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+    if meta.is_dir() {
+        set_mode(path, 0o750)?;
+        for entry in fs::read_dir(path).map_err(|e| format!("read {}: {e}", path.display()))? {
+            let entry = entry.map_err(|e| format!("read {}: {e}", path.display()))?;
+            set_export_modes(&entry.path())?;
+        }
+    } else if meta.is_file() {
+        set_mode(path, 0o640)?;
+    }
     Ok(())
 }
 
@@ -660,6 +904,9 @@ fn write_manifest(dir: &Path, manifest: &BundleManifest) -> Result<(), String> {
 pub(crate) fn rewrite_manifest(dir: &Path, manifest: &BundleManifest) -> Result<Vec<u8>, String> {
     let bytes = manifest_bytes(manifest)?;
     let path = dir.join(MANIFEST_FILE);
+    if fs::read(&path).is_ok_and(|now| now == bytes) {
+        return Ok(bytes);
+    }
     let mut file = OpenOptions::new()
         .write(true)
         .truncate(true)
@@ -677,6 +924,42 @@ pub fn read_manifest(dir: &Path) -> Result<(Vec<u8>, BundleManifest), String> {
     let manifest =
         serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))?;
     Ok((bytes, manifest))
+}
+
+/// Replace each read-only drive path in `vm_state.json` or `fc.json`
+/// that `renames` maps. Other fields are kept as they are.
+fn rename_images(path: &Path, renames: &BTreeMap<PathBuf, PathBuf>) -> Result<(), String> {
+    if renames.is_empty() {
+        return Ok(());
+    }
+    let mut meta: serde_json::Value = read_json(path)?;
+    let mut renamed = false;
+    for (list, flag) in [("block_devices", "readonly"), ("drives", "read_only")] {
+        let Some(drives) = meta.get_mut(list).and_then(|v| v.as_array_mut()) else {
+            continue;
+        };
+        for drive in drives {
+            if drive.get(flag).and_then(serde_json::Value::as_bool) != Some(true) {
+                continue;
+            }
+            let Some(host) = drive.get("host_path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if let Some(to) = renames.get(Path::new(host)) {
+                let to = to
+                    .to_str()
+                    .ok_or_else(|| format!("image cache path {} is not utf-8", to.display()))?;
+                drive["host_path"] = serde_json::Value::from(to);
+                renamed = true;
+            }
+        }
+    }
+    if !renamed {
+        return Ok(());
+    }
+    let bytes = serde_json::to_vec_pretty(&meta)
+        .map_err(|e| format!("serialize {}: {e}", path.display()))?;
+    fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Result<T, String> {

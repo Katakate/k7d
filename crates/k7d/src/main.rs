@@ -53,6 +53,12 @@ fn socket_path() -> String {
 /// the running one and deleted it on the way out.
 fn handle_info_flags() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|a| a == "firecracker") {
+        run_firecracker_gc(&args);
+    }
+    if args.first().is_some_and(|a| a == "upgrade-checkpoint") {
+        run_upgrade_checkpoint(&args);
+    }
     if args.iter().any(|a| a == "doctor") {
         run_doctor();
     }
@@ -71,6 +77,9 @@ fn handle_info_flags() {
                      Usage:\n\
                      \x20 k7d [--socket <path>]     start the daemon\n\
                      \x20 k7d doctor                check /dev/kvm, vhost-vsock, tun, cgroup v2\n\
+                     \x20 k7d firecracker gc [--yes] [--keep <ver>]  list versions; --yes removes unused ones\n\
+                     \x20 k7d upgrade-checkpoint [--socket <path>]\n\
+                     \x20                          snapshot live sandboxes for the next start\n\
                      \x20 k7d quickstart            busybox 3-node tree + 4 forks (needs a running daemon)\n\n\
                      Options:\n\
                      \x20 --socket <path>  control socket (default: {}; env K7D_SOCKET)\n\
@@ -89,6 +98,78 @@ fn handle_info_flags() {
             _ => {}
         }
     }
+}
+
+fn run_upgrade_checkpoint(args: &[String]) -> ! {
+    let mut rest = args.iter().skip(1);
+    while let Some(arg) = rest.next() {
+        if arg == "--socket" {
+            if rest.next().is_none() {
+                eprintln!("k7d upgrade-checkpoint: --socket needs a path");
+                std::process::exit(1);
+            }
+        } else if let Some(path) = arg.strip_prefix("--socket=") {
+            if path.is_empty() {
+                eprintln!("k7d upgrade-checkpoint: --socket needs a path");
+                std::process::exit(1);
+            }
+        } else {
+            eprintln!("k7d upgrade-checkpoint: unknown argument {arg}");
+            std::process::exit(1);
+        }
+    }
+    match k7d::upgrade_handoff::checkpoint(&socket_path()) {
+        Ok(_) => std::process::exit(0),
+        Err(e) => {
+            eprintln!("k7d upgrade-checkpoint: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn run_firecracker_gc(args: &[String]) {
+    let rest: Vec<&str> = args.iter().skip(1).map(String::as_str).collect();
+    let (yes, keep) = parse_gc_args(&rest);
+    match k7d::fc::gc::run_from_env(yes, &keep) {
+        Ok(text) => {
+            print!("{text}");
+            std::process::exit(0);
+        }
+        Err(e) => {
+            eprintln!("k7d firecracker gc: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+fn parse_gc_args(rest: &[&str]) -> (bool, Vec<String>) {
+    if rest.first() != Some(&"gc") {
+        gc_usage();
+    }
+    let mut yes = false;
+    let mut keep = Vec::new();
+    let mut args = rest[1..].iter().copied();
+    while let Some(arg) = args.next() {
+        match arg {
+            "--yes" => yes = true,
+            "--dry-run" => {}
+            "--keep" => keep.push(gc_keep_value(args.next())),
+            _ => gc_usage(),
+        }
+    }
+    (yes, keep)
+}
+
+fn gc_keep_value(ver: Option<&str>) -> String {
+    match ver {
+        Some(ver) if !ver.is_empty() && !ver.starts_with('-') => ver.to_string(),
+        _ => gc_usage(),
+    }
+}
+
+fn gc_usage() -> ! {
+    eprintln!("usage: k7d firecracker gc [--yes] [--keep <ver>]");
+    std::process::exit(2);
 }
 
 fn run_doctor() {
@@ -265,6 +346,14 @@ fn main() {
 
     install_signal_handlers();
 
+    // Before seccomp drops execve: the scan runs each jailer's `--help`.
+    // A layout mismatch refuses to start. A missing pin does not — a
+    // native-only node has no Firecracker, and a later FC create says so.
+    if let Err(e) = k7d::fc::versions::startup() {
+        log::error!("firecracker versions: {e}");
+        std::process::exit(1);
+    }
+
     // Installed before the first VM (and before the
     // pool's threads) exists: a filter on this thread is inherited by
     // every thread created afterwards, which is what
@@ -280,6 +369,24 @@ fn main() {
         Ok(mode) => log::info!("seccomp mode: {mode:?}"),
         Err(e) => {
             log::error!("seccomp: {e}");
+            std::process::exit(1);
+        }
+    }
+
+    // Guest DNS, mirror, and CA. An empty K7D_GUEST_* refuses to start.
+    // Unset keeps the public resolvers and the payload CA. The shim
+    // reads the file this writes; containerd gives the shim no environment.
+    match k7d::config::GuestNetConfig::publish(std::path::Path::new(k7d::config::GUEST_NET_PATH)) {
+        Ok(cfg) => log::info!(
+            "guest net: dns={} mirror={} ca={}",
+            cfg.dns.join(","),
+            cfg.mirror.as_deref().unwrap_or("-"),
+            cfg.ca
+                .as_ref()
+                .map_or_else(|| "-".to_string(), |path| path.display().to_string())
+        ),
+        Err(e) => {
+            log::error!("guest net: {e}");
             std::process::exit(1);
         }
     }
@@ -368,6 +475,12 @@ fn main() {
         }
         Err(e) => log::error!("snapshot store: {e}; sandbox_snapshot ops will fail"),
     }
+    // After the snapshot store is open and stale sandbox records are
+    // gone. A handoff left by `upgrade-checkpoint` is forked back here,
+    // before the socket is served, so the shim's next lookup finds the
+    // same sandbox id. One entry that fails is recorded and skipped:
+    // exiting here would crash-loop systemd and take the node down.
+    daemon.restore_upgrade_handoff();
     // A bad K7D_FC_FORK_SNAPSHOT would otherwise surface only at the
     // first Firecracker fork point.
     match k7d::fc::snapshot::fork_mode() {

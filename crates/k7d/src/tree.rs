@@ -648,11 +648,10 @@ impl SnapshotTree {
             if info.state != NodeState::Suspended {
                 continue;
             }
-            if self.nearest_checkpoint(id).ok().as_ref() != Some(owner) {
-                continue;
-            }
             let pack = self.node_dir(id).join("delta.pack");
-            if read_pack_identity(&pack).ok() == Some(identity) {
+            if read_pack_identity(&pack).ok() == Some(identity)
+                && pack_owner(&self.nodes, id, identity).as_ref() == Some(owner)
+            {
                 return true;
             }
         }
@@ -1382,17 +1381,27 @@ impl SnapshotTree {
         self.evict_for_incoming_no_exempt(1)?;
 
         // The pack names the generation it was diffed against. A refresh
-        // of that checkpoint writes a new file and leaves this one.
+        // of that checkpoint writes a new file and leaves this one, and
+        // a later prepare of an intermediate node does not move it.
         let base_node = self.nearest_checkpoint(node_id)?;
         let node_dir = self.node_dir(node_id);
-        let mapped_identity = if base_node == *node_id {
-            self.nodes
+        let (owner, mapped_identity) = if base_node == *node_id {
+            let id = self
+                .nodes
                 .get(&base_node)
-                .map_or(0, |info| info.base_identity)
+                .map_or(0, |info| info.base_identity);
+            (base_node.clone(), id)
         } else {
-            read_pack_identity(&node_dir.join("delta.pack"))?
+            let id = read_pack_identity(&node_dir.join("delta.pack"))?;
+            let owner = pack_owner(&self.nodes, node_id, id).ok_or_else(|| {
+                TreeError::InvalidDelta(format!(
+                    "resume({node_id}): no ancestor books generation {id}, \
+                     the one its delta.pack was diffed against"
+                ))
+            })?;
+            (owner, id)
         };
-        let base_path = self.keyframe_path(&base_node, mapped_identity)?;
+        let base_path = self.keyframe_path(&owner, mapped_identity)?;
 
         // Load state + delta, materialize the VM.
         let state_json = fs::read_to_string(node_dir.join("vm_state.json"))?;
@@ -1401,7 +1410,7 @@ impl SnapshotTree {
         let mem_span = crate::mem_layout::MemLayout::from_ram(state.memory_size).span();
         let fork_mem_addr = crate::fork::mmap_base_mem_private(&base_path, mem_span)?;
 
-        // The pack is this node's divergence from `base_node`'s keyframe,
+        // The pack is this node's divergence from `owner`'s keyframe,
         // including when this node *is* that checkpoint. Suspend writes
         // that dirt and does not refresh `memory.bin`. A checkpoint with
         // no pack was never suspended: `open` marks a killed live root
@@ -1434,11 +1443,11 @@ impl SnapshotTree {
         // would lose them (CHALLENGES #143). Same reason a fork child
         // seeds from its source's bitmap.
         vm.seed_accumulated_dirty(&applied.bitmap)?;
-        // The mapping is always `MAP_PRIVATE` of the nearest
-        // checkpoint's `memory.bin` (own file if this node is the
-        // checkpoint). Set the path so the next fork inherits instead
-        // of writing a keyframe. A checkpoint keeps `has_base_snapshot`
-        // so a later prepare is still a no-op (CHALLENGES #144).
+        // The mapping is always `MAP_PRIVATE` of `owner`'s keyframe
+        // (own file if this node is the checkpoint). Set the path so the
+        // next fork inherits instead of writing a keyframe. A checkpoint
+        // keeps `has_base_snapshot` so a later prepare is still a no-op
+        // (CHALLENGES #144).
         vm.set_fork_source_base_path(base_path.clone());
 
         self.live_vms.insert(node_id.clone(), Guest::from(vm));
@@ -1446,7 +1455,7 @@ impl SnapshotTree {
             self.cow_base.remove(node_id);
         } else {
             self.cow_base
-                .insert(node_id.clone(), (base_node, mapped_identity));
+                .insert(node_id.clone(), (owner, mapped_identity));
         }
         self.jail_vm(node_id)?;
         if let Some(info) = self.nodes.get_mut(node_id) {
@@ -2164,6 +2173,38 @@ pub(crate) fn read_pack_identity(path: &Path) -> Result<u64, TreeError> {
     f.read_exact(&mut header)?;
     k7dl_parse_header(&header)?;
     Ok(k7dl_base_identity(&header))
+}
+
+/// The ancestor-or-self of `node_id` that books generation `identity`,
+/// the one its `delta.pack` was diffed against.
+///
+/// That is the checkpoint the node was forked from. Once an intermediate
+/// node is prepared it becomes the nearest checkpoint without owning
+/// this generation. Identity 0 is a legacy pack and names the nearest
+/// checkpoint.
+pub(crate) fn pack_owner(
+    nodes: &HashMap<NodeId, NodeInfo>,
+    node_id: &NodeId,
+    identity: u64,
+) -> Option<NodeId> {
+    let mut cur = Some(node_id);
+    while let Some(id) = cur {
+        let info = nodes.get(id)?;
+        let books = if identity == 0 {
+            info.has_base_snapshot
+        } else {
+            (info.has_base_snapshot && info.base_identity == identity)
+                || info
+                    .retained_keyframes
+                    .iter()
+                    .any(|g| g.identity == identity)
+        };
+        if books {
+            return Some(id.clone());
+        }
+        cur = info.parent.as_ref();
+    }
+    None
 }
 
 /// Apply a packed K7DL delta into a `MAP_PRIVATE` memory region.

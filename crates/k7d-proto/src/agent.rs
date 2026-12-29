@@ -49,8 +49,12 @@ pub enum Request {
         id: String,
         args: Vec<String>,
     },
-    /// Interactive PTY exec. After the result the connection switches
-    /// to [`PtyClientMsg`] / [`PtyServerMsg`].
+    /// Streaming exec. After the result the connection switches to
+    /// [`PtyClientMsg`] / [`PtyServerMsg`]. Without `tty` the command
+    /// gets three pipes, and `term`, `rows` and `cols` have no effect.
+    /// A snapshot cuts every connection into the guest. Without `tty` a new
+    /// connection with the same `id` then goes on with the same command:
+    /// `resume` is the number of messages that the client has.
     #[serde(rename = "container_exec_pty")]
     ContainerExecPty {
         name: String,
@@ -59,6 +63,10 @@ pub enum Request {
         term: String,
         rows: u16,
         cols: u16,
+        #[serde(default = "default_tty")]
+        tty: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        resume: Option<u64>,
     },
     #[serde(rename = "container_wait_exec")]
     ContainerWaitExec { id: String },
@@ -152,7 +160,13 @@ pub enum Response {
     #[serde(rename = "container_exec_result")]
     ContainerExecResult { ok: bool, id: String, error: String },
     #[serde(rename = "container_exec_pty_result")]
-    ContainerExecPtyResult { ok: bool, error: String },
+    ContainerExecPtyResult {
+        ok: bool,
+        error: String,
+        /// The client messages that the agent has. `None`: it cannot resume.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        received: Option<u64>,
+    },
     #[serde(rename = "container_wait_exec_result")]
     ContainerWaitExecResult {
         id: String,
@@ -217,7 +231,12 @@ pub enum Response {
     RotateTokenResult { ok: bool, error: String },
 }
 
-/// Client → agent messages after a PTY exec handshake.
+fn default_tty() -> bool {
+    true
+}
+
+/// Client → agent messages after a streaming exec handshake. `Eof`
+/// hangs a terminal up; without a terminal it closes the command's stdin.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum PtyClientMsg {
@@ -227,6 +246,9 @@ pub enum PtyClientMsg {
     Winch { rows: u16, cols: u16 },
     #[serde(rename = "eof")]
     Eof,
+    /// The client has the exit code: the agent can forget the command.
+    #[serde(rename = "done")]
+    Done,
 }
 
 /// Agent → client messages after the PTY handshake result.
@@ -235,6 +257,9 @@ pub enum PtyClientMsg {
 pub enum PtyServerMsg {
     #[serde(rename = "stdout")]
     Stdout { data: String },
+    /// Only without a terminal; a terminal merges stderr into stdout.
+    #[serde(rename = "stderr")]
+    Stderr { data: String },
     #[serde(rename = "exit")]
     Exit { code: i32 },
 }
@@ -299,6 +324,8 @@ mod tests {
                 term: "xterm".into(),
                 rows: 24,
                 cols: 80,
+                tty: false,
+                resume: Some(3),
             },
             Request::ContainerWaitExec { id: "x".into() },
             Request::ContainerStop { name: "c".into() },
@@ -370,6 +397,7 @@ mod tests {
             Response::ContainerExecPtyResult {
                 ok: true,
                 error: String::new(),
+                received: Some(2),
             },
             Response::ContainerWaitExecResult {
                 id: "x".into(),
@@ -449,6 +477,9 @@ mod tests {
         round_trip(&PtyClientMsg::Winch { rows: 24, cols: 80 });
         round_trip(&PtyClientMsg::Eof);
         round_trip(&PtyServerMsg::Stdout {
+            data: "YQ==".into(),
+        });
+        round_trip(&PtyServerMsg::Stderr {
             data: "YQ==".into(),
         });
         round_trip(&PtyServerMsg::Exit { code: 0 });

@@ -72,6 +72,44 @@ fn test_restore_from_snapshot_preserves_state() {
     restored.shutdown();
 }
 
+/// A console write that is in progress at the snapshot continues in the
+/// restored guest. If it does not, the console buffer fills and the agent,
+/// which logs there, stops.
+#[test]
+fn test_restore_continues_a_console_write() {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let mut vm = create_test_vm();
+    vm.start().unwrap();
+    let mut agent = vm
+        .connect_agent(Duration::from_secs(90))
+        .expect("should connect to agent");
+    // Longer than the 16-byte FIFO: the driver sends a shorter line at once
+    // and never waits for the THRE interrupt.
+    let line = "console-flood ".repeat(20);
+    let flood = format!("while :; do echo {line}; done </dev/null >/dev/console 2>&1 &");
+    assert_eq!(agent.exec(&["sh", "-c", &flood]).unwrap().exit_code, 0);
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        vm.serial_output(Duration::ZERO).contains("console-flood"),
+        "the loop writes to the console before the snapshot"
+    );
+    let snapshot_dir = tempfile::tempdir().unwrap();
+    vm.snapshot(snapshot_dir.path()).unwrap();
+    vm.shutdown();
+
+    let mut restored = Vm::restore(snapshot_dir.path()).unwrap();
+    restored.start().unwrap();
+    std::thread::sleep(Duration::from_secs(2));
+    let out = restored.serial_output(Duration::from_secs(5));
+    assert!(
+        out.contains("console-flood"),
+        "the console stopped after the restore: {} bytes",
+        out.len()
+    );
+    restored.shutdown();
+}
+
 #[test]
 fn test_restore_vsock_works() {
     let _ = env_logger::builder().is_test(true).try_init();

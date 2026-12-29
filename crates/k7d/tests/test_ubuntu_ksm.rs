@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use k7d::api::AgentClient;
 use k7d::control::{BlockDeviceConfig, Client, Request, Response, TreeBudget, VmConfig};
+use k7d::guest::Backend;
 
 use common::ubuntu::{node_cmdline, node_image, VmDisk, NODE_MEMORY_MB, NODE_VCPUS};
 
@@ -231,6 +232,8 @@ fn create_tree(guard: &DaemonGuard, tag: &str, kernel: &Path, disk: &Path, ksm: 
             guest_mount: None,
             fstype: None,
         }],
+        // KSM is a native-only path.
+        backend: Backend::Native,
         ..VmConfig::default()
     };
     match call(

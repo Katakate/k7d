@@ -60,8 +60,8 @@ use crate::guest::{
 use crate::network::ClusterNetwork;
 use crate::snapshot;
 use crate::tree::{
-    apply_delta, read_pack_identity, reap_dir_contents, write_delta, AppliedDelta, NodeId,
-    NodeInfo, NodeState, PayloadKind, PrepareOutcome, RetainedKeyframe, TreeError,
+    apply_delta, pack_owner, read_pack_identity, reap_dir_contents, write_delta, AppliedDelta,
+    NodeId, NodeInfo, NodeState, PayloadKind, PrepareOutcome, RetainedKeyframe, TreeError,
 };
 use crate::tree_model::{self, TreeBudget, TreeUsage};
 use crate::vm::Vm;
@@ -961,10 +961,12 @@ impl ClusterSnapshotTree {
         )))
     }
 
-    /// The generation stored under `members/` rather than `gen-<id>/`.
+    /// The generation stored under `members/` rather than `gen-<id>/`:
+    /// the oldest one with no directory of its own. A daemon that died
+    /// during a reap can leave a later generation without its directory.
     fn legacy_generation(&self, node_id: &NodeId) -> Option<u64> {
         let info = self.nodes.get(node_id)?;
-        let mut found = None;
+        let mut found: Option<u64> = None;
         for id in std::iter::once(info.base_identity)
             .chain(info.retained_keyframes.iter().map(|g| g.identity))
         {
@@ -977,10 +979,7 @@ impl ClusterSnapshotTree {
             if versioned.is_file() {
                 continue;
             }
-            if found.is_some() {
-                return None;
-            }
-            found = Some(id);
+            found = Some(found.map_or(id, |f| f.min(id)));
         }
         found
     }
@@ -1100,15 +1099,14 @@ impl ClusterSnapshotTree {
             if info.state != NodeState::Suspended {
                 continue;
             }
-            if self.nearest_checkpoint(id).ok().as_ref() != Some(owner) {
-                continue;
-            }
             let pack = self
                 .node_dir(id)
                 .join("members")
                 .join("0")
                 .join("delta.pack");
-            if read_pack_identity(&pack).ok() == Some(identity) {
+            if read_pack_identity(&pack).ok() == Some(identity)
+                && pack_owner(&self.nodes, id, identity).as_ref() == Some(owner)
+            {
                 return true;
             }
         }
@@ -1138,6 +1136,9 @@ impl ClusterSnapshotTree {
         let versioned = self.node_dir(owner).join(format!("gen-{identity}"));
         if versioned.is_dir() {
             let _ = fs::remove_dir_all(&versioned);
+            return;
+        }
+        if self.legacy_generation(owner) != Some(identity) {
             return;
         }
         // The first generation shares `members/` with a later suspend's
@@ -1788,14 +1789,24 @@ impl ClusterSnapshotTree {
 
         // The pack names the generation it was diffed against. That may
         // no longer be the checkpoint's current keyframe: a refresh
-        // writes a new file and leaves the old one in place.
+        // writes a new file and leaves the old one in place, and a later
+        // prepare of an intermediate node does not move it.
         let base_node = self.nearest_checkpoint(node_id)?;
-        let mapped_identity = if base_node == *node_id {
-            self.nodes
+        let (owner, mapped_identity) = if base_node == *node_id {
+            let id = self
+                .nodes
                 .get(&base_node)
-                .map_or(0, |info| info.base_identity)
+                .map_or(0, |info| info.base_identity);
+            (base_node.clone(), id)
         } else {
-            read_pack_identity(&node_dir.join("members").join("0").join("delta.pack"))?
+            let id = read_pack_identity(&node_dir.join("members").join("0").join("delta.pack"))?;
+            let owner = pack_owner(&self.nodes, node_id, id).ok_or_else(|| {
+                TreeError::InvalidDelta(format!(
+                    "resume({node_id}): no ancestor books generation {id}, \
+                     the one its delta.pack was diffed against"
+                ))
+            })?;
+            (owner, id)
         };
 
         let n = topology.members.len();
@@ -1810,14 +1821,14 @@ impl ClusterSnapshotTree {
             })?;
 
             let member_dir = node_dir.join("members").join(i.to_string());
-            let base_mem_path = self.member_memory_bin(&base_node, mapped_identity, i)?;
+            let base_mem_path = self.member_memory_bin(&owner, mapped_identity, i)?;
 
             let state = snapshot::load_vm_state(&member_dir)?;
 
             let mem_span = crate::mem_layout::MemLayout::from_ram(state.memory_size).span();
             let fork_mem_addr = crate::fork::mmap_base_mem_private(&base_mem_path, mem_span)?;
 
-            // The pack is this member's divergence from `base_node`'s
+            // The pack is this member's divergence from `owner`'s
             // keyframe, including when this node *is* that checkpoint.
             // Suspend writes that dirt and does not refresh `memory.bin`.
             // A checkpoint with no pack was never suspended: `open`
@@ -1866,7 +1877,7 @@ impl ClusterSnapshotTree {
             self.cow_base.remove(node_id);
         } else {
             self.cow_base
-                .insert(node_id.clone(), (base_node, mapped_identity));
+                .insert(node_id.clone(), (owner, mapped_identity));
         }
         self.jail_payload(node_id)?;
         if let Some(info) = self.nodes.get_mut(node_id) {
@@ -2715,4 +2726,206 @@ fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     }
     fs::rename(&tmp, path)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod crash_tests {
+    //! What a daemon that died part way leaves on disk. No KVM, root or VM.
+
+    use super::*;
+    use crate::tree_model::{k7dl_header_bytes, k7dl_set_base_identity};
+
+    /// `open()` creates a tree cgroup, which needs root. `off` is the
+    /// documented mode for a daemon that runs without the jail, and it is
+    /// restored on drop.
+    struct TreeCgroupOff(Option<std::ffi::OsString>);
+
+    impl TreeCgroupOff {
+        fn new() -> Self {
+            let prev = std::env::var_os("K7D_TREE_CGROUP");
+            std::env::set_var("K7D_TREE_CGROUP", "off");
+            Self(prev)
+        }
+    }
+
+    impl Drop for TreeCgroupOff {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(v) => std::env::set_var("K7D_TREE_CGROUP", v),
+                None => std::env::remove_var("K7D_TREE_CGROUP"),
+            }
+        }
+    }
+
+    /// A scratch tree root, removed when the test ends — including when it
+    /// fails on an assertion.
+    struct CrashRoot(PathBuf);
+
+    impl CrashRoot {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "k7d-gc-findings-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.subsec_nanos())
+            ));
+            let _ = fs::remove_dir_all(&p);
+            fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+
+    impl Drop for CrashRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// One member's keyframe file, standing in for a generation's bytes.
+    fn write_keyframe(path: &Path, identity: u64) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, format!("generation {identity}")).unwrap();
+    }
+
+    /// A zero-page `delta.pack` minted against `identity`, through the
+    /// repository's own K7DL encoder (the same bytes `write_delta` writes).
+    fn write_pack(path: &Path, identity: u64) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let header = k7dl_set_base_identity(k7dl_header_bytes(0, 4096), identity);
+        fs::write(path, header).unwrap();
+    }
+
+    fn node(
+        id: &str,
+        parent: Option<&str>,
+        children: &[&str],
+        state: NodeState,
+        has_base: bool,
+        base_identity: u64,
+        retained: &[u64],
+    ) -> NodeInfo {
+        NodeInfo {
+            id: id.to_string(),
+            parent: parent.map(ToString::to_string),
+            children: children.iter().map(ToString::to_string).collect(),
+            state,
+            dirty_page_count: 0,
+            has_base_snapshot: has_base,
+            label: id.to_string(),
+            created_at_unix: 1,
+            last_active_at_unix: 1,
+            protected: false,
+            kind: PayloadKind::Cluster,
+            vm_count: 1,
+            parked_disk_dirs: Vec::new(),
+            auto_suspended: false,
+            base_identity,
+            retained_keyframes: retained
+                .iter()
+                .map(|&identity| RetainedKeyframe {
+                    identity,
+                    disk_bytes: 4096,
+                })
+                .collect(),
+            base_disk_bytes: Some(4096),
+        }
+    }
+
+    /// Write the `tree.json` a crashed daemon left: exactly what
+    /// `save_metadata` would have written, with `nodes` as given.
+    fn write_tree(root: &Path, nodes: Vec<NodeInfo>) {
+        let budget = TreeBudget {
+            max_live_vms: 4,
+            max_live_ram_bytes: 1 << 30,
+            max_disk_bytes: 1 << 40,
+            max_chain_depth: 4,
+        };
+        let mut map = serde_json::Map::new();
+        for n in nodes {
+            map.insert(n.id.clone(), serde_json::to_value(&n).unwrap());
+        }
+        let mut doc = serde_json::Map::new();
+        doc.insert("tree_id".to_string(), "crash".into());
+        doc.insert("created_at_unix".to_string(), 1.into());
+        doc.insert("budget".to_string(), serde_json::to_value(budget).unwrap());
+        doc.insert("nodes".to_string(), serde_json::Value::Object(map));
+        fs::create_dir_all(root).unwrap();
+        fs::write(
+            root.join("tree.json"),
+            serde_json::to_vec_pretty(&doc).unwrap(),
+        )
+        .unwrap();
+    }
+
+    /// The daemon died after a reap deleted `gen-2/` and before it saved
+    /// `tree.json`. The next reap must keep generation 1 in `memory.bin`,
+    /// which node-1's pack is a delta against.
+    #[test]
+    fn a_crashed_reap_keeps_the_first_keyframe() {
+        let _cgroup = TreeCgroupOff::new();
+        let scratch = CrashRoot::new("finding2");
+        let root = scratch.0.clone();
+        let nodes = root.join("nodes");
+
+        write_keyframe(&nodes.join("root/members/0/memory.bin"), 1);
+        write_keyframe(&nodes.join("root/gen-3/members/0/memory.bin"), 3);
+        write_pack(&nodes.join("node-1/members/0/delta.pack"), 1);
+
+        write_tree(
+            &root,
+            vec![
+                node(
+                    "root",
+                    None,
+                    &["node-1", "node-2"],
+                    NodeState::Suspended,
+                    true,
+                    3,
+                    &[1, 2],
+                ),
+                node(
+                    "node-1",
+                    Some("root"),
+                    &[],
+                    NodeState::Suspended,
+                    false,
+                    0,
+                    &[],
+                ),
+                node(
+                    "node-2",
+                    Some("root"),
+                    &[],
+                    NodeState::Suspended,
+                    false,
+                    0,
+                    &[],
+                ),
+            ],
+        );
+
+        let mut tree = ClusterSnapshotTree::open(root.clone()).expect("open the crashed tree");
+        let legacy = nodes.join("root/members/0/memory.bin");
+        let gen3 = nodes.join("root/gen-3/members/0/memory.bin");
+        assert!(
+            legacy.is_file() && gen3.is_file() && !nodes.join("root/gen-2").exists(),
+            "the crashed state this finding is about: memory.bin holds generation 1, gen-3/ \
+             holds generation 3, and the reap already removed gen-2/"
+        );
+        // Any prune runs the reap; node-2 is not referenced by anything.
+        tree.prune(&"node-2".to_string())
+            .expect("prune node-2 (runs the reap)");
+
+        assert!(
+            gen3.is_file(),
+            "generation 3 is the root's current keyframe, which the reap never deletes"
+        );
+        assert!(
+            legacy.is_file(),
+            "generation 1 is what node-1's delta.pack is diffed against, so the reap must \
+             keep it: gen-2/ is already gone, and delete_generation_files falls back to \
+             memory.bin without checking that legacy_generation is the identity it deletes"
+        );
+    }
 }

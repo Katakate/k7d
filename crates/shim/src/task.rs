@@ -9,6 +9,7 @@
 //! the guest agent directly over vsock (CIDs are kernel-global).
 
 use std::collections::HashMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,6 +26,8 @@ use containerd_shim::protos::ttrpc::context::Context;
 use containerd_shim::protos::ttrpc::r#async::TtrpcContext;
 use containerd_shim::protos::types::task::Status;
 use containerd_shim::{self as shim, api, TtrpcResult};
+
+use k7d::api::{AgentClient, AgentError, PtyEvent};
 
 use crate::io_bridge::{self, OutputBridge};
 use crate::sandbox::{ContainerState, ImageSlot, ProcessState, RootfsDevice, SandboxState};
@@ -75,6 +78,13 @@ const ANN_CLUSTER_ID: &str = "k7d.katakate.org/cluster-id";
 const ANN_FORK_SOURCE_CLUSTER: &str = "k7d.katakate.org/fork-source-cluster";
 const ANN_FORK_SOURCE_VM: &str = "k7d.katakate.org/fork-source-vm";
 const ANN_FORK_VM_INDEX: &str = "k7d.katakate.org/fork-vm-index";
+/// Imported keyframe (a named snapshot id) a resume pod's VM is forked
+/// from at sandbox Create, instead of a cold boot. k7's resume writes
+/// it next to `k7.katakate.org/fork-of` on the replacement pod, and
+/// calls `replicate_fork` for the same sandbox once the pod is Running.
+/// containerd forwards it only because the k7 runtime's
+/// `pod_annotations` names this exact key.
+const ANN_RESUME: &str = "k7.katakate.org/resume";
 
 // Cluster-tree annotations.
 //
@@ -273,6 +283,9 @@ pub struct ShimAnnotations {
     pub fork_source_cluster: Option<String>,
     /// `k7d.katakate.org/fork-source-vm` — set on fork pods.
     pub fork_source_vm: Option<String>,
+    /// `k7.katakate.org/resume` — the keyframe a resume pod's VM is
+    /// forked from.
+    pub resume: Option<String>,
     /// `k7d.katakate.org/fork-vm-index` — preserves source VM's IP/MAC.
     pub fork_vm_index: Option<u32>,
     /// `k7d.katakate.org/tree-id` — the named cluster
@@ -703,6 +716,7 @@ fn annotations_from_spec(bundle: &str) -> ShimAnnotations {
             .map(str::to_string),
         fork_source_vm: ShimAnnotations::lookup(annotations, ANN_FORK_SOURCE_VM)
             .map(str::to_string),
+        resume: ShimAnnotations::lookup(annotations, ANN_RESUME).map(str::to_string),
         fork_vm_index: ShimAnnotations::lookup(annotations, ANN_FORK_VM_INDEX)
             .and_then(|s| s.parse::<u32>().ok()),
         tree_id: ShimAnnotations::lookup(annotations, ANN_TREE_ID).map(str::to_string),
@@ -815,9 +829,14 @@ fn handler_backend(ann: &ShimAnnotations) -> Result<Option<k7d_proto::Backend>, 
 /// pod annotation into one backend.
 ///
 /// Rules:
-/// - `k7-fc` (handler or `ConfigPath`) ⇒ Firecracker.
-/// - `k7` ⇒ native by default; `k7d.katakate.org/backend=firecracker`
-///   is still the opt-in (annotation does not "lose").
+/// - No handler and no `ConfigPath` ⇒ native. On k3s the CRI does not
+///   stamp the handler, and `RuntimeClass` `k7` has no `ConfigPath`, so
+///   that empty signal is the explicit native choice. A pod with no
+///   runtime class never enters this shim.
+/// - `k7-fc` (handler or `ConfigPath`) ⇒ Firecracker. The runtime class
+///   string is `k7-fc`; the backend field is `firecracker`.
+/// - `k7` ⇒ native. `k7d.katakate.org/backend=firecracker` on it still
+///   opts in.
 /// - An explicit `backend=native` on a Firecracker handler is a loud
 ///   Create error — no silent override of `k7-fc`.
 /// - If the handler is `k7-fc` and neither the annotation nor
@@ -1536,19 +1555,53 @@ fn annotation_fork_tree(
     }
 }
 
-/// Whether the pod carries either single-VM fork-source
-/// annotation. Both-or-neither is validated by
-/// [`sandbox_create_fork_adopt`] — this only routes the Create.
-fn has_fork_source(ann: &ShimAnnotations) -> bool {
-    ann.fork_source_vm.is_some() || ann.fork_source_cluster.is_some()
+/// Where a fork pod's VM comes from.
+#[derive(Debug, PartialEq, Eq)]
+enum ForkSource {
+    /// A live sandbox VM: `fork-source-vm` (its CRI sandbox id) on
+    /// `fork-source-cluster`.
+    Sandbox { sandbox: String, cluster: String },
+    /// A named snapshot in this node's store: `k7.katakate.org/resume`.
+    Snapshot(String),
 }
 
-/// Sandbox Create of a fork pod. Resolves the source
-/// sandbox through the daemon (`LookupSandbox`), validates the
-/// annotated cluster identity against the source VM's actual cluster,
-/// warm-forks it (`ForkVm`), and adopts the returned VM as this
-/// sandbox's — no cold boot, no `pending_vm`. Fail-loud on every
-/// half-specified or mismatched input, naming the annotation keys.
+/// Whether the pod carries a fork-source annotation. The combination
+/// is validated by [`fork_source`]; this only routes the Create.
+fn has_fork_source(ann: &ShimAnnotations) -> bool {
+    ann.fork_source_vm.is_some() || ann.fork_source_cluster.is_some() || ann.resume.is_some()
+}
+
+/// The one fork source the annotations name. A half-specified live
+/// pair, a snapshot next to a live pair, and a snapshot fork in
+/// cluster mode (its VM gets its own bridge) all fail.
+fn fork_source(ann: &ShimAnnotations) -> Result<ForkSource, String> {
+    match (&ann.resume, &ann.fork_source_vm, &ann.fork_source_cluster) {
+        (Some(_), None, None) if ann.cluster_id.is_some() => Err(format!(
+            "{ANN_RESUME} forks onto the pod's own bridge; it cannot be \
+             combined with {ANN_CLUSTER_ID}"
+        )),
+        (Some(snap), None, None) => Ok(ForkSource::Snapshot(snap.clone())),
+        (Some(_), _, _) => Err(format!(
+            "{ANN_RESUME} cannot be combined with {ANN_FORK_SOURCE_VM} / \
+             {ANN_FORK_SOURCE_CLUSTER}: a fork has one source"
+        )),
+        (None, Some(v), Some(c)) => Ok(ForkSource::Sandbox {
+            sandbox: v.clone(),
+            cluster: c.clone(),
+        }),
+        (None, _, _) => Err(format!(
+            "{ANN_FORK_SOURCE_VM} and {ANN_FORK_SOURCE_CLUSTER} must be set together"
+        )),
+    }
+}
+
+/// Sandbox Create of a fork pod. A live source is resolved through
+/// the daemon (`LookupSandbox`) and its annotated cluster checked
+/// against the source VM's actual cluster; a snapshot source goes to
+/// the daemon by id. Either way the daemon forks it (`ForkVm`) and
+/// this sandbox adopts the returned VM — no cold boot, no
+/// `pending_vm`. Fail-loud on every half-specified or mismatched
+/// input, naming the annotation keys.
 fn sandbox_create_fork_adopt(
     state: &mut SandboxState,
     sandbox_id: &str,
@@ -1557,14 +1610,7 @@ fn sandbox_create_fork_adopt(
     pod_uid: Option<String>,
     pod_namespace: Option<String>,
 ) -> Result<(), String> {
-    let (src_sandbox, src_cluster) = match (&ann.fork_source_vm, &ann.fork_source_cluster) {
-        (Some(v), Some(c)) => (v.clone(), c.clone()),
-        _ => {
-            return Err(format!(
-                "{ANN_FORK_SOURCE_VM} and {ANN_FORK_SOURCE_CLUSTER} must be set together"
-            ));
-        }
-    };
+    let source = fork_source(ann)?;
 
     let mut daemon = k7d_proto::control::Client::connect_env().map_err(|e| {
         format!(
@@ -1573,30 +1619,45 @@ fn sandbox_create_fork_adopt(
         )
     })?;
 
-    let (src_vm_id, src_cluster_actual) =
-        match daemon.call(&k7d_proto::control::Request::LookupSandbox {
-            sandbox_id: src_sandbox.clone(),
-        })? {
-            k7d_proto::control::Response::SandboxFound {
-                vm_id, cluster_id, ..
-            } => (vm_id, cluster_id),
-            k7d_proto::control::Response::Error { message } => {
-                return Err(format!("{ANN_FORK_SOURCE_VM}={src_sandbox:?}: {message}"));
+    let (src_vm_id, snapshot_id, fork_of, from) = match source {
+        ForkSource::Snapshot(snap) => (
+            None,
+            Some(snap.clone()),
+            snap.clone(),
+            format!("snapshot {snap}"),
+        ),
+        ForkSource::Sandbox {
+            sandbox: src_sandbox,
+            cluster: src_cluster,
+        } => {
+            let (src_vm_id, src_cluster_actual) =
+                match daemon.call(&k7d_proto::control::Request::LookupSandbox {
+                    sandbox_id: src_sandbox.clone(),
+                })? {
+                    k7d_proto::control::Response::SandboxFound {
+                        vm_id, cluster_id, ..
+                    } => (vm_id, cluster_id),
+                    k7d_proto::control::Response::Error { message } => {
+                        return Err(format!("{ANN_FORK_SOURCE_VM}={src_sandbox:?}: {message}"));
+                    }
+                    other => return Err(format!("unexpected lookup_sandbox response: {other:?}")),
+                };
+            if let Some(ref actual) = src_cluster_actual {
+                if *actual != src_cluster {
+                    return Err(format!(
+                        "{ANN_FORK_SOURCE_CLUSTER}={src_cluster:?} does not match the source \
+                         VM's cluster {actual:?}"
+                    ));
+                }
             }
-            other => return Err(format!("unexpected lookup_sandbox response: {other:?}")),
-        };
-    if let Some(ref actual) = src_cluster_actual {
-        if *actual != src_cluster {
-            return Err(format!(
-                "{ANN_FORK_SOURCE_CLUSTER}={src_cluster:?} does not match the source \
-                 VM's cluster {actual:?}"
-            ));
+            let from = format!("source sandbox {src_sandbox} (vm {src_vm_id})");
+            (Some(src_vm_id), None, src_sandbox, from)
         }
-    }
+    };
 
     let (fork_vm_id, endpoint) = match daemon.call(&k7d_proto::control::Request::ForkVm {
-        vm_id: Some(src_vm_id.clone()),
-        snapshot_id: None,
+        vm_id: src_vm_id,
+        snapshot_id,
         sandbox_id: Some(sandbox_id.to_string()),
         pod_uid,
         pod_namespace,
@@ -1616,20 +1677,20 @@ fn sandbox_create_fork_adopt(
             ..
         } => {
             let endpoint = agent_endpoint.ok_or_else(|| {
-                format!("k7d fork_vm({src_vm_id}) returned no agent_endpoint for {vm_id}")
+                format!("k7d fork_vm of {from} returned no agent_endpoint for {vm_id}")
             })?;
             log::info!(
                 "sandbox {sandbox_id}: adopted warm fork {vm_id} (cid {guest_cid}, \
-                 agent={endpoint:?}) of source sandbox {src_sandbox} (vm {src_vm_id})"
+                 agent={endpoint:?}) of {from}"
             );
             debug_log_cni(&format!(
                 "Create: sandbox={sandbox_id} fork-adopted vm={vm_id} cid={guest_cid} \
-                 agent={endpoint:?} source_sandbox={src_sandbox} source_vm={src_vm_id}"
+                 agent={endpoint:?} from {from}"
             ));
             (vm_id, endpoint)
         }
         k7d_proto::control::Response::Error { message } => {
-            return Err(format!("fork_vm({src_vm_id}): {message}"));
+            return Err(format!("fork_vm of {from}: {message}"));
         }
         other => return Err(format!("unexpected fork_vm response: {other:?}")),
     };
@@ -1641,7 +1702,7 @@ fn sandbox_create_fork_adopt(
     state.agent_endpoint = Some(endpoint);
     state.sandbox_id = Some(sandbox_id.to_string());
     state.state_dir = Some(state_dir);
-    state.fork_of = Some(src_sandbox);
+    state.fork_of = Some(fork_of);
     state.pending_vm = None;
     // The daemon attached the fork's own bridge + TAP (inherited guest
     // identity) into this pod's CNI netns; the guest's eth0 config
@@ -2088,10 +2149,11 @@ impl Task for K7Service {
             }
         }
         log::info!(
-            "container_type={container_type} cluster_id={:?} fork_source={:?} vm_index={:?} \
-             tree_id={:?} tree_source_node_id={:?} for {}",
+            "container_type={container_type} cluster_id={:?} fork_source={:?} \
+             resume={:?} vm_index={:?} tree_id={:?} tree_source_node_id={:?} for {}",
             ann.cluster_id,
             ann.fork_source_cluster,
+            ann.resume,
             ann.fork_vm_index,
             ann.tree_id,
             ann.tree_source_node_id,
@@ -2104,7 +2166,9 @@ impl Task for K7Service {
             if container_type == "sandbox" && has_fork_source(&ann) {
                 // A pod carrying `k7d.katakate.org/
                 // fork-source-{cluster,vm}` boots as a WARM FORK of the
-                // named live sandbox VM instead of cold-booting. The
+                // named live sandbox VM instead of cold-booting, and
+                // one carrying `k7.katakate.org/resume` as a fork of
+                // that keyframe (k7's resume pod). The
                 // daemon does the fork; this sandbox adopts the
                 // returned VM (and later, at workload Create, the
                 // container already running inside it). Fail-loud:
@@ -3015,6 +3079,7 @@ impl Task for K7Service {
         if !args.is_empty() && !terminal {
             let container_name = guest_name;
             let exit_code_clone = Arc::clone(&exit_code);
+            let stdin_path = req.stdin.clone();
             let stdout_path = req.stdout.clone();
             let stderr_path = req.stderr.clone();
             std::thread::spawn(move || {
@@ -3050,6 +3115,7 @@ impl Task for K7Service {
                     &container_name,
                     &args,
                     &exit_code_clone,
+                    &stdin_path,
                     &stdout_path,
                     &stderr_path,
                 );
@@ -3508,6 +3574,7 @@ fn run_exec_bridge(
     container_name: &str,
     args: &[String],
     exit_code: &Arc<Mutex<Option<i32>>>,
+    stdin_path: &str,
     stdout_path: &str,
     stderr_path: &str,
 ) {
@@ -3521,37 +3588,54 @@ fn run_exec_bridge(
     // gRPC deadline and the pod stayed Ready through a whole pause.
     let mut stdout = open_exec_fifo(stdout_path);
     let mut stderr = open_exec_fifo(stderr_path);
-    let (code, out, err) =
-        match k7d::api::AgentClient::connect_endpoint(endpoint, Duration::from_secs(10)) {
-            Err(e) => {
-                log::error!("exec bridge: agent connect failed: {e}");
-                (
-                    -1,
-                    String::new(),
-                    format!("exec bridge: agent connect failed: {e}\n"),
-                )
+    // A failed write means that the reader is gone. The command goes on.
+    let send = |fifo: &mut Option<std::fs::File>, bytes: &[u8]| {
+        if fifo.as_mut().is_some_and(|f| f.write_all(bytes).is_err()) {
+            *fifo = None;
+        }
+    };
+    let code = match AgentClient::connect_pipe_exec(
+        endpoint,
+        Duration::from_secs(10),
+        container_name,
+        args,
+    ) {
+        Err(e) => {
+            log::error!("exec bridge: {e}");
+            send(&mut stderr, format!("exec bridge: {e}\n").as_bytes());
+            -1
+        }
+        Ok(mut session) => {
+            if stdin_path.is_empty() {
+                let _ = session.send_eof();
+            } else {
+                crate::exec::spawn_stdin_pump(
+                    session.writer(),
+                    stdin_path.to_string(),
+                    container_name.to_string(),
+                );
             }
-            Ok(mut agent) => {
-                let args_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-                match agent.container_exec(container_name, &args_refs) {
-                    Ok(r) => (r.exit_code, r.stdout, r.stderr),
+            loop {
+                match session.read_event() {
+                    Ok(PtyEvent::Stdout(bytes)) => send(&mut stdout, &bytes),
+                    Ok(PtyEvent::Stderr(bytes)) => send(&mut stderr, &bytes),
+                    Ok(PtyEvent::Exit(code)) => break code,
+                    // `Kill` sets the code. The guest can be paused then,
+                    // and the caller still waits for both FIFOs to close.
+                    Err(AgentError::Timeout) => {
+                        if let Some(code) = *exit_code.lock().unwrap() {
+                            break code;
+                        }
+                    }
                     Err(e) => {
-                        log::error!("exec bridge: container_exec failed: {e}");
-                        (
-                            -1,
-                            String::new(),
-                            format!("exec bridge: container_exec failed: {e}\n"),
-                        )
+                        log::error!("exec bridge: {e}");
+                        send(&mut stderr, format!("exec bridge: {e}\n").as_bytes());
+                        break -1;
                     }
                 }
             }
-        };
-    if let Some(f) = stdout.as_mut() {
-        let _ = std::io::Write::write_all(f, out.as_bytes());
-    }
-    if let Some(f) = stderr.as_mut() {
-        let _ = std::io::Write::write_all(f, err.as_bytes());
-    }
+        }
+    };
     drop((stdout, stderr));
     let mut ec = exit_code.lock().unwrap();
     *ec = Some(code);
@@ -4099,8 +4183,6 @@ fn assert_runc_links_libseccomp(runc: &Path) -> Result<(), String> {
         .read_to_end(&mut raw)
         .map_err(err)?;
     let stdout = String::from_utf8_lossy(&raw);
-    // The shim's Tokio SIGCHLD reaper can collect the status first
-    // (ECHILD); the libseccomp check below still needs a full stdout.
     match child.wait() {
         Ok(status) if !status.success() => {
             return Err(format!(
@@ -4108,8 +4190,8 @@ fn assert_runc_links_libseccomp(runc: &Path) -> Result<(), String> {
                 runc.display()
             ));
         }
-        Err(e) if e.raw_os_error() != Some(libc::ECHILD) => return Err(err(e)),
-        _ => {}
+        Err(e) => return Err(err(e)),
+        Ok(_) => {}
     }
     if !runc_version_has_libseccomp(&stdout) {
         return Err(format!(
@@ -4190,14 +4272,29 @@ fn prepare_docker_payload_image(cache_dir: &Path) -> Result<PathBuf, String> {
             payload.display()
         ));
     }
-    if !payload.join("etc/ssl/certs/ca-certificates.crt").exists() {
-        return Err(format!(
-            "docker payload at {} is missing etc/ssl/certs/ca-certificates.crt",
-            payload.display()
-        ));
+    let net = k7d::config::GuestNetConfig::load()?;
+    let staged = match &net.ca {
+        None => {
+            if !payload.join("etc/ssl/certs/ca-certificates.crt").is_file() {
+                return Err(format!(
+                    "docker payload at {} is missing etc/ssl/certs/ca-certificates.crt",
+                    payload.display()
+                ));
+            }
+            None
+        }
+        Some(ca) => {
+            k7d::config::require_ca_file(ca)?;
+            Some(stage_payload_with_ca(&payload, ca)?)
+        }
+    };
+    let root = staged.as_deref().unwrap_or(payload.as_path());
+    let cached = k7d::erofs::cached_erofs_image(cache_dir, root, None)
+        .map_err(|e| format!("docker payload erofs image: {e}"));
+    if let Some(dir) = &staged {
+        let _ = std::fs::remove_dir_all(dir);
     }
-    let cached = k7d::erofs::cached_erofs_image(cache_dir, &payload, None)
-        .map_err(|e| format!("docker payload erofs image: {e}"))?;
+    let cached = cached?;
     let key = cached
         .file_stem()
         .map_or_else(|| "payload".into(), |s| s.to_string_lossy().into_owned());
@@ -4992,6 +5089,17 @@ fn collect_etc_files(state: &mut SandboxState, spec: &serde_json::Value) -> Vec<
 /// pod without its `/etc/resolv.conf` has broken DNS in ways that
 /// are painful to diagnose later.
 fn push_etc_files(state: &mut SandboxState, to_push: &[(String, String)]) -> Result<(), String> {
+    let net = k7d::config::GuestNetConfig::load()?;
+    if state.docker {
+        if let Some(url) = &net.mirror {
+            let body = docker_registry_mirror_config(url);
+            state
+                .agent_mut()?
+                .write_file("/etc/docker/daemon.json", body.as_bytes())
+                .map_err(|e| format!("push docker registry mirror: {e}"))?;
+            debug_log_cni(&format!("Create: docker registry mirror {url}"));
+        }
+    }
     for (host, guest) in to_push {
         if state.etc_pushed.get(host) == Some(guest) {
             continue;
@@ -5015,7 +5123,7 @@ fn push_etc_files(state: &mut SandboxState, to_push: &[(String, String)]) -> Res
             };
             if let Some(path) = guest_etc {
                 let payload = if path == "/etc/resolv.conf" {
-                    guest_dockerd_resolv(&data)
+                    guest_dockerd_resolv(&data, &net.dns)
                 } else {
                     data.clone()
                 };
@@ -5046,8 +5154,9 @@ fn push_etc_files(state: &mut SandboxState, to_push: &[(String, String)]) -> Res
 /// Dockerd lives in the guest root netns. CRI resolv.conf points at
 /// `ClusterIP` (10.43.0.10 on k3s); after dockerd installs nft/iptables
 /// that address is `network is unreachable` from guest root. Keep
-/// search/options and use public resolvers the TAP NAT can reach.
-fn guest_dockerd_resolv(cri: &[u8]) -> Vec<u8> {
+/// search/options and use `dns` (the published resolvers; unset is
+/// [`k7d::config::DEFAULT_GUEST_DNS`]).
+fn guest_dockerd_resolv(cri: &[u8], dns: &[String]) -> Vec<u8> {
     let mut out = String::new();
     for line in String::from_utf8_lossy(cri).lines() {
         if line.trim_start().starts_with("nameserver ") {
@@ -5056,8 +5165,80 @@ fn guest_dockerd_resolv(cri: &[u8]) -> Vec<u8> {
         out.push_str(line);
         out.push('\n');
     }
-    out.push_str("nameserver 1.1.1.1\nnameserver 8.8.8.8\n");
+    for ns in dns {
+        out.push_str("nameserver ");
+        out.push_str(ns);
+        out.push('\n');
+    }
     out.into_bytes()
+}
+
+/// dockerd's config file. One mirror, no other keys, so an unset
+/// mirror leaves the file absent and pulls stay direct.
+fn docker_registry_mirror_config(url: &str) -> String {
+    format!("{{\"registry-mirrors\":[\"{url}\"]}}\n")
+}
+
+/// Copy of `payload` whose `etc/ssl/certs/ca-certificates.crt` is `ca`.
+/// The payload tree itself is not modified. The returned directory is
+/// the caller's to delete.
+fn stage_payload_with_ca(payload: &Path, ca: &Path) -> Result<PathBuf, String> {
+    let staging = std::env::temp_dir().join(format!(
+        "k7d-docker-ca-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    let result = (|| {
+        mirror_tree(payload, &staging)?;
+        let dest = staging.join("etc/ssl/certs/ca-certificates.crt");
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+        }
+        // A hardlink of the payload CA would overwrite that file if we
+        // copied onto it. Remove first so the operator bundle is a new inode.
+        if dest.symlink_metadata().is_ok() {
+            std::fs::remove_file(&dest).map_err(|e| format!("remove {}: {e}", dest.display()))?;
+        }
+        std::fs::copy(ca, &dest).map_err(|e| {
+            format!(
+                "install K7D_GUEST_CA {} -> {}: {e}",
+                ca.display(),
+                dest.display()
+            )
+        })?;
+        Ok(staging.clone())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+    result
+}
+
+fn mirror_tree(src: &Path, dst: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dst).map_err(|e| format!("mkdir {}: {e}", dst.display()))?;
+    for ent in std::fs::read_dir(src).map_err(|e| format!("read {}: {e}", src.display()))? {
+        let ent = ent.map_err(|e| format!("read {}: {e}", src.display()))?;
+        let from = ent.path();
+        let to = dst.join(ent.file_name());
+        let ft = ent
+            .file_type()
+            .map_err(|e| format!("type {}: {e}", from.display()))?;
+        if ft.is_dir() {
+            mirror_tree(&from, &to)?;
+        } else if ft.is_symlink() {
+            let target = std::fs::read_link(&from)
+                .map_err(|e| format!("readlink {}: {e}", from.display()))?;
+            std::os::unix::fs::symlink(&target, &to)
+                .map_err(|e| format!("symlink {}: {e}", to.display()))?;
+        } else if std::fs::hard_link(&from, &to).is_err() {
+            std::fs::copy(&from, &to)
+                .map_err(|e| format!("copy {} -> {}: {e}", from.display(), to.display()))?;
+        }
+    }
+    Ok(())
 }
 
 /// k7d-provisioned RWO disk volumes (static
@@ -5425,6 +5606,36 @@ fn boot_pending_vm(state: &mut SandboxState) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// Clears `K7D_GUEST_*` for one test and puts the previous values back.
+    struct GuestEnv {
+        prev: Vec<(&'static str, Option<String>)>,
+    }
+
+    impl GuestEnv {
+        fn unset() -> Self {
+            let keys = ["K7D_GUEST_DNS", "K7D_GUEST_MIRROR", "K7D_GUEST_CA"];
+            let prev = keys
+                .iter()
+                .map(|key| (*key, std::env::var(key).ok()))
+                .collect();
+            for key in keys {
+                std::env::remove_var(key);
+            }
+            Self { prev }
+        }
+    }
+
+    impl Drop for GuestEnv {
+        fn drop(&mut self) {
+            for (key, value) in &self.prev {
+                match value {
+                    Some(val) => std::env::set_var(key, val),
+                    None => std::env::remove_var(key),
+                }
+            }
+        }
+    }
+
     #[test]
     fn frozen_exec_passes_liveness_and_fails_readiness() {
         let live = vec![vec!["/bin/true".to_string()]];
@@ -5481,6 +5692,58 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("config.json"), spec.to_string()).unwrap();
         dir
+    }
+
+    #[test]
+    fn resume_annotation_routes_sandbox_create_to_a_snapshot_fork() {
+        let bundle = bundle_with_spec(
+            "fork-snap",
+            &serde_json::json!({ "annotations": {
+                "io.kubernetes.cri.container-type": "sandbox",
+                "k7.katakate.org/resume": "snap-caadba35255eadea",
+            }}),
+        );
+        let ann = annotations_from_spec(bundle.to_str().unwrap());
+        let _ = std::fs::remove_dir_all(&bundle);
+        assert!(has_fork_source(&ann), "a resume pod must not cold-boot");
+        assert_eq!(
+            fork_source(&ann).unwrap(),
+            ForkSource::Snapshot("snap-caadba35255eadea".into())
+        );
+
+        let live = ShimAnnotations {
+            fork_source_vm: Some("sb-src".into()),
+            fork_source_cluster: Some("c1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            fork_source(&live).unwrap(),
+            ForkSource::Sandbox {
+                sandbox: "sb-src".into(),
+                cluster: "c1".into()
+            }
+        );
+        let two = ShimAnnotations {
+            resume: Some("snap-aa".into()),
+            ..live.clone()
+        };
+        let e = fork_source(&two).unwrap_err();
+        assert!(
+            e.contains(ANN_RESUME) && e.contains(ANN_FORK_SOURCE_VM),
+            "{e}"
+        );
+        let cluster = ShimAnnotations {
+            resume: Some("snap-aa".into()),
+            cluster_id: Some("c1".into()),
+            ..Default::default()
+        };
+        let e = fork_source(&cluster).unwrap_err();
+        assert!(e.contains(ANN_CLUSTER_ID), "{e}");
+        let half = ShimAnnotations {
+            fork_source_vm: Some("sb-src".into()),
+            ..Default::default()
+        };
+        assert!(fork_source(&half).is_err());
     }
 
     #[test]
@@ -5720,7 +5983,19 @@ mod tests {
     }
 
     #[test]
-    fn k7_handler_defaults_native() {
+    fn no_handler_and_no_config_path_is_native() {
+        // RuntimeClass k7 on k3s: the CRI does not stamp the handler
+        // and that runtime has no ConfigPath. The empty signal stays
+        // native. Firecracker is ConfigPath or handler k7-fc, or a
+        // create_vm that omits backend.
+        assert_eq!(
+            resolve_backend(&backend_ann(None, None), None).unwrap(),
+            k7d_proto::Backend::Native
+        );
+    }
+
+    #[test]
+    fn k7_handler_is_explicit_native() {
         assert_eq!(
             resolve_backend(&backend_ann(Some("k7"), None), None).unwrap(),
             k7d_proto::Backend::Native
@@ -6561,8 +6836,11 @@ mod tests {
 
     #[test]
     fn guest_dockerd_resolv_drops_cluster_dns() {
+        let _guard = GuestEnv::unset();
+        let dns = k7d::config::GuestNetConfig::from_env().unwrap().dns;
         let out = guest_dockerd_resolv(
             b"search default.svc.cluster.local svc.cluster.local\nnameserver 10.43.0.10\noptions ndots:5\n",
+            &dns,
         );
         let text = String::from_utf8(out).unwrap();
         assert!(text.contains("search default.svc.cluster.local"));
@@ -6570,6 +6848,27 @@ mod tests {
         assert!(text.contains("nameserver 1.1.1.1"));
         assert!(text.contains("nameserver 8.8.8.8"));
         assert!(!text.contains("10.43.0.10"));
+    }
+
+    #[test]
+    fn guest_dockerd_resolv_replaces_nameservers() {
+        let out = guest_dockerd_resolv(
+            b"nameserver 10.43.0.10\noptions ndots:5\n",
+            &["9.9.9.9".to_string()],
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("nameserver 9.9.9.9"));
+        assert!(text.contains("options ndots:5"));
+        assert!(!text.contains("1.1.1.1"));
+        assert!(!text.contains("8.8.8.8"));
+        assert!(!text.contains("10.43.0.10"));
+    }
+
+    #[test]
+    fn docker_registry_mirror_config_is_json() {
+        let body = docker_registry_mirror_config("https://mirror.example/v2/");
+        let v: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(v["registry-mirrors"][0], "https://mirror.example/v2/");
     }
 
     #[test]

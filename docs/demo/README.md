@@ -107,8 +107,7 @@ invent topology. [mp4](../assets/k7d-tree-depth3.mp4)
 
 The miner above comes back once, from one host respawner. Real
 cryptojacking is layered and self-healing. In the XMRig campaign that
-Innora traced on bare-metal (the same cloud these nodes run on), the
-persistence was a [three-layer architecture](https://innora.ai/blog/cloud-cryptojacking-xmrig-hetzner-rescue-mode-analysis)
+Innora traced, the persistence was three layers
 — the miner, a restore script, and a crontab entry — and *"removing
 only the binary or killing the process ... will result in automatic
 reinstallation within 30 minutes."* Kinsing does the same with a cron

@@ -387,6 +387,7 @@ fn test_fc_boot_ping_and_exec_match_a_native_vm() {
         &Request::CreateVm {
             config: VmConfig {
                 memory_mb: 512,
+                backend: Backend::Native,
                 ..VmConfig::default()
             },
         },

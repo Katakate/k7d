@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Launch OpenAI Codex CLI (Apache-2.0) as the incident agent.
+"""Launch the OpenAI Codex CLI (Apache-2.0) as the incident client.
 
-A drop-in for the `cursor-agent` CLI shape that `scenario_incident.py
---policy cursor-agent` launches (`agent --mcp-config CFG --print
-PROMPT`). Translates the cursor-style MCP config into an ephemeral
-`CODEX_HOME/config.toml` that points Codex at the untouched
-`server.py` MCP server and at OpenRouter (OpenAI-compatible), then
-runs `codex exec`. No harness, gym, or tool-surface changes.
+A drop-in for the non-scripted policy that `scenario_incident.py`
+launches (`agent --mcp-config CFG --print PROMPT`). Translates that
+MCP config into an ephemeral `CODEX_HOME/config.toml` that points
+Codex at the untouched `server.py` MCP server and at OpenRouter
+(OpenAI-compatible), then runs `codex exec`. No harness, gym, or
+tool-surface changes.
 
-Model: `OPENROUTER_MODEL` (default x-ai/grok-4.6). Reasoning effort:
+Model: `OPENROUTER_MODEL` (required). Reasoning effort:
 `OPENROUTER_REASONING_EFFORT` (default high). Key: `OPENROUTER_API_KEY`
 env or a 0600 key file (same locations as `examples/k7view/llm.py`).
 Install: drop the release binary from github.com/openai/codex on PATH
@@ -28,7 +28,7 @@ import tempfile
 import urllib.request
 from pathlib import Path
 
-DEFAULT_MODEL = os.environ.get("OPENROUTER_MODEL", "x-ai/grok-4.6")
+DEFAULT_MODEL = os.environ.get("OPENROUTER_MODEL", "")
 # Reasoning effort passed to Codex (`model_reasoning_effort`). Default
 # high; override per run with OPENROUTER_REASONING_EFFORT (e.g. medium).
 DEFAULT_REASONING = os.environ.get("OPENROUTER_REASONING_EFFORT", "high")
@@ -132,6 +132,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--model", default=DEFAULT_MODEL)
     ap.add_argument("prompt")
     ns = ap.parse_args(argv)
+    if not ns.model:
+        raise SystemExit("OPENROUTER_MODEL is not set")
 
     codex = shutil.which("codex")
     if not codex:

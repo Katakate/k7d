@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install Aeneas + Charon + Lean (elan) on the bare-metal node so
+# Install Aeneas + Charon + Lean (elan) on the build host so
 # `make remote-verif` can regenerate `verif/Verif/TreeModel.lean` and
 # `lake build` it. See §"Step 2".
 #

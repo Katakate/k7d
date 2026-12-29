@@ -6,7 +6,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::devices::{create_serial_device_with_trigger, PipeSerialDevice, SerialTrigger};
+use crate::devices::{PipeSerialDevice, SerialDevice, SerialTrigger};
 use crate::network::{ClusterNetwork, TapDevice, TapNetBackend};
 use crate::snapshot::{CpuState, KvmClockState, SnapshotError, VmState};
 use crate::virtio_mmio::{
@@ -424,6 +424,13 @@ fn restore_vm_inner(
     let device_states: Vec<crate::virtio_mmio::MmioDeviceState> =
         serde_json::from_str(&devices_json)?;
 
+    // This mapping belongs to the VM being restored. Its host-side vsock
+    // is new, so the guest must drop the connections it still believes
+    // are open. Write the event before activate_with_bases samples used
+    // indices. The source that was snapshotted, if it kept running, does
+    // not see this write.
+    crate::snapshot::inject_vsock_transport_reset_into(mem_span, &device_states, mem_host_addr);
+
     // Recreate vsock device (device type 19) with new CID and pre-activate it.
     // The guest kernel already completed feature negotiation and queue setup
     // during the original boot. We restore the vhost backend with the saved
@@ -459,9 +466,9 @@ fn restore_vm_inner(
             .map_err(rebuild)?;
 
             // Signal the event queue IRQ so the guest driver processes the
-            // TRANSPORT_RESET event that was injected during snapshot.
-            // This makes the driver tear down stale connections and allow
-            // new ones via the accept loop. (Mirrors Firecracker's kick.)
+            // TRANSPORT_RESET just written into this mapping. The driver
+            // tears down stale connections and the accept loop takes new
+            // ones. (Mirrors Firecracker's kick.)
             dev.lock().unwrap().trigger_vring_irq();
 
             has_vsock = true;
@@ -530,16 +537,17 @@ fn restore_vm_inner(
         }
     }
 
-    // Create serial devices (same as fresh boot). COM1 gets real THRE
-    // interrupts (IRQ 4) — without them guest userspace console writes
-    // block once the 8250 xmit buffer fills (`SerialDevice::with_trigger`).
+    // Create serial devices. COM1 gets real THRE interrupts (IRQ 4), and
+    // one now for a console write the snapshot cut (`SerialDevice::restored`).
     let com1_irq_evt =
         crate::fdutil::eventfd_cloexec(libc::EFD_NONBLOCK).map_err(RestoreError::Io)?;
     vm_fd
         .register_irqfd(&com1_irq_evt, crate::devices::SERIAL_IRQ)
         .map_err(|e| RestoreError::Kvm(format!("register irqfd for COM1: {e}")))?;
-    let serial =
-        create_serial_device_with_trigger(SerialTrigger::with_eventfd(Arc::new(com1_irq_evt)));
+    let serial = Arc::new(Mutex::new(
+        SerialDevice::restored(SerialTrigger::with_eventfd(Arc::new(com1_irq_evt)))
+            .map_err(RestoreError::Io)?,
+    ));
 
     let com2_irq_evt =
         crate::fdutil::eventfd_cloexec(libc::EFD_NONBLOCK).map_err(RestoreError::Io)?;
@@ -1077,23 +1085,23 @@ fn restore_cpu_state(
             reserved: 0,
             data: msr.data,
         }];
-        let msrs =
+        let mut msrs =
             kvm_bindings::Msrs::from_entries(&entries).expect("single MSR entry should succeed");
-        match vcpu_fd.set_msrs(&msrs) {
-            Ok(1) => {}
-            Ok(n) => {
-                return Err(RestoreError::Kvm(format!(
-                    "KVM_SET_MSRS {:#x} = {:#x}: wrote {n} of 1",
-                    msr.index, msr.data
-                )))
-            }
-            Err(e) => {
-                return Err(RestoreError::Kvm(format!(
-                    "KVM_SET_MSRS {:#x} = {:#x}: {e}",
-                    msr.index, msr.data
-                )))
-            }
+        let refused = match vcpu_fd.set_msrs(&msrs) {
+            Ok(1) => continue,
+            Ok(n) => format!("wrote {n} of 1"),
+            Err(e) => e.to_string(),
+        };
+        // Some kernels report an MSR the CPU does not have as 0 and refuse
+        // to write that 0 back (IA32_XSS on Zen 2 under OpenShift's 6.12).
+        // The vCPU is the source's if it already reads the saved value.
+        if matches!(vcpu_fd.get_msrs(&mut msrs), Ok(1)) && msrs.as_slice()[0].data == msr.data {
+            continue;
         }
+        return Err(RestoreError::Kvm(format!(
+            "KVM_SET_MSRS {:#x} = {:#x}: {refused}",
+            msr.index, msr.data
+        )));
     }
 
     // 5a. Shadow stack pointer — a register, not an MSR, so it has its
@@ -2421,9 +2429,9 @@ fn build_vm_from_state_and_mem_inner(
             clock,
         )?;
 
-        // Inject TRANSPORT_RESET into the FORK's memory only. The source is
-        // undisturbed (unlike the cold fork path, which injects into the source
-        // before dumping memory). This is the key correctness fix of.
+        // Inject TRANSPORT_RESET into the fork's memory only. The source
+        // is undisturbed: a cold snapshot no longer writes the event into
+        // the source either. The restored VM does, in `restore_vm_inner`.
         //
         // This MUST happen before vsock backend activation: the injection advances
         // the used ring's idx field, and activate_with_bases reads that idx to
@@ -2698,16 +2706,17 @@ fn build_vm_from_state_and_mem_inner(
             log::warn!("{log_tag}: TAP supplied but snapshot had no virtio-net device");
         }
 
-        // COM1 console with real THRE interrupts (IRQ 4) — same wiring
-        // as cold boot; without it guest userspace console writes block
-        // once the 8250 xmit buffer fills (see `SerialDevice::with_trigger`).
+        // COM1 console with real THRE interrupts (IRQ 4), and one now for
+        // a console write the snapshot cut (`SerialDevice::restored`).
         let com1_irq_evt =
             crate::fdutil::eventfd_cloexec(libc::EFD_NONBLOCK).map_err(RestoreError::Io)?;
         vm_fd
             .register_irqfd(&com1_irq_evt, crate::devices::SERIAL_IRQ)
             .map_err(|e| RestoreError::Kvm(format!("register irqfd for COM1: {e}")))?;
-        let serial =
-            create_serial_device_with_trigger(SerialTrigger::with_eventfd(Arc::new(com1_irq_evt)));
+        let serial = Arc::new(Mutex::new(
+            SerialDevice::restored(SerialTrigger::with_eventfd(Arc::new(com1_irq_evt)))
+                .map_err(RestoreError::Io)?,
+        ));
 
         let com2_irq_evt =
             crate::fdutil::eventfd_cloexec(libc::EFD_NONBLOCK).map_err(RestoreError::Io)?;

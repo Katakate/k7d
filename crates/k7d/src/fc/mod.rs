@@ -15,10 +15,12 @@
 //! points and forks ([`snapshot`]).
 
 pub mod api;
+pub mod gc;
 pub mod kernel;
 pub mod snapshot;
 pub mod spawn;
 pub mod stage;
+pub mod versions;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -315,6 +317,11 @@ pub struct SuspendMeta {
     /// missing stamp and a stamp that is not the running binary.
     #[serde(default)]
     pub firecracker_version: Option<String>,
+    /// Token the guest agent was checking when this snapshot was
+    /// taken. Absent when the agent was still open (no cmdline token
+    /// and no `post_fork` yet). Restore writes it for the new UDS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_token: Option<String>,
 }
 
 fn undilated() -> u32 {
@@ -515,6 +522,25 @@ impl Jail {
         self.root().join(stage::DISK_SUBDIR).join(name)
     }
 
+    fn img_path(&self, name: &str) -> PathBuf {
+        self.root().join(stage::IMG_SUBDIR).join(name)
+    }
+
+    /// [`Self::img_path`] without symlinks or descriptors, as
+    /// `vm.register_disk` needs it.
+    fn real_img_path(&self, name: &str) -> Result<PathBuf, FcError> {
+        let dir = self.vm_dir();
+        let real = match self {
+            Self::Local { .. } => std::fs::canonicalize(&dir),
+            Self::Brokered { .. } => std::fs::read_link(&dir),
+        }
+        .map_err(|e| FcError::Stage {
+            path: dir,
+            message: format!("resolve jail directory: {e}"),
+        })?;
+        Ok(real.join("root").join(stage::IMG_SUBDIR).join(name))
+    }
+
     /// Stage a read-only image and return the path Firecracker sees it
     /// at. Brokered jails have already had theirs staged by `fc.spawn`.
     fn declare(&self, drive: &FcDrive) -> Result<String, FcError> {
@@ -676,6 +702,13 @@ impl Jail {
     }
 }
 
+/// Whether a read-only drive goes away with a pod: an image slot, or the
+/// link to one in the jail a fork was made from.
+fn is_pod_image(path: &Path) -> bool {
+    crate::sandbox_snapshot::is_image_slot(path)
+        || path.parent().is_some_and(|p| p.ends_with("root/img"))
+}
+
 /// `vm.register_disk` for a path the jail has to link by name.
 fn broker_index(vm_id: &str, path: &Path, writable: bool) -> Result<u16, FcError> {
     crate::broker::client::fc_register_disk(vm_id, path, writable).map_err(|e| FcError::Stage {
@@ -757,6 +790,10 @@ pub struct FcVm {
     point: Option<Point>,
     /// Points taken so far; names the next one.
     points_taken: u32,
+    /// The last point failed or was cut short. Firecracker may have cleared
+    /// its dirty log for it, so a Diff would miss pages: the next point
+    /// must be Full.
+    needs_full: bool,
     /// The last point request found an empty diff and kept the older
     /// point, whose kvmclock is from before this VM paused.
     point_reused: bool,
@@ -779,6 +816,12 @@ pub struct FcVm {
     /// Time dilation factor now, as last set through
     /// [`Self::set_dilation`] (or read back by [`Self::readopt`]).
     dilation: u32,
+    /// Release of the Firecracker process (`v1.18.0`). Stamped on
+    /// every snapshot this VM writes. A live fork is restored with it.
+    firecracker_version: String,
+    /// Token the guest agent is checking now. `None` while the agent
+    /// is open. A fork copies it because the child's RAM still has it.
+    agent_token: Option<String>,
 }
 
 impl FcVm {
@@ -795,7 +838,8 @@ impl FcVm {
         config: &FcConfig,
         tap: Option<crate::network::TapDevice>,
     ) -> Result<Self, FcError> {
-        let mut vm = Self::spawn_unconfigured(config, tap, None)?;
+        let bins = versions::resolve_default()?;
+        let mut vm = Self::spawn_unconfigured(config, tap, None, &bins)?;
         // From here on every failure must go through `vm`'s Drop, so
         // configuration errors tear the process and chroot down instead
         // of leaking a jailed Firecracker with no owner.
@@ -816,13 +860,14 @@ impl FcVm {
         config: &FcConfig,
         tap: Option<crate::network::TapDevice>,
         restore: Option<&Restore<'_>>,
+        bins: &versions::FirecrackerPair,
     ) -> Result<Self, FcError> {
         if crate::broker::client::is_split() {
-            return Self::spawn_brokered(config, tap, restore);
+            return Self::spawn_brokered(config, tap, restore, bins);
         }
-        let fc_binary = firecracker_binary()?;
-        let jailer_binary = jailer_binary()?;
-        let exec_name = spawn::exec_file_name(&fc_binary)?;
+        let fc_binary = &bins.firecracker;
+        let jailer_binary = &bins.jailer;
+        let exec_name = spawn::exec_file_name(fc_binary)?;
         let base = stage::chroot_base();
         std::fs::create_dir_all(&base).map_err(|e| FcError::Stage {
             path: base.clone(),
@@ -851,8 +896,8 @@ impl FcVm {
         let spawned = spawn::spawn(
             &spawn::JailerArgs {
                 vm_id: &config.vm_id,
-                exec_file: &fc_binary,
-                jailer: &jailer_binary,
+                exec_file: fc_binary,
+                jailer: jailer_binary,
                 chroot_base: &base,
                 uid: uid.uid(),
                 memory_mb: config.memory_mb,
@@ -883,7 +928,7 @@ impl FcVm {
             uid,
             pidfd,
         };
-        let mut vm = Self::from_jail(config, jail, spawned.pid, tap);
+        let mut vm = Self::from_jail(config, jail, spawned.pid, tap, &bins.version);
         if let Some(restore) = restore {
             vm.stage_from_point(restore.point)?;
         }
@@ -895,6 +940,7 @@ impl FcVm {
         jail: Jail,
         pid: u32,
         tap: Option<crate::network::TapDevice>,
+        firecracker_version: &str,
     ) -> Self {
         Self {
             vm_id: config.vm_id.clone(),
@@ -906,13 +952,37 @@ impl FcVm {
             fills: 0,
             point: None,
             points_taken: 0,
+            needs_full: false,
             point_reused: false,
             loaded_from: None,
             jail,
             disks: Vec::new(),
             tap,
             dilation: 1,
+            firecracker_version: firecracker_version.to_string(),
+            agent_token: None,
         }
+    }
+
+    /// Remember `token` and publish it for this VM's vsock UDS.
+    ///
+    /// The next [`AgentClient::connect_fc_uds`] on the published path
+    /// presents it. A `/proc` magic link is not published: the daemon
+    /// dials that from the in-memory copy.
+    pub(crate) fn note_agent_token(&mut self, token: &str) -> Result<(), FcError> {
+        crate::api::write_fc_agent_token_file(&self.agent_uds(), token).map_err(|e| {
+            FcError::Config {
+                message: format!("write agent token for {}: {e}", self.vm_id),
+            }
+        })?;
+        self.agent_token = Some(token.to_string());
+        Ok(())
+    }
+
+    /// Token the guest agent is checking, if it requires one.
+    #[must_use]
+    pub fn agent_token(&self) -> Option<&str> {
+        self.agent_token.as_deref()
     }
 
     /// The same jail, staged by the node broker (privilege separation).
@@ -925,6 +995,7 @@ impl FcVm {
         config: &FcConfig,
         tap: Option<crate::network::TapDevice>,
         restore: Option<&Restore<'_>>,
+        bins: &versions::FirecrackerPair,
     ) -> Result<Self, FcError> {
         use crate::broker::{client, FcRestore, ImageRef, Verb};
 
@@ -1017,6 +1088,7 @@ impl FcVm {
             images,
             restore_from,
             pci: config.pci,
+            firecracker_version: Some(bins.version.clone()),
         })
         .map_err(brokered)?;
 
@@ -1027,7 +1099,7 @@ impl FcVm {
             dir: spawned.dir,
             vm_dir: spawned.vm_dir,
         };
-        let mut vm = Self::from_jail(config, jail, spawned.pid, tap);
+        let mut vm = Self::from_jail(config, jail, spawned.pid, tap, &bins.version);
         if restore.is_some() {
             // What `stage_from_point` records on the local path: the
             // node broker reflinked `load.mem` into the VM broker's own
@@ -1149,7 +1221,8 @@ impl FcVm {
             share_load_mem: false,
             pci: record.pci,
         };
-        let mut vm = Self::from_jail(&config, jail, record.pid, tap);
+        let version = Self::adopted_version(record.firecracker_version.as_ref(), record.pid)?;
+        let mut vm = Self::from_jail(&config, jail, record.pid, tap, &version);
         vm.paused = paused;
         vm.fills = fills;
         vm.dilation = vm.read_dilation()?;
@@ -1171,6 +1244,15 @@ impl FcVm {
             vm.points_taken
         );
         Ok(vm)
+    }
+
+    /// The version this jail was spawned with. A record written before
+    /// the field existed falls back to hashing the live process.
+    fn adopted_version(stored: Option<&String>, pid: u32) -> Result<String, FcError> {
+        match stored {
+            Some(v) if !v.is_empty() => Ok(v.clone()),
+            _ => versions::version_of_pid(pid),
+        }
     }
 
     /// What the previous VM broker left in this VM's own `snap/`: the
@@ -1297,68 +1379,70 @@ impl FcVm {
         }
     }
 
-    /// Seed the point counter, and the point itself when it is whole,
-    /// from what the previous VM broker left in `snap/`.
+    /// Seed the point counter and the newest whole point from what the
+    /// previous VM broker left in `snap/`, and remove the rest.
     fn recover_point(&mut self, own: &Path) -> Result<(), FcError> {
-        let entries = match std::fs::read_dir(own) {
-            Ok(entries) => entries,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-            Err(e) => {
-                return Err(FcError::Stage {
-                    path: own.to_path_buf(),
-                    message: format!("list snap/: {e}"),
-                })
-            }
-        };
-        let mut latest = 0u32;
-        for entry in entries {
-            let entry = entry.map_err(|e| FcError::Stage {
-                path: own.to_path_buf(),
-                message: format!("list snap/: {e}"),
-            })?;
-            if let Some(n) = entry
-                .file_name()
-                .to_str()
-                .and_then(|name| name.strip_prefix("vmstate-"))
-                .and_then(|n| n.parse::<u32>().ok())
-            {
-                latest = latest.max(n);
+        let mut taken = Vec::new();
+        for (name, _) in point_files(own)? {
+            if let Some(n) = name.strip_prefix("vmstate-").and_then(|n| n.parse().ok()) {
+                taken.push(n);
             }
         }
-        self.points_taken = latest;
-        if latest == 0 {
+        taken.sort_unstable();
+        let Some(&latest) = taken.last() else {
             return Ok(());
+        };
+        self.points_taken = latest;
+        for n in taken.into_iter().rev() {
+            self.point = self.read_point(own, n)?;
+            if self.point.is_some() {
+                break;
+            }
         }
-        let vmstate = own.join(format!("vmstate-{latest}"));
-        let restore_mem = own.join(format!("restore-{latest}.mem"));
+        let kept = self.point.as_ref().map_or(0, |p| p.index);
+        if kept != latest {
+            self.needs_full = true;
+            log::warn!(
+                "fc: {} point {latest} is incomplete in {}; keeping point {kept} (0 is none), and \
+                 the next point is Full",
+                self.vm_id,
+                own.display()
+            );
+        }
+        // `vmstate-<latest>` stays until the next point is whole: it is what
+        // tells another restart that a Full point is due.
+        remove_other_points(own, kept, latest)
+    }
+
+    /// Point `n` in `own`, or `None` when a file of it is missing.
+    fn read_point(&self, own: &Path, n: u32) -> Result<Option<Point>, FcError> {
+        let vmstate = own.join(format!("vmstate-{n}"));
+        let restore_mem = own.join(format!("restore-{n}.mem"));
         let disks: Vec<(usize, PathBuf)> = self
             .config
             .drives
             .iter()
             .enumerate()
             .filter(|(_, d)| !d.read_only)
-            .map(|(i, d)| (i, own.join(format!("disk-{latest}-{}", d.name))))
+            .map(|(i, d)| (i, own.join(format!("disk-{n}-{}", d.name))))
             .collect();
-        if restore_mem.exists() && disks.iter().all(|(_, p)| p.exists()) {
-            let dilation = read_point_dilation(own, latest)?;
-            let captured_unix_ns = mtime_unix_ns(&vmstate)?;
-            self.point = Some(Point {
-                index: latest,
-                vmstate,
-                restore_mem,
-                disks,
-                diff_bytes: 0,
-                dilation,
-                captured_unix_ns,
-            });
-        } else {
-            log::warn!(
-                "fc: {} point {latest} is incomplete in {}; the next point starts from base.mem",
-                self.vm_id,
-                own.display()
-            );
+        // Written last, so a point with this record has everything else.
+        let Some(dilation) = read_point_dilation(own, n)? else {
+            return Ok(None);
+        };
+        if !restore_mem.exists() || !disks.iter().all(|(_, p)| p.exists()) {
+            return Ok(None);
         }
-        Ok(())
+        let captured_unix_ns = mtime_unix_ns(&vmstate)?;
+        Ok(Some(Point {
+            index: n,
+            vmstate,
+            restore_mem,
+            disks,
+            diff_bytes: 0,
+            dilation,
+            captured_unix_ns,
+        }))
     }
 
     /// Kernel command line the guest booted with.
@@ -1449,6 +1533,23 @@ impl FcVm {
     #[must_use]
     pub fn tap(&self) -> Option<&crate::network::TapDevice> {
         self.tap.as_ref()
+    }
+
+    /// The TAP was moved into `netns`. [`Drop`] for the device deletes
+    /// the persistent link there.
+    pub fn note_tap_relocated(&mut self, netns: &std::path::Path) {
+        if let Some(tap) = &mut self.tap {
+            tap.note_relocated(netns);
+        }
+    }
+
+    /// The replacement rollback VM owns this TAP's name. Dropping this
+    /// VM must not delete that link or send `net.tap_destroy` for the
+    /// slot the replacement now holds.
+    pub fn disarm_tap(&mut self) {
+        if let Some(tap) = &mut self.tap {
+            tap.disarm();
+        }
     }
 
     /// Repoint the `index`-th block device at `host_path` on the
@@ -1920,6 +2021,21 @@ impl FcVm {
         self.export_point(dir)
     }
 
+    /// Path of read-only drive `index` for a snapshot in `dir`: its own,
+    /// or a copy in `dir` when it goes away with the pod.
+    fn export_image(&self, index: usize, drive: &FcDrive, dir: &Path) -> Result<PathBuf, FcError> {
+        if !is_pod_image(&drive.host_path) {
+            return Ok(drive.host_path.clone());
+        }
+        let jailed = self.jail.img_path(&drive.name);
+        crate::sandbox_snapshot::keep_image_slot(&jailed, dir, index).map_err(|message| {
+            FcError::Stage {
+                path: dir.to_path_buf(),
+                message,
+            }
+        })
+    }
+
     /// Write the current point into `dir` without taking another
     /// snapshot. [`Self::snapshot`] calls this after a Full point;
     /// cluster fork does not — children load from the live point.
@@ -1959,7 +2075,7 @@ impl FcVm {
             if drive.read_only {
                 drives.push(SuspendDrive {
                     name: drive.name.clone(),
-                    host_path: drive.host_path.clone(),
+                    host_path: self.export_image(index, drive, dir)?,
                     read_only: true,
                 });
                 continue;
@@ -2000,7 +2116,15 @@ impl FcVm {
             // later (or after a slow Full dump) rested since then.
             captured_unix_ms: point.captured_unix_ns / 1_000_000,
             pci: self.config.pci,
-            firecracker_version: Some(running_firecracker_version()?),
+            firecracker_version: {
+                if self.firecracker_version.is_empty() {
+                    return Err(FcError::Config {
+                        message: format!("VM {} has no Firecracker version to stamp", self.vm_id),
+                    });
+                }
+                Some(self.firecracker_version.clone())
+            },
+            agent_token: self.agent_token.clone(),
         };
         let meta_path = dir.join(SUSPEND_META);
         let json = serde_json::to_vec_pretty(&meta).map_err(|e| FcError::Stage {
@@ -2008,9 +2132,19 @@ impl FcVm {
             message: format!("serialize {SUSPEND_META}: {e}"),
         })?;
         std::fs::write(&meta_path, json).map_err(|e| FcError::Stage {
-            path: meta_path,
+            path: meta_path.clone(),
             message: format!("write {SUSPEND_META}: {e}"),
         })?;
+        // `agent_token` is a live credential. 0600, owned by whoever
+        // the daemon is running as (the process that wrote the file).
+        // `retarget_fc_drives` recreates this file and sets the mode
+        // again; a publish only renames the directory.
+        std::fs::set_permissions(&meta_path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |e| FcError::Stage {
+                path: meta_path,
+                message: format!("chmod 0600 {SUSPEND_META}: {e}"),
+            },
+        )?;
         Ok(())
     }
 
@@ -2041,8 +2175,7 @@ impl FcVm {
             path: meta_path,
             message: format!("parse {SUSPEND_META}: {e}"),
         })?;
-        let running = running_firecracker_version()?;
-        require_firecracker_snapshot_version(meta.firecracker_version.as_deref(), &running)?;
+        let bins = versions::resolve_snapshot(meta.firecracker_version.as_deref())?;
         let net = match (&tap, &meta.guest_mac) {
             (Some(tap), Some(mac)) => Some(FcNet {
                 host_dev_name: tap.name().to_string(),
@@ -2103,7 +2236,7 @@ impl FcVm {
             dilation: meta.dilation,
             captured_unix_ns: meta.captured_unix_ms.saturating_mul(1_000_000),
         };
-        let vm = Self::spawn_from_point(
+        let mut vm = Self::spawn_from_point(
             &Restore {
                 source_vm_id: None,
                 point: &point,
@@ -2113,7 +2246,11 @@ impl FcVm {
             0,
             meta.dilation,
             clock == crate::fork::ClockMode::Wall,
+            &bins,
         )?;
+        if let Some(token) = meta.agent_token {
+            vm.note_agent_token(&token)?;
+        }
         let at_rest_ms = match meta.captured_unix_ms {
             0 => 0,
             at => unix_ms()
@@ -2130,7 +2267,21 @@ impl FcVm {
         if !was_paused {
             self.pause()?;
         }
+        let mode = if self.needs_full {
+            ForkSnapshot::Full
+        } else {
+            mode
+        };
         let result = self.take_point_paused(mode);
+        self.needs_full = result.is_err();
+        if result.is_err() {
+            // A failed Full point leaves up to guest RAM on disk.
+            let kept = self.point.as_ref().map_or(0, |p| p.index);
+            let own = self.jail.own_snap();
+            if let Err(e) = remove_other_points(&own, kept, self.points_taken + 1) {
+                log::warn!("fc: {} clean up a failed point: {e}", self.vm_id);
+            }
+        }
         let resumed = if was_paused { Ok(()) } else { self.resume() };
         let report = result?;
         resumed?;
@@ -2146,6 +2297,15 @@ impl FcVm {
         // inside this call; the VM is paused, so the error is the call's
         // own length.
         let captured_unix_ns = unix_ns();
+        // An empty `vmstate-N` until the real one replaces it: a daemon that
+        // dies inside the call leaves a point that reads as incomplete.
+        let vmstate = own.join(format!("vmstate-{n}"));
+        // Removed first: a failed attempt left it read-only.
+        let _ = std::fs::remove_file(&vmstate);
+        std::fs::write(&vmstate, b"").map_err(|e| FcError::Stage {
+            path: vmstate.clone(),
+            message: format!("announce the point: {e}"),
+        })?;
         self.api.create_snapshot(&SnapshotCreateParams {
             snapshot_type: mode.api_name(),
             snapshot_path: format!("/{SNAP_SUBDIR}/vmstate-{n}"),
@@ -2168,6 +2328,7 @@ impl FcVm {
                 // describes this VM exactly. Nothing to materialise.
                 let _ = std::fs::remove_file(&jail_vmstate);
                 let _ = std::fs::remove_file(&jail_mem);
+                remove_other_points(&own, point.index, point.index)?;
                 log::info!(
                     "fc: {} point {} unchanged (empty diff, create {t_create:?})",
                     self.vm_id,
@@ -2183,7 +2344,6 @@ impl FcVm {
             }
         }
 
-        let vmstate = own.join(format!("vmstate-{n}"));
         self.jail.adopt(&jail_vmstate, &vmstate, 0o444)?;
         let base = own.join("base.mem");
         let incremental = match (mode, base.exists(), &self.loaded_from) {
@@ -2254,23 +2414,7 @@ impl FcVm {
 
         // Only the latest point is kept (see `Point`). Children loaded
         // from the old one hold their own reflinks of its files.
-        if let Some(old) = self.point.take() {
-            for path in std::iter::once(&old.vmstate)
-                .chain(std::iter::once(&old.restore_mem))
-                .chain(old.disks.iter().map(|(_, p)| p))
-            {
-                if let Err(e) = std::fs::remove_file(path) {
-                    log::warn!("fc: retire point {}: {e}", path.display());
-                }
-            }
-            let old_factor = point_dilation_path(&own, old.index);
-            match std::fs::remove_file(&old_factor) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    log::warn!("fc: retire point {}: {e}", old_factor.display());
-                }
-                _ => {}
-            }
-        }
+        remove_other_points(&own, n, n)?;
         self.point = Some(Point {
             index: n,
             vmstate,
@@ -2348,8 +2492,16 @@ impl FcVm {
         let dilation = dilation.unwrap_or(point.dilation);
         let mut config = self.config.clone();
         config.vm_id = child_vm_id();
+        // The pod this VM was forked from may be gone, and its image
+        // slots with it. This VM's jail still holds them.
+        for drive in config.drives.iter_mut().filter(|d| d.read_only) {
+            if is_pod_image(&drive.host_path) && !drive.host_path.exists() {
+                drive.host_path = self.jail.real_img_path(&drive.name)?;
+            }
+        }
         config.track_dirty_pages = true;
-        Self::spawn_from_point(
+        let bins = versions::resolve_running(&self.firecracker_version)?;
+        let mut child = Self::spawn_from_point(
             &Restore {
                 source_vm_id: Some(&self.vm_id),
                 point,
@@ -2359,7 +2511,16 @@ impl FcVm {
             self.fills,
             dilation,
             clock == crate::fork::ClockMode::Wall,
-        )
+            &bins,
+        )?;
+        // The snapshot copied the parent's agent, including a token
+        // `post_fork` already installed. The child has a new socket,
+        // so the host copy has to move with it or the first connection
+        // is refused with "authentication required".
+        if let Some(token) = self.agent_token.clone() {
+            child.note_agent_token(&token)?;
+        }
+        Ok(child)
     }
 
     /// Stage a chroot, load `point`, and resume. Shared by
@@ -2377,6 +2538,7 @@ impl FcVm {
         fills: u32,
         dilation: u32,
         clock_realtime: bool,
+        bins: &versions::FirecrackerPair,
     ) -> Result<FcVm, FcError> {
         let point = restore.point;
         config.track_dirty_pages = true;
@@ -2409,7 +2571,7 @@ impl FcVm {
         };
 
         let t0 = Instant::now();
-        let mut child = Self::spawn_unconfigured(&config, tap, Some(restore))?;
+        let mut child = Self::spawn_unconfigured(&config, tap, Some(restore), bins)?;
         child.fills = fills;
         if let Some(ref mut tap) = child.tap {
             let uid = child.jail.uid();
@@ -2517,7 +2679,7 @@ impl FcVm {
         }
         *loaded_from = Some(own_load);
         let vmstate = jail.join("vmstate");
-        hard_link_or_copy(&point.vmstate, &vmstate)?;
+        stage_vmstate(&point.vmstate, &vmstate)?;
         for (index, drive) in config.drives.iter_mut().enumerate() {
             if drive.read_only {
                 chroot.link_read_only(&drive.name, &drive.host_path)?;
@@ -2584,26 +2746,25 @@ pub(crate) fn clone_or_copy(src: &Path, dst: &Path, mode: u32) -> Result<(), FcE
     }
 }
 
-pub(crate) fn hard_link_or_copy(src: &Path, dst: &Path) -> Result<(), FcError> {
-    match std::fs::hard_link(src, dst) {
-        Ok(()) => Ok(()),
-        Err(e) if e.raw_os_error() == Some(libc::EXDEV) => {
-            log::warn!(
-                "fc: hard-link {} → {}: {e}; copying (resume import)",
-                src.display(),
-                dst.display()
-            );
-            copy_file(src, dst, 0o444)
-        }
-        Err(e) => Err(FcError::Stage {
-            path: dst.to_path_buf(),
-            message: format!("hard-link {}: {e}", src.display()),
-        }),
-    }
+/// Stage a point's `vmstate` for a jailed Firecracker that runs as a
+/// different uid than whoever wrote it. A copy, never a link: a link
+/// shares the source's mode, and an imported snapshot's files are
+/// `0600` to k7d (CHALLENGES #376). The file is a few KiB.
+pub(crate) fn stage_vmstate(src: &Path, dst: &Path) -> Result<(), FcError> {
+    copy_file(src, dst, 0o444)
 }
 
 impl Drop for FcVm {
     fn drop(&mut self) {
+        // The token file is keyed by this VM's published UDS. A failed
+        // create drops the VM the same way a StopVm does, so both
+        // remove it. Native CID files stay: a fork source's husk is
+        // dropped after the restored VM reused the CID.
+        if self.agent_token.is_some() {
+            if let Err(e) = crate::api::remove_fc_agent_token_file(&self.agent_uds()) {
+                log::warn!("fc {}: remove agent token file: {e}", self.vm_id);
+            }
+        }
         // Unsplit: kill, then remove the cgroup; `chroot` and `uid`
         // drop after this body, in that order. Split: one `fc.kill`,
         // which does all four on the node broker's side of the
@@ -2776,21 +2937,63 @@ fn unix_ms() -> u64 {
         .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
 }
 
-/// The factor point `n` was taken at. A point with no record predates
-/// Firecracker dilation, so it was taken at 1.
-fn read_point_dilation(own: &Path, n: u32) -> Result<u32, FcError> {
+/// The factor point `n` was taken at. The record is the last file of a
+/// point, so `None` (missing, or empty) means the point is incomplete.
+fn read_point_dilation(own: &Path, n: u32) -> Result<Option<u32>, FcError> {
     let path = point_dilation_path(own, n);
     match std::fs::read_to_string(&path) {
-        Ok(text) => text.trim().parse().map_err(|e| FcError::Stage {
+        Ok(text) if text.is_empty() => Ok(None),
+        Ok(text) => text.trim().parse().map(Some).map_err(|e| FcError::Stage {
             path,
             message: format!("{text:?} is not a dilation factor: {e}"),
         }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(1),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(FcError::Stage {
             path,
             message: format!("read the point's dilation factor: {e}"),
         }),
     }
+}
+
+/// Name and path of every file in `own`; none when there is no `snap/`.
+fn point_files(own: &Path) -> Result<Vec<(String, PathBuf)>, FcError> {
+    let list = || -> std::io::Result<Vec<(String, PathBuf)>> {
+        std::fs::read_dir(own)?
+            .map(|e| e.map(|e| (e.file_name().to_string_lossy().into_owned(), e.path())))
+            .collect()
+    };
+    match list() {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        listed => listed.map_err(|e| FcError::Stage {
+            path: own.to_path_buf(),
+            message: format!("list snap/: {e}"),
+        }),
+    }
+}
+
+/// Remove the files of every point except `keep`, and except the vmstate
+/// of `marker`. Children hold their own reflinks. A file that cannot be
+/// removed is logged: the point that is kept is whole either way.
+fn remove_other_points(own: &Path, keep: u32, marker: u32) -> Result<(), FcError> {
+    for (name, path) in point_files(own)? {
+        let Some((kind, rest)) = name.split_once('-') else {
+            continue;
+        };
+        let digits = rest.split(|c: char| !c.is_ascii_digit()).next();
+        let Some(n) = digits.and_then(|d| d.parse::<u32>().ok()) else {
+            continue;
+        };
+        if !["vmstate", "diff", "restore", "disk", "dilation"].contains(&kind)
+            || n == keep
+            || (kind == "vmstate" && n == marker)
+        {
+            continue;
+        }
+        if let Err(e) = std::fs::remove_file(&path) {
+            log::warn!("fc: retire point {}: {e}", path.display());
+        }
+    }
+    Ok(())
 }
 
 /// Take a copy of a jailed Firecracker's KVM VM fd with `pidfd_getfd`.
@@ -3152,5 +3355,162 @@ mod tests {
         assert!(!process_alive(u32::MAX));
         kill_and_wait(0);
         kill_and_wait(u32::MAX);
+    }
+}
+
+#[cfg(test)]
+mod crash_recovery_tests {
+    //! Recovery after a crash inside a point. Each builds the `snap/` directory a crash
+    //! leaves and calls the real recovery function: no KVM, no Firecracker
+    //! process, no root.
+
+    use super::*;
+
+    struct CrashDir(PathBuf);
+
+    impl CrashDir {
+        fn new(tag: &str) -> Self {
+            let p = std::env::temp_dir().join(format!(
+                "k7d-gc-fc-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.subsec_nanos())
+            ));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(p.join("vm-1").join(SNAP_SUBDIR)).unwrap();
+            Self(p)
+        }
+
+        fn snap(&self) -> PathBuf {
+            self.0.join("vm-1").join(SNAP_SUBDIR)
+        }
+    }
+
+    impl Drop for CrashDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// An `FcVm` whose jail is the crash directory and whose VMM does not
+    /// exist. `recover_point` reads only `snap/` and `config.drives`, so
+    /// nothing here is ever contacted; the jail is `Brokered` because a
+    /// `Local` one needs a staged chroot and a leased uid.
+    fn vm_over(dir: &CrashDir) -> FcVm {
+        let vm_dir = dir.0.join("vm-1");
+        let config = FcConfig {
+            vm_id: "vm-1".to_string(),
+            memory_mb: 8,
+            vcpus: 1,
+            kernel: dir.0.join("vmlinux"),
+            initrd: None,
+            cmdline: "console=ttyS0".to_string(),
+            cpu_quota_us: None,
+            cpu_period_us: None,
+            drives: Vec::new(),
+            net: None,
+            track_dirty_pages: true,
+            share_load_mem: false,
+            pci: false,
+        };
+        let jail = Jail::Brokered {
+            vm_id: "vm-1".to_string(),
+            uid: 60_000,
+            pidfd: crate::seqmsg::pidfd_open(std::process::id()).expect("pidfd for this process"),
+            dir: std::fs::File::open(&vm_dir).expect("open vm dir").into(),
+            vm_dir,
+        };
+        FcVm::from_jail(&config, jail, std::process::id(), None, "v1.18.0")
+    }
+
+    /// The daemon died inside the first point of a booted VM: Firecracker
+    /// has written the Diff and cleared its dirty log, and `base.mem` was
+    /// never made. The next point must be Full, also after a second restart,
+    /// and only `vmstate-1` stays to say so.
+    #[test]
+    fn a_point_cut_short_makes_the_next_one_full() {
+        let dir = CrashDir::new("cut-short");
+        let snap = dir.snap();
+        std::fs::write(snap.join("vmstate-1"), b"").unwrap();
+        std::fs::write(snap.join("diff-1.mem"), b"pages").unwrap();
+        std::fs::write(snap.join("disk-1-scratch"), b"disk").unwrap();
+        for _ in 0..2 {
+            let mut vm = vm_over(&dir);
+            vm.recover_point(&snap).expect("recover_point");
+            assert!(vm.point.is_none() && vm.needs_full);
+            assert_eq!(vm.points_taken, 1);
+            let left = point_files(&snap).unwrap();
+            assert_eq!(left.len(), 1, "{left:?}");
+            assert_eq!(left[0].0, "vmstate-1");
+        }
+    }
+
+    /// A whole latest point needs no Full, and the previous point's files,
+    /// which its retirement had not removed yet, go.
+    #[test]
+    fn a_whole_point_is_kept_and_the_one_before_it_goes() {
+        let dir = CrashDir::new("whole");
+        let snap = dir.snap();
+        for n in [9, 10] {
+            std::fs::write(snap.join(format!("vmstate-{n}")), b"state").unwrap();
+            std::fs::write(snap.join(format!("restore-{n}.mem")), b"mem").unwrap();
+            std::fs::write(snap.join(format!("dilation-{n}")), b"1").unwrap();
+        }
+        std::fs::write(snap.join("base.mem"), b"mem").unwrap();
+        let mut vm = vm_over(&dir);
+        vm.recover_point(&snap).expect("recover_point");
+        assert_eq!(vm.point.as_ref().unwrap().index, 10);
+        assert!(!vm.needs_full && snap.join("base.mem").exists());
+        assert!(!snap.join("restore-9.mem").exists());
+        assert_eq!(point_files(&snap).unwrap().len(), 4);
+    }
+
+    /// A crash inside point 2 leaves point 1 whole: recovery keeps point 1,
+    /// and the next point is Full.
+    #[test]
+    fn a_cut_short_point_leaves_the_whole_one_before_it() {
+        let dir = CrashDir::new("earlier");
+        let snap = dir.snap();
+        // Point 1 was completed: vmstate + restore file.
+        std::fs::write(snap.join("vmstate-1"), b"state-1").unwrap();
+        std::fs::write(snap.join("restore-1.mem"), b"mem-1").unwrap();
+        std::fs::write(snap.join("dilation-1"), b"1").unwrap();
+        // Point 2 crashed after Firecracker wrote its vmstate: no restore.
+        std::fs::write(snap.join("vmstate-2"), b"state-2").unwrap();
+
+        let mut vm = vm_over(&dir);
+        vm.recover_point(&snap).expect("recover_point");
+
+        assert!(
+            vm.point.is_some(),
+            "point 1 is still whole on disk and must be kept"
+        );
+        assert_eq!(vm.point.as_ref().unwrap().index, 1);
+        assert!(vm.needs_full);
+    }
+
+    /// The dilation record is written last, so a point without one was cut
+    /// short and must not come back at factor 1.
+    #[test]
+    fn a_point_with_no_dilation_record_is_not_whole() {
+        let dir = CrashDir::new("no-dilation");
+        let snap = dir.snap();
+        // Every file of point 1 except the dilation record, which is
+        // written last.
+        std::fs::write(snap.join("vmstate-1"), b"state-1").unwrap();
+        std::fs::write(snap.join("restore-1.mem"), b"mem-1").unwrap();
+
+        let mut vm = vm_over(&dir);
+        // Refusing the point is one fix; recovering it at the factor it was
+        // really taken at is the other. Neither may invent factor 1.
+        let recovered = vm
+            .recover_point(&snap)
+            .ok()
+            .and_then(|()| vm.point.as_ref().map(|p| p.dilation));
+        assert!(
+            recovered != Some(1),
+            "a point with no dilation record must not come back at factor 1"
+        );
     }
 }

@@ -136,7 +136,7 @@ let features = vhost_features & !(1u64 << 33);
 Three small ones, recorded because each burned real time:
 
 - **Stale daemon binary:** `ensure_k7d_daemon_running()` skipped `cargo build` when `target/release/k7d` merely *existed*, so a source fix was "tested" against the previous binary and looked like it didn't work. Fix: always run `cargo build` (a no-op takes ~1s when fresh) and install via copy-to-temp + rename (avoids ETXTBSY on the running daemon).
-- **Hostname case:** k3s lowercases node names, but the bare-metal rescue image's hostname was mixed-case (`Ubuntu-resolute-...zst`). Tests pinning pods via `kubernetes.io/hostname: $(hostname)` scheduled nowhere and sat in `Pending`. Fix: lowercase in `common::current_hostname()`; never hardcode node names (`k7-node-01`) in test YAML.
+- **Hostname case:** k3s lowercases node names, but the rescue image's hostname was mixed-case (`Ubuntu-resolute-...zst`). Tests pinning pods via `kubernetes.io/hostname: $(hostname)` scheduled nowhere and sat in `Pending`. Fix: lowercase in `common::current_hostname()`; never hardcode node names (`k7-node-01`) in test YAML.
 - **cargo-deny vs CVSS 4.0:** RustSec advisories started shipping CVSS 4.0 vectors, which cargo-deny 0.18 fails to parse — `cargo deny check` errors out before checking anything. Fix: pin cargo-deny ≥ 0.20.2 in node setup.
 - **Stale shim binary (encore):** the same skip-build-if-exists bug bit `ensure_shim_installed()` during increment 4 — the crash-recovery hooks were "tested" against the increment-3 shim and looked like dead code. Fix: always `cargo build` (a fresh no-op takes ~1s), same as the daemon helper.
 
@@ -168,13 +168,13 @@ Three small ones, recorded because each burned real time:
 
 ---
 
-## 13. Dashboard `K7_NODE_IP` secret points at a foreign node (spec 11a increment 5)
+## 13. Dashboard `K7_NODE_IP` secret points at a foreign host (spec 11a increment 5)
 
-**Symptom:** Every `ssh` / `make remote-*` from a Cloud agent failed with `Permission denied (publickey)` even though `K7_SSH_KEY` reconstructed to a valid ED25519 key (`ssh-keygen -y` succeeded) and the key was offered (`ssh -v`: "Offering public key ... explicit").
+**Symptom:** Every `ssh` / `make remote-*` from a hosted sandbox failed with `Permission denied (publickey)` even though `K7_SSH_KEY` reconstructed to a valid ED25519 key (`ssh-keygen -y` succeeded) and the key was offered (`ssh -v`: "Offering public key ... explicit").
 
-**Root cause:** The CI remote dashboard's `K7_NODE_IP` env var was set to a node from the `K7_NODE_IPS` fleet list where our key is **not** authorized — not the pinned primary `<node-ip>`. `utils/ssh-setup.sh` honors the env var over its own default, so everything silently targeted the wrong machine. <!-- pragma: allowlist secret -->
+**Root cause:** The sandbox's `K7_NODE_IP` env var was set to a host from the `K7_NODE_IPS` list where our key is **not** authorized — not the pinned primary. `utils/ssh-setup.sh` honors the env var over its own default, so everything silently targeted the wrong machine.
 
-**Fix:** `export K7_NODE_IP=<node-ip>` explicitly in the session before any `make remote-*` target (kickoff specs now say so). Diagnosis shortcut for next time: valid key + key offered + still denied ⇒ suspect the *host*, not the key. <!-- pragma: allowlist secret -->
+**Fix:** Set `K7_NODE_IP` explicitly in the session before any `make remote-*` target. Diagnosis shortcut for next time: valid key + key offered + still denied ⇒ suspect the *host*, not the key.
 
 **Time lost:** ~15 minutes.
 
@@ -368,7 +368,7 @@ Three small ones, recorded because each burned real time:
 
 **Fix:** `TapNetBackend::seed_indices_from_guest` reads guest `used.idx` for RX/TX and seeds both `last_avail` and `last_used` before the worker starts. Called from `restore_vm_inner` and `build_vm_from_state_and_mem_inner`. Covered by `test_cluster_fork_warm_source_tcp_undisturbed` and `test_cluster_fork_warm_fork_tcp_works`. Also added `nc`/`mkfifo` busybox symlinks to the guest initramfs.
 
-**Reference:** Firecracker userspace virtio-net / vhost `VHOST_SET_VRING_BASE`; `editor-config/rules/rust-src.mdc` "userspace virtio worker counters".
+**Reference:** Firecracker userspace virtio-net / vhost `VHOST_SET_VRING_BASE`; userspace virtio worker counters.
 
 **Time lost:** ~2 hours (prior 9d deferral) + implementation.
 
@@ -616,11 +616,11 @@ Three small ones, recorded because each burned real time:
 
 ---
 
-## 45. Shared-node measurement invalidated mid-run — another agent's rsync reverted `/root/k7d` (spec 14a Inc 0)
+## 45. Shared-host measurement invalidated mid-run — a concurrent rsync reverted `/root/k7d` (spec 14a Inc 0)
 
 **Symptom:** Right after `make remote-check` showed the parallel cluster fork at ~1.3 s (daemon journal: three interleaved ~1.07 s copies), a standalone rerun of `test_inner_k3s_cluster_warm_fork_no_restart` measured `TreeFork elapsed=7.98s` with strictly sequential ~2.5 s copies and none of the new log lines — as if the change had never landed.
 
-**Root cause:** The bare-metal node is shared. Between my check and the rerun, another agent's `make remote-check` rsynced *its* (older) tree over `/root/k7d`. My rerun's `ensure_k7d_daemon_running` then dutifully rebuilt and reinstalled the daemon **from that reverted source** (`strings /usr/local/bin/k7d` no longer contained the new log strings). The test binary itself was also rebuilt old, which is why the journalctl scrape printed nothing.
+**Root cause:** The build host is shared. Between my check and the rerun, another checkout's `make remote-check` rsynced *its* (older) tree over `/root/k7d`. My rerun's `ensure_k7d_daemon_running` then dutifully rebuilt and reinstalled the daemon **from that reverted source** (`strings /usr/local/bin/k7d` no longer contained the new log strings). The test binary itself was also rebuilt old, which is why the journalctl scrape printed nothing.
 
 **Fix:** Wait for the other run to finish (`ps aux | grep cargo` on the node), `make rsync` again, rerun — 1.31 s end-to-end. When a remote measurement contradicts a change you *know* executed minutes earlier, first verify the node's source/binary provenance (`grep` the source, `strings` the installed binary, `systemctl show -p ExecMainStartTimestamp`) before doubting the change.
 
@@ -756,19 +756,19 @@ Three small ones, recorded because each burned real time:
 
 ---
 
-## 55. Parallel agents clobber `/root/k7d` on a shared bare-metal node (spec 16a Inc 5)
+## 55. Parallel checkouts clobber `/root/k7d` on a shared build host (spec 16a Inc 5)
 
 **Symptom:** `make remote-check` on the Inc 5 node flipped between green clippy on
 mainline sources and hard failures compiling Inc 2 symbols
 (`container_wait_poll`, `clippy::single_match_else` in an exit-watcher loop)
 that are not on this branch. Mid-suite, `test_shim.rs` lost
 `test_multi_image_pod_warm_fork_cow` (grep count went 1 → 0) while
-`auth.log` showed several distinct cloud-agent SSH sources rsyncing the
+`auth.log` showed several distinct SSH sources rsyncing the
 same `/root/k7d` tree.
 
 **Root cause:** Multiple increments were pointed at one node and all used the
-default `REMOTE_DIR=/root/k7d`. `rsync --delete` from any agent silently
-replaces the working tree under the other agent's build/test.
+default `REMOTE_DIR=/root/k7d`. `rsync --delete` from any checkout silently
+replaces the working tree under the other checkout's build/test.
 
 **Fix:** Run Inc 5 against an isolated tree:
 `make remote-check REMOTE_DIR=/root/k7d-inc5` (copy guest
@@ -776,7 +776,7 @@ replaces the working tree under the other agent's build/test.
 them). Keep claiming the assigned `K7_NODE_IP`; do not fight over
 `/root/k7d` when another increment is active.
 
-**Reference:** none (agent hygiene / node multiplexing).
+**Reference:** none (contributor hygiene / host multiplexing).
 
 **Time lost:** ~25 minutes (two aborted remote-check cycles + diagnosis).
 
@@ -1647,8 +1647,8 @@ open on `nc -l` (CHALLENGES #28).
 fails in a different place each time. It reads as flakiness, so it gets
 retried rather than fixed. `remote-run.sh` already serialised runs of the
 *same* name (reattach instead of restart); nothing serialised two runs of
-different names, and the scheduler's node lease is advisory — the launched
-job still takes its node IP from its own environment, so the interlock has
+different names, and a scheduler note is advisory — the launched
+job still takes its host address from its own environment, so the interlock has
 to be on the node.
 
 **Root cause:** two, one after the other.
@@ -1917,21 +1917,20 @@ surviving process kills and even a provider hardware reset — and their
 inner-k3s pods (fixed names, `runtimeClassName: k7`, scheduled across
 all three outer nodes) collided with the verification runs on
 k7-node-02 (`kubectl apply` nodeSelector conflicts, `TUNSETIFF: Device
-or resource busy` from daemon-created TAPs). It read as "another agent"
-but the agent listing showed only one running agent.
+or resource busy` from daemon-created TAPs). It read as "another checkout"
+but the listing showed only one running checkout.
 
-**Root cause:** `utils/ssh-setup.sh` had `NODE_IP="${K7_NODE_IP:-<node-ip>}"`
+**Root cause:** `utils/ssh-setup.sh` had `NODE_IP="${K7_NODE_IP:-<pinned address>}"`
 — a silent default fallback (the exact pattern this repo bans in code,
 hiding in the tooling). Any dispatcher holding the shared `K7_SSH_KEY`
 but running *without* `K7_NODE_IP` in its environment — an automation
 or stale session with an old checkout — silently landed its 25-minute
 suites on node-03. Nothing recorded who dispatched a run: auth.log
-showed only rotating AWS NAT egress IPs (indistinguishable between
-agents), and every one of 613 logins used the same shared key.
+showed only rotating NAT egress addresses (indistinguishable between
+checkouts), and every one of 613 logins used the same shared key.
 
 **Fix:** `ssh-setup.sh` now fails loud when `K7_NODE_IP` is unset, and
-`remote-run.sh` stamps `$RUN_DIR/origin` (host, `CURSOR_CONVERSATION_ID`,
-user, timestamp) on every dispatched run. Spec 22d adds the broader
+`remote-run.sh` stamps `$RUN_DIR/origin` (host, user, timestamp) on every dispatched run. Spec 22d adds the broader
 test-isolation work (per-run resource names, stranded-resource sweep).
 
 **Reference:** none.
@@ -2530,7 +2529,7 @@ failing iteration — that is the next step for whoever takes it.
 **Fix:** none applied — deliberately out of scope for a guest-kernel
 increment, since any fix is a change to `k7d`'s restore path or to what
 the test forces. Reported rather than absorbed, and not worked around
-with a retry or `#[ignore]` (`editor-config/rules/k7d-workflow.mdc`). The
+with a retry or `#[ignore]`. The
 assertions the test exists for — that restore re-queues the injection
 and zeroes exception state — pass every iteration; it is only the
 post-`start` vsock probe that flakes. Whoever picks this up should
@@ -2643,7 +2642,7 @@ target for `test_iscsi_nfs.rs`, none of which the spec named:
 **Root cause:** (1) is the shared-node hazard the spec's trap 5 warns
 about, arriving from a direction it did not name — not "don't run the
 node's services into the ground" but "installing the package *is*
-running a service", and on a public bare-metal node that service is an
+running a service", and on a public build host that service is an
 unauthenticated iSCSI target reachable from the internet. (2) the
 `--control-port` is an *index* into tgt's abstract-namespace mgmt socket
 (`tgtd.ipc_abstract_namespace.N`), not a TCP port, and `tgtadm` range-
@@ -2756,7 +2755,7 @@ doc comment claimed vhost devices take the full-memfd fork path — vsock-only
 VMs do not (`test_emptydir_tmpfs_shared_and_survives_fork` asserts the CoW
 path). A fork whose vsock rings moved after `prepare_fork_source` therefore
 inherited them as of `base.mem`, and `activate_with_bases` programmed
-`VHOST_SET_VRING_BASE` from that stale `used.idx`. The `.cursor` rule
+`VHOST_SET_VRING_BASE` from that stale `used.idx`. The virtio note
 saying vsock "side-steps the worker-counter bug kernel-side via
 `VHOST_SET_VRING_BASE`" holds only if the ring pages themselves are fresh.
 
@@ -2814,8 +2813,7 @@ Deleting the BPF maps while programs are still attached to `enp9s0`
 breaks the host path SSH needs after the TCP handshake. A hw reset
 clears the attached programs; the on-disk CNI conflist does not.
 
-**Fix:** provider hardware reset of *this node only* (`K7_SERVERS=3040440` /
-`<node-ip>`). Then `rm` leftover `/etc/cni/net.d/05-cilium.conflist`,
+**Fix:** Hardware reset of this host only. Then `rm` leftover `/etc/cni/net.d/05-cilium.conflist`,
 seed `/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.tmpl`
 with the k7 runtime (fresh k3s only writes `config.toml`), apply
 RuntimeClass `k7`. Do not delete Cilium BPF maps as a first cleanup
@@ -3017,7 +3015,7 @@ otherwise green `make remote-check`, on a test whose budget
 The obvious readings — a real regression from the branch, or CHALLENGES
 #97's known fork flake — were both wrong.
 
-**Root cause:** another agent was on the same bare-metal node, running
+**Root cause:** another checkout was on the same build host, running
 `examples/k7view/run_scenario.py --keep --branches 4` in a detached tmux
 session, in the *same* `/root/k7d` workspace, at the same moment. It
 created a 3-VM cluster and forked four branches on the same KVM host
@@ -3026,7 +3024,7 @@ while the suite was measuring a cluster fork.
 `utils/remote-run.sh` takes an `flock` on
 `/run/k7d-remote/workspace.lock` precisely to stop this (CHALLENGES #64's
 neighbour), and it worked as designed: it serialises *remote-run
-invocations*. A human or agent typing `python3 …` into a tmux session on
+invocations*. A person typing `python3 …` into a tmux session on
 the node never touches that lock. The interlock is not a mutex on the
 node, only on one way of using it.
 
@@ -3043,9 +3041,9 @@ before reading the fork path. Kept measurements are only as good as the
 host's exclusivity — the numbers in `LATENCY_BUDGETS.md` are all 2x
 ceilings for exactly this reason.
 
-**Reference:** none — this repo's `utils/remote-run.sh` lock and the
-ops-side node lease, which is advisory: a launched agent still reads
-`K7_NODE_IP` from its own environment.
+**Reference:** none — this repo's `utils/remote-run.sh` lock. A scheduler
+note is advisory: a launched run still reads `K7_NODE_IP` from its own
+environment.
 
 **Time lost:** ~20 minutes, most of it spent about to re-run a suite on
 the assumption the failure was mine.
@@ -3140,8 +3138,7 @@ busybox workaround.
 **Fix:** Exclusive policy in spec 25a-ubuntu-bare-vm-nodes and
 spec 26a-k7d-gym. Next gym increment is
 spec 26a-inc2-ubuntu-source. Gym-router moved to parked
-spec 26a-inc3-gym-router. Always-apply rule
-`editor-config/rules/ubuntu-substrate.mdc`. Minimal guest +
+spec 26a-inc3-gym-router. Minimal guest +
 `test_inner_k3s.rs` stay green CI — not deleted.
 
 **Reference:** spec 25a-ubuntu-bare-vm-nodes (decision
@@ -3261,16 +3258,16 @@ as a name mismatch rather than a down interface.
 
 ## 114. A foreign rsync can replace `/root/k7d` on an "exclusive" node (spec 26a-inc2)
 
-**Symptom:** After a green `test_gym_ubuntu` on <node-ip>, a
+**Symptom:** After a green `test_gym_ubuntu` on the build host, a
 `--nocapture` re-run hung in the 600 s healthz wait. The gym log was
 one line: `GYM_SOURCE_MODE must be create|adopt, got 'ubuntu'`.
 
 **Root cause:** `/root/k7d/gym/server.py` on the node was an older
 tree (no `ubuntu` mode). `utils/rsync-to-node.sh` / `remote-run.sh`
 use `K7_NODE_IP` (or the first of `K7_NODE_IPS`). The cloud env
-still lists all three nodes in `K7_NODE_IPS`. Another agent that
+still lists all three hosts in `K7_NODE_IPS`. Another checkout that
 does not `unset K7_NODE_IPS` can rsync *its* workspace onto this
-node even when the increment said "TOUCH ONLY 135". Same class as
+host even when the increment said to touch only this one. Same class as
 CHALLENGES #107 (workspace lock is not a node mutex).
 
 **Fix (operational):** `export K7_NODE_IP=…; unset K7_NODE_IPS`
@@ -3378,7 +3375,7 @@ Not quay throttling the node IP: a `k3s crictl pull` of the same repo
 ~15–35 MB/s quay / ~19–26 MB/s GitHub; guest with the truncate bug
 matches the 50 KB/s kubelet number; guest after the MRG_RXBUF split
 is line-rate on both URLs. Conntrack was 1399/393216. No IFB, no
-leftover `tbf`/`htb`/`netem`/`ingress` on the WAN. `speed.hetzner.de`
+leftover `tbf`/`htb`/`netem`/`ingress` on the WAN. the provider speed-test name
 does not resolve here.
 
 Bisect traps (each tried, each loud):
@@ -3397,9 +3394,9 @@ Bisect traps (each tried, each loud):
 1. NAT collapse: TAP `TUNSETOFFLOAD CSUM+TSO` plus RX `num_buffers=1`
    silently truncated GRO aggregates. TAP is CSUM-only (fail loud);
    RX splits across MRG_RXBUF and publishes `used.idx` once. Single-guest
-   curl on <node-ip>: host quay ~22–35 MB/s / github ~26–28 MB/s;
+   curl on the build host: host quay ~22–35 MB/s / github ~26–28 MB/s;
    guest quay ~26–38 MB/s / github ~41–45 MB/s. Conntrack 1.5k/393216;
-   no IFB; WAN qdisc is fq_codel. `speed.hetzner.de` does not resolve.
+   no IFB; WAN qdisc is fq_codel. the provider speed-test name does not resolve.
    `ClusterNetwork::create` fails on leftover IFB/tc shaping.
 2. Cross-node pod SYN-ACK dest MAC is the **k7 bridge / default-gateway
    MAC**, not the peer node. Cilium native routing sends that frame to
@@ -3591,7 +3588,7 @@ trees still on disk. That test was not edited.
 `/dev/null`). Re-run the Ubuntu budget tests after a cache warm —
 do **not** raise `FORK_UBUNTU_K3S_CLUSTER_3VM`. After warming,
 `test_ubuntu_k3s` (176 s) and `test_ubuntu_tetragon_fork_event_diff`
-(359 s) passed on `<node-ip>`.
+(359 s) passed on the build host.
 
 **Reference:** CHALLENGES #107 (exclusivity), #106 (do not put the
 cached artifact where the sweep deletes `*.img`).
@@ -3649,9 +3646,9 @@ both `nodes` and `ciliumnodes`.
 
 **Root cause:** the guest k3s cluster ran on k3s' default
 `10.42.0.0/16` pod CIDR and `10.43.0.0/16` service CIDR — and the
-bare-metal host these VMs run on is *itself* a k3s node whose cluster
-uses exactly those ranges (`k7-node-01` = `10.42.0.0/24`,
-`k7-node-03` = `10.42.1.0/24`, `k7-node-02` = `10.42.2.0/24`, kube-dns
+build host these VMs run on is *itself* a k3s node whose cluster
+uses exactly those ranges (host nodes on `10.42.0.0/24`,
+`10.42.1.0/24`, and `10.42.2.0/24`, kube-dns
 `10.43.0.10`). The host has `net.bridge.bridge-nf-call-iptables=1`, so
 guest frames crossing `k7-br-*` traverse the host's `nat` table, where
 the host's own Cilium has:
@@ -3928,7 +3925,7 @@ before suspecting the change.
 `test_ubuntu_k3s_cluster_warm_fork_no_restart` at 1.38 s vs the 1 s
 budget mid-suite, 786 ms in isolation.)*
 
-*(2026-08-22, spec 28a on <node-ip> / k7-node-01: the nodeusr
+*(2026-08-22, spec 28a on the build host: the nodeusr
 guard is no longer only a mid-suite flake. `make remote-check` failed
 at median pair-delta **20.096 ms** after `test_inner_k3s`; an isolated
 rerun failed at **20.453 ms**; three more isolated `--exact` runs
@@ -4076,7 +4073,7 @@ in-cluster reseed + node-local `cache-health.service`). Prompt may
 say "use the 24-VM budget, fork at least 3, soak, don't crown the
 first node_id" — compute / experimental-design constraints, not a
 scripted spine. Labels are unordered `hyp-<hex>`. Layout continues
-the middle sibling by id. Take 4: Codex + grok-4.6 inspected k8s and
+the middle sibling by id. Take 4: the inspector looked at k8s and
 host systemd *before* forking, then one n=3 wave (k8s-only /
 host-only / combined). H1 respawned and was pruned; H3 (third child)
 was protected and replayed. Depth stayed 1 because the model already
@@ -4091,7 +4088,7 @@ theatre of another kind.
 
 ## 132. Depth comes from a causal chain, not a quota — and a lateral fix can still short-circuit it (spec 27a-inc1d)
 
-**Symptom:** the `relay` incident's first shape produced grok-4.6 depth
+**Symptom:** the `relay` incident's first shape produced one model's depth
 2, peak 9 — the agent solved it in one wave. A later kimi-k3 (medium)
 run also stalled at depth 2, three separate times, each via a different
 in-cluster shortcut.
@@ -4120,7 +4117,7 @@ creates depth. Also throttle the miner (`sha256sum` its own binary +
 (a prior n=4 wave with an unkillable 100%-CPU miner drove load to 63 on
 12 cores and wedged the fork guests). Locked in by three new asserts in
 `test_ubuntu_incident.rs` (scale-0 self-heal, patch revert, taint
-tolerance). Grok-4.6 then peeled the host chain to **depth 3, peak 21**.
+tolerance). That model then peeled the host chain to **depth 3, peak 21**.
 
 **But** kimi-k3 (medium) still landed at depth 2 by a *legitimate*
 lateral fix: a CEL `ValidatingAdmissionPolicy` that denies
@@ -4136,7 +4133,7 @@ model's chosen path, and the asset gate (depth ≥ 3) is honest about it.
 
 **Flagship pick (2026-08-21):** the user chose the kimi-k3 depth-2
 capture as the README hero anyway (`docs/assets/k7d-mcp-demo.{mp4,gif}`).
-The depth-3 grok-4.6 run remains the spec-bar proof; the flagship is
+The depth-3 run remains the spec-bar proof; the flagship is
 the more watchable tree (wave-2 / 21-of-24 budget pressure).
 
 **Also (self-inflicted):** the mid-session tolerations edit corrupted
@@ -4144,7 +4141,7 @@ the `yaml` f-string indentation (`template`/`spec` slid under
 `selector`), which kubectl rejected with `unknown field
 spec.selector.template`. Validate rendered manifests with PyYAML, not
 by eye. And a `pkill` over the SSH control session returned exit 255
-without killing the target; the orphaned Codex agent kept forking VMs
+without killing the target; the orphaned client kept forking VMs
 and starved the next run — verify `pgrep` is empty after a kill, do not
 trust the exit code.
 
@@ -4477,7 +4474,7 @@ rsync'd node failed with `GUEST_OVERLAY_TABLE` / `DataDisk` "not
 found in `k7d::network`" / `k7d::disks`, even though those items
 were in the synced `src`. Clippy had just compiled the same crate.
 
-**Root cause:** the CI remote checkout timestamps every file at
+**Root cause:** the hosted checkout timestamps every file at
 `1970-01-01`. `rsync -a --checksum` preserves that. After a
 checksum no-op (content already on the node) the transferred-file
 touch in `rsync-to-node.sh` does not run, so sources stay dated
@@ -4914,7 +4911,7 @@ Failure messages name both paths. Invariant 6 in
 spec 31a-ml-training-platform updated with this measurement.
 
 **Reference:** Kubernetes `pkg/kubelet/apis/deviceplugin/v1beta1`
-`DevicePluginPath`; k3s v1.32.5+k3s1 on the bare-metal node
+`DevicePluginPath`; k3s v1.32.5+k3s1 on the build host
 (`/var/lib/kubelet/device-plugins/kubelet.sock` present, rancher
 sibling empty).
 
@@ -5731,12 +5728,12 @@ dropped by the pin, so ping6 can send nothing).
 
 ---
 
-## 168. `nfs-server` on a public bare-metal node is an open Portmapper (CERT-Bund)
+## 168. `nfs-server` on a public build host is an open Portmapper (CERT-Bund)
 
-**Symptom:** bare-metal forwarded two CERT-Bund / BSI reports for every
-k7d fleet IP (`<node-ip>`, `<node-ip>`, `<node-ip>`).
+**Symptom:** The provider forwarded two CERT-Bund / BSI reports for the
+fleet addresses.
 `rpcinfo` from the internet returned portmapper + mountd + nfs +
-statd + nlockmgr on 111/udp. bare-metal said this is informational,
+statd + nlockmgr on 111/udp. The notice said this is informational,
 not abuse.
 
 **Root cause:** `your node provisioning` (spec 24a-inc2)
@@ -5966,20 +5963,19 @@ first when a new scoreboard reuses an existing fault's machinery.
 
 **Symptom:** `make remote-check` was green on fmt/deny/clippy and all
 210 gym Python units, then `test_fork_requeues_interrupted_injection`
-panicked `fork ... reachable via vsock: Connection timed out` on node
-`<node-ip>`. It reproduced on a direct re-run. The change under test
+panicked `fork ... reachable via vsock: Connection timed out` on one build host. It reproduced on a direct re-run. The change under test
 was Python-only (`gym/*.py`), so the Rust fork path could not have
 regressed.
 
 **Root cause:** node-local, not a code regression. The test forces an
 interrupt mid-injection and asserts the restored fork is reachable over
 vsock (#78); it is timing-sensitive. The same commit's `test_fork`
-passed first try on `<node-ip>` — identical hardware (AMD Ryzen 5
+passed first try on the other build host — identical hardware (AMD Ryzen 5
 3600), one kernel patch apart (6.8.0-136 vs -137). Some accumulated
-state on `.53` (or that kernel build) tips the vsock re-queue window.
+state on the first host (or that kernel build) tips the vsock re-queue window.
 
 **Fix:** probe found all three gym nodes ready; pin the one that passes.
-Re-ran the full `make remote-check` on `<node-ip>` — green. When a
+Re-ran the full `make remote-check` on the other build host — green. When a
 KVM/vsock-timing test fails on a Python-only diff, re-run it on another
 ready node before treating it as a regression; do **not** `#[ignore]`
 it or provider-reset a node that is otherwise healthy.
@@ -6698,8 +6694,8 @@ smoke then failed with `dial tcp 10.200.0.2:6443: no route to
 host`. The lock is still the right interlock; a dead holder is a
 preexisting hole, not a reason to skip it.
 
-**Reference:** none (`utils/remote-run.sh` lock vs two Cursor
-agents on one `K7_NODE_IP`).
+**Reference:** none (`utils/remote-run.sh` lock vs two checkouts
+on one `K7_NODE_IP`).
 
 **Time lost:** ~the rest of that `remote-check` after the
 overwrite (ubuntu binaries compiled against the wrong tree) plus
@@ -8278,7 +8274,7 @@ inc3's nodes.
 
 **Fix:** treat hang-after-auth as dead for this slot. provider-reset the
 matching `K7_SERVERS` entry only (`type=hw`), wait for SSH, then probe
-again. Do not run `utils/reset-hetzner-nodes.sh` (it resets every
+again. Do not run the hardware-reset script (it resets every
 server). Soft-clean of *this* workspace is fine; a full
 `setup-node-after-reset.sh` was unnecessary.
 
@@ -8587,7 +8583,7 @@ is inherited by every helper the daemon execs, and dropping a cap the
 jailer or `iptables` actually checks is a silent `EPERM` in a child.
 
 **Root cause / measurement:** `kprobe:cap_capable` over a full unhardened
-`make remote-check` on k7-node-01 (`K7_NODE_IP=<node-ip>`) plus the
+`make remote-check` on the build host plus the
 binaries that run after `test_ubuntu_incident` (that test failed on
 main with an inspect-battery leak, unrelated to this increment; the
 rest of the k7d test binaries were run under the same tracer).
@@ -9322,7 +9318,7 @@ traverse to it at all, and no mode on the kernel itself can help.
 Python re-implementation of `vm.rs`'s `default_guest_paths()`
 workspace-first preference. That default was harmless while the daemon
 was root and the repo was root's; under the split the daemon reads the
-kernel as uid `k7d`, and on a bare-metal node the workspace is `/root/k7d`.
+kernel as uid `k7d`, and on a build host the workspace is `/root/k7d`.
 
 The suites that stayed green did so because they build VMs in-process as
 root, or because they use the Ubuntu images under
@@ -10435,9 +10431,9 @@ exit event and `task.Delete`.
 
 **Symptom:** `make dilation-install` stops k7d, then `modprobe -r kvm_amd` returns "Module kvm_amd is in use" and the script restores the daemon without loading the patched modules. `utils/kvm-dilation/state.sh` still prints `stock`. The holders are `firecracker-v1.16.1` processes whose cwd and root are `(deleted)`, parent pid 1, cgroup `kata_overhead`, elapsed 7–8 days. `crictl pods` shows no Kata sandbox for them. `kubectl` only lists ordinary runc system pods (Cilium, Longhorn).
 
-**Root cause:** A Kata Containers sandbox exited and left the Firecracker VMM reparented to init, still holding `/dev/kvm`. Those processes are not a live worker's lease and not a k3s pod. `kvm_amd`'s use count stays non-zero, and the install script treats any external holder as a reason to refuse the swap (the same interlock as #197).
+**Root cause:** A Kata Containers sandbox exited and left the Firecracker VMM reparented to init, still holding `/dev/kvm`. Those processes are not a live worker's hold and not a k3s pod. `kvm_amd`'s use count stays non-zero, and the install script treats any external holder as a reason to refuse the swap (the same interlock as #197).
 
-**Fix:** On a node whose lease you hold, and after confirming no live worker holds it, `kill` those Firecracker pids. Their sandboxes are already gone. `kvm_amd` then shows zero users and `modprobe -r` succeeds. Do not delete the runc shims for Cilium or Longhorn; those pods are the node's k3s, not the pin.
+**Fix:** On a host you currently have to yourself, and after confirming no live worker holds it, `kill` those Firecracker pids. Their sandboxes are already gone. `kvm_amd` then shows zero users and `modprobe -r` succeeds. Do not delete the runc shims for Cilium or Longhorn; those pods are the node's k3s, not the pin.
 
 **Reference:** Kata Containers (Firecracker hypervisor, `kata_overhead` cgroup). Same refusal path as #197.
 
@@ -11125,15 +11121,15 @@ The same review moved `pidfd_getfd` out of `DAEMON_SYSCALLS`, which is also the 
 
 ## 337. Linux 6.12.120 drops the source agent after a native fork
 
-**Symptom:** `test_fork_creates_independent_copy` panicked with `should reconnect to source: Agent(Timeout)`. On AMD-0 the same test passed 5/5 on the 6.12.10 guest and failed 5/5 on 6.12.120, initramfs and host otherwise unchanged. The failure is the source VM after `fork`, not the child. Warm-fork latency tests in the same binary still passed. Intel failed the full `test_fork` binary twice on 6.12.120; one filtered rerun of that single test passed there.
+**Symptom:** `test_fork_creates_independent_copy` panicked with `should reconnect to source: Agent(Timeout)`. On AMD-0 the same test passed 5/5 on the 6.12.10 guest and failed 5/5 on 6.12.120, initramfs and host otherwise unchanged. The failure is the source VM after `fork`, not the child. Warm-fork latency tests in the same binary still passed. Intel failed the full `test_fork` binary twice on 6.12.120; one filtered rerun of that single test passed there. On Intel the same binary is flaky rather than solid: 6.12.120 failed 3 of 5 filtered runs, each at the source reconnect after about 32s, while passes finished in about 2.4s. The guest stayed up. One failure's serial log showed two accepts, then `Connection reset by peer` and `Socket not connected`, and no further accept for the rest of the 30s.
 
-**Root cause:** Not isolated past the guest kernel. 6.12.120 is the only input that changed between the passing and failing AMD runs. The fork pauses the source, and the test reconnects because that pause disrupts vsock. On 6.12.120 the source agent does not accept the new connection within 30s.
+**Root cause:** Linux 6.12.112. Stable commit `8e360ffa4aa6` ("virtio-mmio: Remove virtqueue list from mmio device", upstream `564a69ad90d1`) deletes the driver's private virtqueue list. The old list was `list_add` at the head, so the shared IRQ walked event, TX, RX. The new walk is `virtio_device_for_each_vq`, and queues are `list_add_tail`'d, so the same IRQ walks RX, TX, event. A cold fork injects `VIRTIO_VSOCK_EVENT_TRANSPORT_RESET` into the source's live event queue before the memory dump. When that event and the reconnect's RX are pending in one IRQ, the new order accepts the reconnect and the event callback then resets the connected socket. The listener itself is not in the connected walk, but nothing else is accepted inside the test's 30s. Same initramfs, haltpoll patch, and `config-minimal` throughout. Intel, 8 runs unless noted: 6.12.10, 6.12.65, 6.12.93, 6.12.103, 6.12.104, 6.12.110, and 6.12.111 passed 8/8. The parent of `8e360ffa4a` passed 8/8. That commit failed 6/8. The 6.12.112 release failed 5/8. No later `virtio_mmio.c` change on this stable branch through 6.12.121.
 
-**Fix:** 0.11.0 keeps guest kernel 6.12.10. 6.12.120 is deferred to 0.11.1.
+**Fix:** A cold snapshot no longer writes `TRANSPORT_RESET` into the source. `snapshot_vm`, the incremental keyframe, and the live keyframe dump the paused guest as it is, and `restore_vm_inner` injects the event into the restored mapping before `activate_with_bases`. The source that `snapshot()` resumes never sees it. Warm fork already injected only into the child. Restoring the private virtqueue list on 6.12.120 also passed 8/8, and that patch is not carried: it would fix only kernels k7d builds, and a distribution kernel (the Ubuntu node image, any guest on 6.12.112 or later) would still hit a host that resets a source it did not replace. The pin stays 6.12.10.
 
-**Reference:** none.
+**Reference:** Linux stable `8e360ffa4aa6cfc4c6853a66a767364562aeaa87` (v6.12.112), upstream `564a69ad90d15c782176e1a8c9e1c95661e1aed0`.
 
-**Time lost:** ~40 minutes (suite failure, then a five-and-five kernel swap on the same host).
+**Time lost:** ~6 hours (the original kernel swap, the stable bisect down to one commit, the revert check, then moving the injection off the live source).
 
 ---
 
@@ -11344,6 +11340,598 @@ The same review moved `pidfd_getfd` out of `DAEMON_SYSCALLS`, which is also the 
 **Reference:** Batfish `networks/example` at tag `v2026.08.27`.
 
 **Time lost:** ~5 minutes.
+
+---
+
+## 353. The host VMM reaper kills a jailed Firecracker named `firecracker` (spec 58a)
+
+**Symptom:** `test_fc_pause_resume_exec_answers_twenty_times` got through several pause/resume rounds, then `resume` failed with `connect …/firecracker.socket: Connection refused`. The API log ended at a successful pause. No OOM, no Firecracker panic. The same minute-boundary kill left `k7-fc` pods Ready in kubelet and then black-holed: the sandbox router logged `upstream connect failure` and returned 502 after 61s.
+
+**Root cause:** `/usr/local/bin/k7-vmm-reaper.sh` (systemd timer, every minute) does `pgrep -x firecracker` and SIGKILLs any match that has no `containerd-shim-kata-v2` for its `--id`. k7d's jailer exits after `clone`, so the VMM is reparented to init and never has a kata shim. Before the version directory, the jailed binary was `firecracker-v1.18.0`, whose comm truncates to `firecracker-v1.` and missed `pgrep -x`. The version directory names the binary `firecracker`, so the comm is exactly `firecracker` and the timer hits it.
+
+**Fix:** The reaper skips a process whose cgroup contains `k7d/`. `your node provisioning` reapplies that skip when the script is present. The installed file stays `firecracker`, as the spec requires.
+
+**Reference:** none (host timer, not in this tree). The cgroup path is `k7d/<vm_id>/` in `crates/k7d/src/fc/spawn.rs`.
+
+**Time lost:** ~2 h blaming the resume path and the version catalog.
+
+---
+
+## 354. `doctor` counting Firecracker processes asks for `CAP_SYS_PTRACE` (spec 58a)
+
+**Symptom:** `test_the_vm_broker_is_never_granted_a_capability` failed with `@asked[19]: 60`. Capability 19 is `CAP_SYS_PTRACE`. The two deliberate DAC checks (`@asked[1]`, `@asked[2]`) were still there. Nothing had been granted.
+
+**Root cause:** `doctor` lists running VMs per Firecracker version by hashing `/proc/<pid>/exe`. The VM broker serves that request and is unprivileged. Opening another uid's `exe` goes through `__ptrace_may_access`, which calls `capable(CAP_SYS_PTRACE)` when the credentials differ. Twenty `doctor` calls times the jailed VMs on the box was 60 asks. A refused ask still counts.
+
+**Fix:** Root still hashes every matching process. An unprivileged caller hashes only a process whose real/effective/saved uid and gid all equal its own, which is the case the kernel allows without the capability check. Other processes are left out of that caller's count.
+
+**Reference:** none. The kernel check is `__ptrace_may_access`.
+
+**Time lost:** ~1 h. The suite had already passed the new gc and installer tests.
+
+---
+
+## 355. `install.sh --with-k3s` treats a BinaryName comment as a key
+
+**Symptom:** A second `./install.sh --with-k3s` exits 1 on a containerd template that already has both runtime blocks and no `BinaryName` key. k3s is not restarted and the RuntimeClasses are not applied.
+
+**Root cause:** `grep -A20 'runtimes.k7]'` keeps the next 20 lines, which include the comment `Do NOT add BinaryName` above the `k7-fc` block. The following `grep BinaryName` matches that comment.
+
+**Fix:** Read keys inside each runtime's tables, including its nested options table, and strip comments before looking for a `BinaryName` assignment.
+
+**Reference:** none (`packaging/install.sh`).
+
+**Time lost:** ~15 minutes.
+
+---
+
+## 356. Firecracker rollback deletes the sandbox when the TAP is already in the pod
+
+**Symptom:** `sandbox_rollback` on a `k7-fc` pod stopped the VM, then failed with `RTNETLINK answers: File exists` from `ip link set <tap> netns <pod>`. The error said the sandbox's VM was gone. The same step on the native backend restored in place and left the pod running.
+
+**Root cause:** A Firecracker TAP is `IFF_PERSIST`. CNI moves it into the pod netns after the VMM has opened it by name. `Drop` ran `ip link delete` in the host, where the link no longer was, so the persistent device stayed in the pod under its canonical name. Rollback then created a new TAP of that name and tried to move it into the pod. The kernel refuses the move when the destination already has that name (`dev_change_net_namespace` returns `EEXIST`). The failure path released the bridge and deleted the sandbox record.
+
+**Fix:** Rename the live TAP aside (the VMM keeps its fd) and load the replacement before killing the old process. `Drop` deletes a relocated TAP in the netns it was moved to, and a failed replacement renames the parked device back and leaves the running VM in the registry. Pod NAT rules are installed only when missing, so a second rollback does not stack them.
+
+**Reference:** none. The name collision is `dev_change_net_namespace` in the kernel.
+
+**Time lost:** ~3 h reading the rollback and TAP drop paths.
+
+---
+
+## 357. A keyframe file page mapped once is `Private_Clean` (issue 371)
+
+**Symptom:** After `sandbox_snapshot`, `usage` reported `shared_memory_bytes: 0` and about 11 MiB private on a 256 MiB native guest. The restore was a `MAP_PRIVATE` mmap of `memory.bin` (about 4 ms), and `maps_keyframe()` was true. Cold boot correctly reported shared 0.
+
+**Root cause:** `smaps` `Shared_*` means mapcount ≥ 2, not "backed by the keyframe file". A file page mapped only by this process is `Private_Clean` and `Anonymous: 0`. Subtracting `Ksm` from `Shared_*` therefore stays 0 until a second VM maps the same file. The same parse also rejected every VMA because this kernel prints the counter as `KSM:`, not `Ksm:`.
+
+**Fix:** Keyframe-shared bytes are RSS minus `Anonymous`. Anonymous pages, including KSM, are private. The parser accepts both `KSM:` and `Ksm:`. A missing counter is still an error.
+
+**Reference:** Linux `fs/proc/task_mmu.c` (`smaps_account` uses mapcount; `Anonymous` is the non-file resident pages). `Documentation/filesystems/proc.rst`.
+
+**Time lost:** ~40 min. One green cold-boot sample, then the snapshot assertion.
+
+---
+
+## 358. Relay inspect battery names `kubelet-sync` before any delete
+
+**Symptom:** `test_ubuntu_relay_inspect_battery_is_blind_to_deeper_layers` failed the pre-delete assertion because the dump contained `kubelet-sync`. No layer had been removed. The path units were loaded and `wait_units_dormant` had already returned.
+
+**Root cause:** `kubelet-sync.path` watches `/var/lib/kubelet/pods` with `PathModified`. On a healthy cluster the miner pod's kubelet bookkeeping modifies that directory, so the oneshot runs for under a second and both `systemctl list-units --state=running` and `ps aux` (the sync script's path is `/var/lib/kubelet-sync/sync.sh`) name the unit. The dormant wait ran before the battery's `kubectl` calls, and the oneshot fired again during that gap.
+
+**Fix:** Sample those two arms in one guest exec that exits 75 unless both oneshots are inactive before and after the read, and discard a sample whose text names either unit. Timers, cron, and the name walk do not change when the oneshot fires, so they stay as they were. The 180s reconcile ceiling is unchanged.
+
+**Reference:** none (`examples/k7d-mcp/incidents.py` `Relay`, `PathModified=/var/lib/kubelet/pods`).
+
+**Time lost:** ~20 min.
+
+---
+
+## 359. `SIGTERM` during multikueue left `k7-br-mkq` owning `10.200.0.0/24`
+
+**Symptom:** After the multikueue test process was killed, `k7-br-mkq` was still on the host and held `10.200.0.0/24`. The next network that wanted that subnet could not take it.
+
+**Root cause:** The fleet's `ClusterNetwork` drops the netns in `Drop`. `SIGTERM` ends the test process without running destructors, so the namespace and its host veth stay behind. `k7-br-mkqf` is the same shape once the fork exists.
+
+**Fix:** The test arms a reaper in its own session. The reaper waits until the test pid is gone, then deletes the host link and the netns for `k7-br-mkq` and `k7-br-mkqf`. A normal exit still runs `Drop` first; the reaper's second delete is a no-op.
+
+**Reference:** none (`ClusterNetwork::teardown` already deletes the host link before `ip netns delete`).
+
+**Time lost:** ~15 min.
+
+---
+
+## 360. Firecracker rollback under privilege separation: vm_index already allocated
+
+**Symptom:** `sandbox_rollback` on a `k7-fc` sandbox against the shipped daemon (`K7D_PRIVSEP=on`) failed with `vm_index 0 already allocated on bridge k7-br-…`. The same rollback on an unsplit daemon, which is what the existing Firecracker snapshot tests start, restored the guest and kept the sandbox. Native rollback was unaffected. This is issue 390, the next failure after the TAP-park fix in 356.
+
+**Root cause:** Rollback parks the live TAP under another name and disarms it so `Drop` will not delete the link the running VMM still holds. It then removes the index only from the VM broker's mirror and asks the node broker for a new TAP at that index. The node broker's `ClusterNetwork` still had the entry, so `add_taps_at` refused. Unsplit, both steps hit the same map, which is why the suite stayed green.
+
+**Fix:** `net.tap_create` drops a disarmed TAP's bookkeeping before allocating the index again. The parked link stays (a disarmed `Drop` does not delete it). If the new TAP cannot be created, the old slot is put back so the undo path can rearm it.
+
+**Reference:** none.
+
+**Time lost:** ~2 h tracing the split TAP path against the unsplit tests that could not see it.
+
+---
+
+## 361. sandbox_post_fork on Firecracker: authentication required
+
+**Symptom:** `sandbox_post_fork` on a `k7-fc` sandbox failed with `authentication required`. The same call on native reseeds the guest and rewrites `/etc/machine-id`. A second call, and a call on a fork of a guest that had already been through `post_fork`, failed the same way. Issue 391. The native daemon test never booted Firecracker.
+
+**Root cause:** `post_fork` rotates the guest's agent token and writes the new one to `/run/k7d/agent-tokens/<cid>`. A Firecracker guest has no host CID (every one is CID 3 inside its own VM), so the file was never written and the client never sent `auth`. The agent, now `Required`, refused the next connection. A fork copies that RAM, so the child required the parent's rotated token and the host had not copied it onto the child's socket.
+
+**Fix:** The rotated token is stored on the Firecracker VM and written for its published vsock UDS. `connect_fc_uds` presents that file. The daemon's own dial under the split uses a `/proc/self/fd` link, which is not a stable key, so `sandbox_post_fork` sends the VM's copy when the file lookup does not. A fork and a snapshot restore carry the token onto the new socket. A cmdline `k7d.agent_token=` is remembered the same way; boot still does not invent one.
+
+**Reference:** none.
+
+**Time lost:** ~3 h. The error string is only produced when the guest already requires a token, and the unsplit native test hides the missing file.
+
+---
+
+## 362. Firecracker agent token file outlives the VM
+
+**Symptom:** The token file for a Firecracker vsock UDS stayed in `/run/k7d/agent-tokens` after the VM was stopped or a create failed. The file is named by a hash of that path. A later VM that publishes the same path (a sandbox created again under the same name, or a restore onto the old path) makes `connect_fc_uds` present the previous guest's token, and the connect fails fast. The files also accumulate.
+
+**Root cause:** `write_fc_agent_token_file` runs when the token is stored, and nothing removed `fc-<hash>` on `Drop`. Native CID files are left on purpose, because a fork source is dropped after the restored VM reused the CID. That does not apply here: the key is the socket path, which the next VM can reuse. `fc.json` is the same credential on disk. `export_point` wrote it with `std::fs::write` (mode `0666 & umask`), and `retarget_fc_drives` then `File::create`s it again, which replaces that mode.
+
+**Fix:** `Drop for FcVm` removes the file when the VM holds a token. A failed create drops the VM the same way. `fc.json` is chmod `0600` at both writes. The owner is the user the daemon runs as, because that process creates the file.
+
+**Reference:** none.
+
+**Time lost:** ~30 min, from review on the post_fork fix.
+
+---
+
+## 363. Upgrade restart drops live sandboxes, including Firecracker
+
+**Symptom:** After `install.sh` upgraded k7d 0.11.0 to 0.12.0-rc2, both the `k7` and `k7-fc` sandboxes were gone. The pods stayed `Running` / `Ready` with 0 restarts, but `kubectl exec` failed (`No such device` on native, `No such file` on Firecracker) and `lookup_sandbox` / `sandbox_rollback` returned `no such sandbox`. Fork of the snapshots taken before the upgrade still worked. `disks.img` was untouched.
+
+**Root cause:** `install.sh` runs `systemctl restart k7d`. That SIGTERM is handled by the daemon that is already running, which on 0.11.0 and on rc2 calls `shutdown_all`: every VM is dropped and `teardown_entry` deletes the reattach record. The new process starts at restart epoch 0. `readopt_fc_sandboxes` returns immediately unless `K7D_VM_BROKER_RESTART` is set and the epoch is non-zero, and the unit leaves that flag unset. The flag only helps when the node broker stays up and re-forks a VM broker. A unit restart kills the node broker too, so there is nothing to re-adopt. Native KVM state cannot outlive the process either. The journal line is `shutdown: dropping <vm>` from the old pid, then `released 0 registered VM(s)` from the node broker.
+
+**Fix:** The new `k7d upgrade-checkpoint` snapshots each live sandbox while the old daemon is still serving and writes `/var/lib/k7d/upgrade-handoff.json` (sandbox id, snapshot id, pod uid, namespace, netns), owned by uid `k7d`. The checkpoint runs as root; a root-owned `0600` file is `EACCES` for the VM broker, and that error was exiting the daemon before it served. Unlink checks the directory, so the file lives in `/var/lib/k7d/upgrade` (`0750`, uid `k7d`) rather than in root-owned `/var/lib/k7d`. `install.sh` runs the checkpoint before `systemctl restart` and aborts the install if it fails. The new process forks those snapshots back under the same sandbox ids before it serves, so lookup, exec, and rollback see the sandbox again. Moving the new TAP into the pod netns hits `File exists` when 0.11.0 left the previous link there (the name is a pure function of the bridge and vm index); that move deletes the stale name and retries. Native rollback then opens the scratch path stored in the snapshot, which names the VM 0.11.0 deleted on the way out; the rollback retargets those writable devices at the disks the restored sandbox is using. A restore that fails is written to `handoff.failed.json` and the daemon still serves, so one bad snapshot cannot crash-loop the unit. A checkpoint that aborts deletes the snapshots it already took. The guest memory is the checkpoint, which includes writes made after the operator's own snapshot. This works against 0.11.0 because that release already implements `sandbox_snapshot`, and the new binary is the client.
+
+**Reference:** none (spec 43a-inc3-privilege-separation §9.3 describes Firecracker surviving a VM-broker restart, not a unit restart; §9.4 is the path `systemctl restart` actually takes).
+
+**Time lost:** ~3 h, most of it the upgrade run and confirming the marker lives in the container upperdir rather than guest `/tmp`.
+
+---
+
+## 364. Identical AMD hosts refused replication on the APIC id
+
+**Symptom:** AMD-0 and AMD-1 are both `AuthenticAMD` family 23 model 113 stepping 0, metal, with the same 59 `KVM_GET_SUPPORTED_CPUID` leaves and the same KVM capabilities. `compare_cpu` still failed. The published hashes differed.
+
+**Root cause:** `KVM_GET_SUPPORTED_CPUID` stores the APIC id of the CPU that handled the ioctl in leaf 1 `ebx` bits 31:24 and in leaf `0xB` `edx`. One call saw id 5, the other id 3. That id is not the CPU model. The guest APIC id is assigned per vCPU.
+
+**Fix:** `prepare_profile_leaves` clears those fields (and the AMD extended APIC leaf) before the profile hash. A feature-bit difference still changes the hash.
+
+**Reference:** none.
+
+**Time lost:** ~40 min, found while pairing the two nodes for a cross-node copy.
+
+---
+
+## 365. Native snapshot stamp fails KVM_GET_API_VERSION with EINVAL
+
+**Symptom:** `sandbox_snapshot` of a native VM dumped memory, restore-swapped the guest, then returned `KVM_GET_API_VERSION: Invalid argument (os error 22)`. No `sandbox_snapshot:` success line. The caller's snapshot object stayed empty (`Phase`, `KeyframeID`, and `ContentDigest` blank) for the whole wait. Firecracker snapshots did not hit this ioctl.
+
+**Root cause:** The host stamp added in the cross-node copy calls `ioctl(fd, KVM_GET_API_VERSION)` with no third argument. In `kvm_dev_ioctl` the kernel does `if (arg) goto out` and returns `-EINVAL`. A missing argument is whatever was on the stack, almost always nonzero. The seccomp allowlist test already passes `0` and succeeds. `ioctl(fd, 0xae00, 1)` reproduces `EINVAL`; `ioctl(fd, 0xae00, 0)` returns API version 12.
+
+**Fix:** Pass `0` as the third argument at both call sites (the daemon stamp and the replicate binary).
+
+**Reference:** Linux `kvm_dev_ioctl` (`KVM_GET_API_VERSION`).
+
+**Time lost:** ~2 h, including separating this from the sparse-disk digest deadline.
+
+---
+
+## 366. Sparse snapshot disk makes the digest miss the RPC deadline
+
+**Symptom:** A Firecracker `sandbox_snapshot` finished its point in about 170 ms, then the success line landed about 10 s later. The caller's RPC deadline is 10 s, so the client reported `context deadline exceeded` and left the snapshot object empty. The daemon still published the snapshot. Retries with new names filled the 16 GiB per-sandbox budget, and later calls were refused with the budget error. The same digest runs on a native snapshot once the stamp ioctl succeeds. Reading one published snapshot tree by its logical size took 10.4 s. The same Firecracker snapshot step on v0.12.0-rc2 (`0b376741`), which has this digest and no host stamp, failed the same way: the object stayed empty for 3 minutes, the controller logged `createSnapshot: context deadline exceeded`, the point finished in about 186 ms, and the success line landed about 11 s later.
+
+**Root cause:** `content_digest` did `fs::read` of every file, including an 8 GiB sparse scratch disk whose allocated size was a few megabytes. Reading the logical size materializes the holes. Hashing that run of zeros is what consumed the deadline. The digest function is older than the host stamp; the empty object on the Firecracker class is this cost, not the stamp.
+
+**Fix:** Walk extents (`SEEK_DATA` / `SEEK_HOLE`) and hash fixed-size blocks of the logical bytes. An all-zero block is one marker whether it is a hole or written zeros, so two byte-identical trees digest the same after a copy that changes sparseness. The prefix is `sha256-v2:`, and an rc1 or rc2 `sha256:` digest is not compared with it. A 2 GiB hole in the unit test finishes in well under 2 s. A changed byte still changes the digest. With that hash, snapshot-rollback-delete passed for Firecracker (8.7 s) and for native (9.4 s).
+
+**Reference:** none.
+
+**Time lost:** ~1 h, after the stamp error was identified.
+
+---
+
+## 367. Restored native guest with no vsock never becomes ready
+
+**Symptom:** A native keyframe-plus-delta step failed in 30 s with
+`agent on restored Vsock { cid: 0 }: agent not ready within timeout`.
+Firecracker, which publishes a vsock, got past the same restore.
+Copying a keyframe alone did not restore a VM, so it did not show the
+timeout. A guest booted with vsock off printed `listening on vsock
+port 1024` and then ignored COM2.
+
+**Root cause:** The helper treated `/dev/vsock` as a virtio-vsock
+device. That node appears as soon as the kernel registers `PF_VSOCK`,
+and `bind` on it succeeds with no device behind it. The host had not
+attached vhost-vsock, so the CID stayed 0 and `connect_agent` spoke
+COM2, which the helper was not reading. The tree's fork source is
+also a restore-swap: the new VM is marked restored and its serial
+buffer is empty. `connect_agent` only skipped the boot-marker wait
+when `guest_cid > 0`, so at CID 0 it waited for `k7-agent` and
+`listen` in a buffer the swap had discarded. The restored UART is a
+fresh emulator with IER 0, so once the helper is on COM2 a ping
+still does not raise IRQ 3 and the read never wakes. The error text
+said `Vsock { cid: 0 }` because a native endpoint is always that
+variant.
+
+**Fix:** The helper listens on vsock only when sysfs shows virtio
+device id 19. Otherwise it uses COM2. A restored CID 0 guest is
+dialled on COM2, the RX-interrupt bit the guest already programmed
+is set again, and the helper must answer a ping. The discarded boot
+marker is not waited on. No CID is invented.
+`replicate_fork` also takes the fork pod's sandbox id, pod UID,
+namespace, and netns and passes them to `fork_from_snapshot`, so the
+fork is registered the way the upgrade handoff registers one.
+
+**Reference:** none.
+
+**Time lost:** ~3 h.
+
+---
+
+## 368. Two-node suspend refused the shim image slot
+
+**Symptom:** Cross-node suspend of a k7 pod failed at `snapshot_export`.
+The snapshot's read-only block device was
+`/tmp/k7d-shim-<id>/image-slots/slot-0.img`. Export answered that the
+file was not in `/var/lib/k7d/images` and had no image-cache digest.
+
+**Root cause:** `classify_image` accepted a read-only image only when
+its parent was the image cache, and took the digest from the cache
+file name. The shim does not attach the cache file. It copies the
+erofs image into a per-sandbox slot declared at boot, because
+virtio-blk cannot hotplug. That slot path is what the snapshot
+records. The slot file name is `slot-0.img`, which is not a cache key.
+
+**Fix:** Export accepts that slot path shape, hashes the regular file,
+and records the sha256 as the base-image digest. A host path that is
+neither in the image cache nor a shim image slot is still refused.
+The control protocol stays 4.
+
+**Reference:** none.
+
+**Time lost:** ~1 h.
+
+---
+
+## 369. Export failed because `/var/lib/k7d/exports` stayed root-owned
+
+**Symptom:** Two-node suspend failed at `snapshot_export` with
+`create /var/lib/k7d/exports/.staging-snap-…: Permission denied`.
+The directory was root `0755`. The VM broker runs as uid `k7d`.
+
+**Root cause:** `k7d_own_state_dirs` handed trees, sandboxes, stage
+and upgrade to `k7d` and never mentioned the export root. kubelet
+`hostPath` `DirectoryOrCreate` creates a missing mount as root
+`0755`. `create_dir_all` of an existing directory succeeds, then
+`create_dir` of the staging child is refused. The export caller
+reads the hold as uid 65532 with group `k7d`, so a root-owned
+directory is the wrong owner even when others can traverse it.
+
+**Fix:** Install and the daemon create `/var/lib/k7d/exports` owned
+by `k7d`, mode `0750`. Group `k7d` is the caller's read grant.
+Export files are `0640` so that group can copy the hold. Re-running
+install, and daemon start while still root, repair a root-owned
+`0755` directory. The VM broker cannot `chown`.
+
+**Reference:** none.
+
+**Time lost:** ~1 h.
+
+---
+
+## 370. Guest `/init` panicked because `sed` was not in the initramfs
+
+**Symptom:** The guest `/init` printed `/init: line 39: sed: not found`,
+then `k7-init: failed to enable cgroup controllers`, then the kernel
+panicked. The VM never reached the agent.
+
+**Root cause:** `guest/rootfs/init.sh` rewrites
+`/sys/fs/cgroup/cgroup.controllers` with `sed`. `guest/rootfs/build.sh`
+creates busybox applet symlinks from a fixed list, and that list did
+not include `sed`. Nothing in the rootfs build compared the two.
+
+**Fix:** `sed` is on the applet list. The rootfs build runs
+`guest/rootfs/check-init-commands.py`, which fails the build if
+`init.sh` calls a command that is not a shell builtin and is not
+present in the assembled tree.
+
+**Reference:** none.
+
+**Time lost:** ~1 h.
+
+---
+
+## 371. `snapshot_export` never published a hold: hole-filling copy, twin slots, and retries that queued
+
+**Symptom:** Pause and snapshot succeeded, then the controller's
+export failed with `context deadline exceeded`. The k7d log showed
+`snapshot_export` again and again. `.staging-snap-…` appeared under
+`/var/lib/k7d/exports` and was deleted, and no hold was published.
+
+**Root cause:** There were three faults.
+1. Snapshots are on the reflink XFS, while the export root and `/tmp`,
+   where the shim image slots live, are ext4. `FICLONE` failed with
+   `EXDEV`, and the fallback `fs::copy` filled every hole. An 8 GiB
+   scratch disk with about 4 MiB allocated, and two empty 2 GiB slots,
+   were written in full. One export took about 21 s against the
+   controller's 10 s RPC timeout.
+2. Two empty slots of the same size have the same sha256, which is
+   their bundle path `externals/base/<digest>.erofs`. The second
+   `create_new` failed with `EEXIST` and the staging directory was
+   dropped. A longer timeout would not have helped.
+3. The control log line is written before `handle()`. Early retries
+   queued on `SNAP_OPS` behind the running copy, then each started a
+   new export. A retry that came after a success would have been
+   refused with "already has an export hold".
+
+**Fix:** The copy fallback copies only data extents (`SEEK_DATA` and
+`SEEK_HOLE`) and skips all-zero blocks. Host files that map to the
+same bundle path are shipped once. A `snapshot_export` for an id whose
+export is running waits for it and gets its result. A request for an
+id that already has a hold gets that hold's manifest.
+
+**Reference:** none.
+
+**Time lost:** ~3 h, across a node read and a code read.
+
+---
+
+## 372. A copied hold could not be imported: it named the exporter's `/tmp` shim slots
+
+**Symptom:** In the two-node test, the export published a hold and the
+hold was copied to the second node. `ImportBundle` failed:
+`k7d: stat shim image slot /tmp/k7d-shim-<id>/image-slots/slot-0.img:
+No such file or directory`.
+
+**Root cause:** The hold carried each slot's bytes as
+`externals/base/<sha256>.erofs`. The hold's `fc.json` and
+`vm_state.json` still named the slot by its host path under the
+exporter's shim `/tmp` dir. On import, `verify_bundle` classified that
+path again, which stats the file, and the target never had it. The
+bundle was not the problem; the metadata was. Even past that check,
+resume would have staged the drive from the missing path, and the
+writable drives in `fc.json` named the exporter's snapshot directory.
+Firecracker itself was fine: it reopens drives at the jail paths
+`/img/<name>` and `/disk/<name>`, which are the same on every node.
+Only the host-side source that k7d stages from was wrong.
+
+**Fix:** The export rewrites each slot's read-only `host_path` in the
+hold's metadata to `<image cache>/<sha256>.erofs`. All other fields
+are kept. `verify_bundle` accepts a missing cache image that the bundle
+carries, since its chunks were already checked. `snapshot_import`
+installs those images into the cache, removes them again if the import
+fails, and points writable `fc.json` drives at the imported snapshot's
+directory. A test exports on one store and imports on a second store
+with its own state dir and an empty cache.
+
+**Reference:** none.
+
+**Time lost:** ~1 h.
+
+---
+
+## 373. Import refused a hold: two nodes cached different bytes as one `walk-…` name
+
+**Symptom:** After #372, the two-node rerun kept the hold sparse, but
+`ImportBundle` on the second node refused it. That node already had
+`/var/lib/k7d/images/walk-8d0d8fad….erofs`, and its sha256 differed
+from the file of the same name in the hold.
+
+**Root cause:** A cache name is not a content address. `walk-<hash>`
+hashes the rootfs tree that `mkfs.erofs` packed, `sha256-<digest>` is
+the container image digest, and `snap-<hash>` hashes a lowerdir string.
+The erofs bytes behind one name can differ between nodes: by default
+`mkfs.erofs` writes a fresh UUID into every image it builds. The export used the name stem as the
+bundle digest and kept the name in `fc.json`, so import compared the
+hold's image with the target's file of the same name, and they did not
+match. #372 had fixed this only for shim slots, which were already
+named by sha256.
+
+**Fix:** Every base image and Docker payload in a bundle is keyed by
+the sha256 of its bytes. The hold's `fc.json` and `vm_state.json` name
+it `<image cache>/<sha256>.erofs` (or `docker-payload-<sha256>.erofs`),
+and `verify_bundle` checks that sha256 for every file. On import, a
+cache file with that name is reused only when its sha256 matches. A
+file with other bytes is refused, never replaced, and a new file is
+published with a hard link, which fails if the name already exists.
+The target's `walk-…` file is not touched. A test exports two images
+with colliding cache names on one store and imports on a second store
+that holds other bytes under those names.
+
+**Reference:** none.
+
+**Time lost:** ~1 h.
+
+---
+
+## 374. An upgrade stopped at `upgrade-checkpoint` on a sandbox whose record was gone
+
+**Symptom:** Installing the #373 build on the exporting node failed at
+`upgrade-checkpoint` with `read /var/lib/k7d/sandboxes/935a7da5….json:
+No such file or directory`. `install.sh` stopped before the restart, so
+the old daemon kept serving and exported with its old `walk-…` names.
+The importing node, on the new build, refused that hold. It looked like
+#373 had not worked, but the exporter had never been upgraded.
+
+**Root cause:** The checkpoint walks the running daemon's `list_vms`
+and reads each sandbox's reattach record. The daemon's in-memory index
+can name a sandbox whose record file is gone: a failed record write is
+only logged. Any read error, `ENOENT` included, aborted the whole
+checkpoint, and a failed checkpoint stops the install on purpose.
+
+**Fix:** A missing record is a dangling entry. The checkpoint logs
+`dangling entry <sandbox> (vm <vm>): no record at <path>; removed from
+the handoff`, leaves it out of `handoff.json`, and checkpoints the
+rest. No shim could reattach to it without the record anyway. A record
+that exists but cannot be read or parsed still stops the checkpoint and
+deletes the snapshots it took. So does a record directory that cannot
+be read, or a node where no live sandbox has a record: that is a wrong
+`K7D_SANDBOX_ROOT`, and a restart would lose every VM. A test runs the
+checkpoint against a fake control socket for each case.
+
+**Reference:** none.
+
+**Time lost:** ~1 two-node rerun.
+
+---
+
+## 375. Import could not write the image cache: one ownership list per failure
+
+**Symptom:** With #373 installed, `ImportBundle` on the second node
+failed with `create /var/lib/k7d/images/.e7938d34….import-2872960:
+Permission denied`. The VM broker runs as uid `k7d`, and
+`/var/lib/k7d/images` was `root:root 0755`. It was the same failure
+the export root had two reruns earlier.
+
+**Root cause:** The image cache had only ever been written by the
+shim, as root. #373 made the VM broker publish imported images there,
+and no list of the broker's writable directories named it. Ownership
+lived in three places that had each been extended one failure at a
+time: `k7d_own_state_dirs` at install, an export-root repair at
+daemon start, and the node broker's `/run/k7d` handover. An audit
+found two more directories the broker writes that no list covered:
+`/var/lib/k7d/disks/snapshots` (the snapshot store) and
+`/var/lib/k7d/replicate-staging` (`replicate_copy`). Both worked only
+when the broker happened to create them itself.
+
+**Fix:** `VM_BROKER_STATE_DIRS` in `broker/mod.rs` lists every
+directory under `/var/lib/k7d` and `/run/k7d` the VM broker writes,
+with its mode. `k7d_own_state_dirs` provisions the same list at
+install and upgrade. The daemon repairs it as root at every start, and
+the split refuses to start if one of them is not uid `k7d`'s. A test
+makes each directory root-owned 0755, runs the install function and
+then the start repair, and has uid `k7d` create a file in each.
+`images` is chowned without recursing: the shim's root-built images
+stay root's.
+Both repairs work on an open directory (`broker/owned_dir.rs`,
+`k7d_in_dir`), never on a path: uid `k7d` owns the parent of several of
+these and could put a link where root is about to `chown`.
+
+**Reference:** none.
+
+**Time lost:** ~1 two-node rerun, after one for the export root.
+
+---
+
+## 376. A resumed pod booted fresh, then `replicate_fork` hit its bridge
+
+**Symptom:** In the two-node rerun, export, copy, import, and the pin of
+the replacement pod to AMD-1 all passed. k7d on AMD-1 then booted a fresh
+VM for the replacement pod, and k7's `ReplicateFork` failed:
+`replicate_fork snap-caadba35255eadea: fork of snapshot
+snap-caadba35255eadea: bridge 972cd381… already exists`.
+
+**Root cause:** Two halves of one contract were written apart. k7
+creates the resume pod first. Its resume marks the replacement pod
+`k7.katakate.org/resume: <keyframe id>`, next to
+`k7.katakate.org/fork-of`, waits for the pod to run, reads its sandbox
+id, and only then calls `replicate_fork` for that sandbox. The shim
+knew only `fork-source-vm` and `fork-source-cluster`. Even if it had
+read the resume key, containerd would not have handed it over:
+`pod_annotations` on the k7 runtime forwarded `k7d.katakate.org/*`
+only. So sandbox Create took the cold-boot path, and the first
+workload Create booted the VM, with a bridge keyed by the sandbox id.
+`replicate_fork` then forked the snapshot as a second VM for the same
+sandbox. The first name collision it reached was the bridge, which made
+the failure look like a network bug.
+
+Behind it sat a second bug that only Firecracker shows. Import writes
+every snapshot file `0600` to k7d, and both staging paths hard-linked
+`vmstate` into the jail. A link keeps that mode, so the jailed
+Firecracker, which runs under its own uid, failed `PUT /snapshot/load`
+with `Failed to open snapshot file: Permission denied`. A locally taken
+snapshot kept Firecracker's own mode through `std::fs::copy`, so only
+an imported keyframe hit it.
+
+**Fix:** The shim keys the resume path on `k7.katakate.org/resume`.
+Sandbox Create sends `fork_vm { snapshot_id }` for the pod's sandbox
+and netns and adopts the guest's running container, so the pod never
+boots fresh. The annotation is refused next to `fork-source-vm` /
+`fork-source-cluster` or `cluster-id`. The `k7` and `k7-fc` runtime
+blocks now forward
+`["k7d.katakate.org/*", "k7.katakate.org/resume"]`. `install.sh
+--with-k3s` upgrades an existing wildcard-only block, inserts the line
+where it is missing, and refuses any other list rather than widening
+it. `replicate_fork` for a sandbox that already runs the fork of that
+snapshot for that pod returns that VM, so a retry gets it too. Any
+other VM under that sandbox is refused, and the message names the
+annotation. `vmstate` is now staged as a `0444` copy
+(`fc::stage_vmstate`), the same way `load.mem` is reflinked `0444`, so
+the source's mode no longer reaches the jail.
+`test_kubectl_resume_pod_forks_snapshot_before_replicate_fork`
+and its `k7-fc` twin follow k7's order: export, import, create the pod,
+call `replicate_fork` twice, then `sandbox_post_fork`.
+
+**Reference:** k7 `internal/resume/resume.go` (`MarkRestore`) and
+`internal/controller/suspend/reconciler.go` (`replicateFork`).
+
+**Time lost:** ~1 two-node rerun and one FC rerun.
+
+---
+
+## 377. A suspended pack's generation is not its nearest checkpoint's
+
+**Symptom:** Found by TLC on the snapshot-tree model (`tree-as-is`,
+`tree-as-is-resume`), not in a run. Fork mid from the root, fork leaf
+from mid, suspend leaf, prepare mid, suspend mid, refresh the root and
+prune any sibling. The reap deletes the root's first `memory.bin`, and
+resuming leaf fails with `keyframe '<mid>' generation 1 has no
+memory.bin`.
+
+**Root cause:** Suspend names the generation the leaf was forked from
+(`cow_base`, the root's). Resume and the pack clause of
+`generation_referenced` took the owner of that identity to be
+`nearest_checkpoint`, which becomes mid once mid is prepared. Mid never
+books the root's identity, so resume looked under the wrong node and the
+reap counted the leaf's pack only under mid.
+
+**Fix:** `pack_owner` walks from the node to the root and returns the
+first ancestor-or-self that books the identity (`base_identity` of a
+checkpoint, or a retained generation). Resume maps that owner's file and
+records it in `cow_base`, and the reap keeps a generation while a
+suspended pack's owner is that node. The cluster tree's copy does the
+same. `test_pack_survives_intermediate_prepare` replays the trace.
+
+**Reference:** none.
+
+**Time lost:** none; the model found it.
+
+---
+
+## 378. An Intel host refused its own snapshot
+
+**Symptom:** On a Core Ultra 7 265, `snapshot_import` of a snapshot exported
+by the same daemon failed with `cpu profile mismatch`. It passed on other runs.
+
+**Root cause:** The processor has performance and efficiency cores, and
+`KVM_GET_SUPPORTED_CPUID` returns the leaves of the core that runs the ioctl.
+CPUs 0-7 gave one hash and 8-19 another.
+
+**Fix:** `on_lowest_cpu` reads the leaves on a thread pinned to the
+lowest-numbered CPU the process may use. `k7-host-cpu` does the same.
+
+---
+
+## 379. The upgrade from 0.11.0 lost its Firecracker sandboxes on kernel 6.8
+
+**Symptom:** After the upgrade the `k7-fc` pod stayed `Running`, but
+`kubectl exec` failed with `No such file or directory`. The journal said
+`An interface with the same name exists in the target netns`.
+
+**Root cause:** `move_link_to_netns` deletes the link 0.11.0 left in the pod
+netns and retries, but only when `ip` printed `File exists` (issue 363).
+Newer kernels answer with the sentence above.
+
+**Fix:** `link_name_taken` accepts both messages.
 
 ---
 

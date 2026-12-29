@@ -721,11 +721,36 @@ fn set_fake_gpu_count(kubeconfig: &Path, n: u32) {
     .unwrap_or_else(|e| panic!("gpu rollout: {e}\n{}", gpu_diagnostics(kubeconfig)));
 }
 
+/// `SIGTERM` skips `Drop`, and the fleet bridge `k7-br-mkq` (plus the
+/// fork's `k7-br-mkqf`) would keep owning `10.200.0.0/24`. This reaper
+/// sits in its own session, so a process-group `SIGTERM` does not kill
+/// it, and it deletes those netns once this process is gone.
+fn arm_netns_reaper() {
+    let parent = std::process::id();
+    // The outer shell exits immediately. `setsid` is the process that
+    // outlives this test, so a process-group SIGTERM does not kill it,
+    // and `status()` has a child to wait on.
+    let launch = format!(
+        "setsid sh -c 'while kill -0 {parent} 2>/dev/null; do sleep 0.2; done; \
+         ip link delete k7-br-mkq 2>/dev/null || true; \
+         ip netns delete k7-br-mkq 2>/dev/null || true; \
+         ip link delete k7-br-mkqf 2>/dev/null || true; \
+         ip netns delete k7-br-mkqf 2>/dev/null || true' \
+         </dev/null >/dev/null 2>&1 &"
+    );
+    let status = Command::new("sh")
+        .args(["-c", &launch])
+        .status()
+        .expect("multikueue netns reaper");
+    assert!(status.success(), "multikueue netns reaper did not start");
+}
+
 /// Manager A dispatches a GPU storm onto worker B; the fork keeps the
 /// same admitted set, then a fork-only quota bump admits one more job.
 #[test]
 fn test_ubuntu_multikueue_storm_fork() {
     let _ = env_logger::builder().is_test(true).try_init();
+    arm_netns_reaper();
 
     let specs = [
         ClusterSpec {

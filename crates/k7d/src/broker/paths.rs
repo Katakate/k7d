@@ -138,9 +138,9 @@ pub fn roots(class: Class) -> Vec<Root> {
         ],
         // `trees`, `sandboxes` and `stage` are the VM broker's own, and
         // are here only because of `vm.register_disk` (§4.4): a
-        // Firecracker jail hard-links a suspended node's `vmstate` and
-        // `memory.bin` out of a tree directory, and a hard link needs a
-        // name the *node* broker resolves. Everything the VM broker
+        // Firecracker jail stages a suspended node's `vmstate` and
+        // `memory.bin` out of a tree directory, and the node broker
+        // has to resolve that name to copy or reflink it. Everything the VM broker
         // opens for itself under them stays verb-free.
         Class::BlockFile => vec![
             Root::Exact(PathBuf::from("/var/lib/k7d/images")),

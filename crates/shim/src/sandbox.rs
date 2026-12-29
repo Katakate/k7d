@@ -249,7 +249,9 @@ pub struct SandboxState {
     pub agent_endpoint: Option<AgentEndpoint>,
     /// Source CRI sandbox id when this pod's VM was
     /// warm-forked from a live sandbox VM (`k7d.katakate.org/
-    /// fork-source-{cluster,vm}` annotations) instead of cold-booted.
+    /// fork-source-{cluster,vm}` annotations), or the keyframe id when
+    /// it was forked from `k7.katakate.org/resume`, instead of
+    /// cold-booted.
     /// Fork pods ADOPT the workload container already running inside
     /// the forked guest (see [`Self::guest_names`]) — they never push
     /// a bundle or `container_start`.

@@ -414,7 +414,53 @@ pub fn fc_checks() -> Vec<Check> {
         check_fc_chroot_base(),
         check_fc_fork_mode(),
         check_fc_clock_realtime(),
+        check_fc_versions(),
+        check_fc_min_version(),
     ]
+}
+
+/// Each installed version: default, usable, or revoked, and how many
+/// VMs are running it. Advisory, like the rest of the Firecracker group.
+fn check_fc_versions() -> Check {
+    let (ok, detail) = crate::fc::versions::installed_summary();
+    Check {
+        name: "fc_versions",
+        ok,
+        detail,
+    }
+}
+
+/// `firecracker.min_version` (`K7D_FC_MIN_VERSION`). Unset is no minimum.
+fn check_fc_min_version() -> Check {
+    match std::env::var("K7D_FC_MIN_VERSION") {
+        Err(_) => Check {
+            name: "fc_min_version",
+            ok: true,
+            detail: "unset".to_string(),
+        },
+        Ok(raw) => {
+            let v = raw.trim();
+            if v.is_empty() {
+                Check {
+                    name: "fc_min_version",
+                    ok: true,
+                    detail: "unset".to_string(),
+                }
+            } else if crate::fc::versions::parse_version(v).is_ok() {
+                Check {
+                    name: "fc_min_version",
+                    ok: true,
+                    detail: format!("firecracker.min_version {v}"),
+                }
+            } else {
+                Check {
+                    name: "fc_min_version",
+                    ok: false,
+                    detail: format!("firecracker.min_version {v} is not a version"),
+                }
+            }
+        }
+    }
 }
 
 /// Which `snapshot_type` FC fork points are taken with
@@ -927,7 +973,9 @@ mod tests {
                 "fc_jailer",
                 "fc_chroot_base",
                 "fc_fork_mode",
-                "fc_clock_realtime"
+                "fc_clock_realtime",
+                "fc_versions",
+                "fc_min_version"
             ]
         );
         for c in report.checks.iter().chain(&report.fc) {
@@ -967,12 +1015,12 @@ mod tests {
                 "channels"
             ]
         );
-        // 4 required host checks, 5 Firecracker, 2 section headers, 6
+        // 4 required host checks, 7 Firecracker, 2 section headers, 6
         // hardening items, 5 privsep items. Counted rather than
         // approximated so a section that stops being printed at all fails
         // here as well as in its own assertion above.
         // +1 is the trailing ksmd line (advisory, not a section).
-        assert_eq!(report.lines().len(), 4 + 5 + 2 + 6 + 5 + 1);
+        assert_eq!(report.lines().len(), 4 + 7 + 2 + 6 + 5 + 1);
         assert!(
             report.lines().last().is_some_and(|l| l.contains("ksmd")),
             "doctor must say whether ksmd is running: {:?}",
@@ -1059,7 +1107,13 @@ mod tests {
             install.contains("k7d-mount-disks"),
             "install.sh must install the ExecStartPre mount helper"
         );
-        let setup = include_str!("../../../your node provisioning");
+        // Read here, not included: the public source has no such script.
+        let Ok(setup) = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../your node provisioning"
+        )) else {
+            return;
+        };
         assert!(
             setup.contains("k7d-mount-disks"),
             "setup-node-after-reset.sh must consume packaging/k7d-mount-disks.sh"

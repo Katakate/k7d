@@ -140,6 +140,8 @@ pub const ETC_FILE_WHITELIST: &[&str] = &["/etc/resolv.conf", "/etc/hosts", "/et
 /// And anything under the containerd / k3s sandbox directories is
 /// `etc/resolv.conf`, `etc/hostname`, or `/dev/shm` (all either
 /// handled by the CRI rewrite pass or intentionally dropped).
+/// Stock containerd keeps the same directories under its own state and
+/// root, and RKE2 under `/run/k3s` and its own root.
 /// CRI-O's equivalent is `overlay-containers/<id>/userdata/` under its
 /// default run root (`shm`, `resolv.conf`, `hostname`, `passwd`,
 /// `run/secrets`) and graph root (`.containerenv`).
@@ -151,6 +153,10 @@ const CRI_INTERNAL_SOURCE_PREFIXES: &[&str] = &[
     "/var/lib/kubelet/pods/",
     "/var/lib/rancher/k3s/",
     "/run/k3s/",
+    "/var/lib/rancher/rke2/agent/containerd/",
+    "/run/containerd/io.containerd.grpc.v1.cri/",
+    "/var/run/containerd/io.containerd.grpc.v1.cri/",
+    "/var/lib/containerd/io.containerd.grpc.v1.cri/",
     "/run/containers/storage/overlay-containers/",
     "/var/run/containers/storage/overlay-containers/",
     "/var/lib/containers/storage/overlay-containers/",
@@ -1590,6 +1596,20 @@ mod tests {
         )));
         assert!(is_cri_internal_source(Path::new(
             "/run/k3s/containerd/io.containerd.grpc.v1.cri/sandboxes/xyz/shm"
+        )));
+        for root in [
+            "/run/containerd",
+            "/var/run/containerd",
+            "/var/lib/containerd",
+            "/var/lib/rancher/rke2/agent/containerd",
+        ] {
+            assert!(is_cri_internal_source(Path::new(&format!(
+                "{root}/io.containerd.grpc.v1.cri/sandboxes/xyz/shm"
+            ))));
+        }
+        // The runtime's socket is not sandbox state.
+        assert!(!is_cri_internal_source(Path::new(
+            "/run/containerd/containerd.sock"
         )));
         for leaf in ["shm", "passwd", "run/secrets"] {
             assert!(is_cri_internal_source(Path::new(&format!(

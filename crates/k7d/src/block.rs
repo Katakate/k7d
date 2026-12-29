@@ -26,12 +26,13 @@
 //!    wait on the same inode (CHALLENGES #162). DMA from the in-flight
 //!    request is still in the dirty bitmap before memcpy.
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::ErrorKind;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use vmm_sys_util::eventfd::EventFd;
 
@@ -244,6 +245,27 @@ fn open_backing_file(host_path: &Path, readonly: bool) -> Result<std::fs::File, 
         .map_err(|e| format!("open block backing file {}: {e}", host_path.display()))
 }
 
+/// Read-only backing files this process has open, by path.
+static READ_ONLY: Mutex<Option<HashMap<PathBuf, Weak<File>>>> = Mutex::new(None);
+
+/// Open a read-only backing file, or share the open one when the path is
+/// gone. A pod's image slots are in its shim's directory, which goes away
+/// with the pod, and a fork of that pod still reads them.
+pub(crate) fn open_read_only(host_path: &Path) -> Result<Arc<File>, String> {
+    let opened = open_backing_file(host_path, true);
+    let mut slot = READ_ONLY.lock().unwrap_or_else(PoisonError::into_inner);
+    let open = slot.get_or_insert_with(HashMap::new);
+    open.retain(|_, file| file.strong_count() > 0);
+    match opened {
+        Ok(file) => {
+            let file = Arc::new(file);
+            open.insert(host_path.to_path_buf(), Arc::downgrade(&file));
+            Ok(file)
+        }
+        Err(e) => open.get(host_path).and_then(Weak::upgrade).ok_or(e),
+    }
+}
+
 impl BlockBackend {
     /// Open `host_path` as the backing file (`O_RDONLY` when `readonly`,
     /// `O_RDWR` otherwise) and validate it. No default fallbacks: a missing
@@ -255,7 +277,11 @@ impl BlockBackend {
         mem_addr: u64,
         mem_size: u64,
     ) -> Result<Self, String> {
-        let file = open_backing_file(host_path, readonly)?;
+        let file = if readonly {
+            open_read_only(host_path)?
+        } else {
+            Arc::new(open_backing_file(host_path, false)?)
+        };
         let len = file
             .metadata()
             .map_err(|e| format!("stat block backing file {}: {e}", host_path.display()))?
@@ -275,7 +301,7 @@ impl BlockBackend {
         let words = (mem_size.div_ceil(PAGE_SIZE) as usize).div_ceil(64);
         let dirty = (0..words).map(|_| AtomicU64::new(0)).collect();
         Ok(Self {
-            file: Arc::new(file),
+            file,
             host_path: host_path.to_path_buf(),
             readonly,
             capacity_sectors: len / SECTOR_SIZE,

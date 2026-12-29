@@ -936,7 +936,7 @@ spec:
 # checkpoint. Trying several risky moves from one saved state is the
 # textbook reason to fork a copy of a copy.
 #
-# Realism (cite in the post): Innora's bare-metal XMRig case is an explicit
+# Realism (cite in the post): Innora's XMRig case is an explicit
 # "three-layer persistence architecture" that reinstalls "within 30
 # minutes" (the time gate, in the wild); Kinsing re-downloads via cron
 # every minute (Trend Micro / Aqua); Huntress documented an AI agent

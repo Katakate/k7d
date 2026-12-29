@@ -3,8 +3,8 @@
 //! Bridges containerd's exec attach (stdin/stdout FIFOs +
 //! `ResizePty`/`CloseIO` ttrpc calls) to the guest agent's
 //! `container_exec_pty` streaming session over a dedicated vsock
-//! connection. Non-PTY execs keep using `task.rs`'s `run_exec_bridge`
-//! (`container_exec` + `container_wait_exec`).
+//! connection. Execs without a terminal use the same session with pipes
+//! (`task.rs`'s `run_exec_bridge`).
 
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read, Write};
@@ -106,7 +106,7 @@ fn spawn_detach_watchdog(
 /// under the CRI the EOF never actually arrives — see
 /// [`spawn_detach_watchdog`] — but direct ctr/containerd clients do
 /// close the FIFO.)
-fn spawn_stdin_pump(writer: PtyExecWriter, stdin_path: String, exec_id: String) {
+pub fn spawn_stdin_pump(writer: PtyExecWriter, stdin_path: String, exec_id: String) {
     std::thread::spawn(move || {
         let mut fifo = match std::fs::File::open(&stdin_path) {
             Ok(f) => f,
@@ -225,7 +225,9 @@ pub fn run_pty_exec_bridge(sessions: &PtySessions, p: &PtyBridgeParams) {
                 set_exit(&p.exit_code, code);
                 break;
             }
-            Err(AgentError::Timeout) => {} // idle stream (1s recv timeout); retry
+            // A terminal has no stderr of its own. Timeout: idle stream
+            // (1s recv timeout); retry.
+            Ok(PtyEvent::Stderr(_)) | Err(AgentError::Timeout) => {}
             Err(e) => {
                 log::error!("pty exec {}: stream error: {e}", p.exec_id);
                 set_exit(&p.exit_code, -1);

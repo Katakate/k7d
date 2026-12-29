@@ -211,7 +211,7 @@ dependencies = [
 
 [[package]]
 name = "containerd-shim-k7-v1"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -968,7 +968,7 @@ dependencies = [
 
 [[package]]
 name = "k7-agent"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "env_logger",
@@ -982,25 +982,26 @@ dependencies = [
 
 [[package]]
 name = "k7-replicate"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
- "anyhow",
  "env_logger",
+ "k7d-bundle",
+ "k7d-proto",
+ "libc",
  "log",
  "serde",
  "serde_json",
- "thiserror 2.0.18",
- "tokio",
 ]
 
 [[package]]
 name = "k7d"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "env_logger",
  "ext4-view",
  "flate2",
+ "k7-replicate",
  "k7d-bundle",
  "k7d-proto",
  "kvm-bindings",
@@ -1024,7 +1025,7 @@ dependencies = [
 
 [[package]]
 name = "k7d-bundle"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "hmac",
  "k7d-proto",
@@ -1038,7 +1039,7 @@ dependencies = [
 
 [[package]]
 name = "k7d-proto"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "schemars",
  "serde",
@@ -1331,9 +1332,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pin-utils"
@@ -1727,9 +1728,9 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.149"
+version = "1.0.157"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "83fc039473c5595ace860d8c4fafa220ff474b3fc6bfdb4293327f1a37e94d86"
+checksum = "debc07d7854b58dfc9e9b75c1ed833dbc8fa7e5a1458fc0c7e33d217567eb9cc"
 dependencies = [
  "itoa",
  "memchr",

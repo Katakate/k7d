@@ -72,7 +72,7 @@ pub const STDERR_FILE: &str = "stderr.log";
 /// Host RAM a Firecracker process needs on top of the guest's, for the
 /// VMM's own heap, the KVM structures, and the vsock buffers.
 ///
-/// Measured on the bare-metal node with the busybox guest: a 512 MiB VM's
+/// Measured on the build host with the busybox guest: a 512 MiB VM's
 /// Firecracker RSS settles at ~530 MiB shortly after the agent answers
 /// `ping`, i.e. ~18 MiB of VMM on top of touched guest pages. 128 MiB
 /// is that with room for a guest that touches all of its RAM plus the

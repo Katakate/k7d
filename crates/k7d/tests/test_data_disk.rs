@@ -425,6 +425,7 @@ fn test_data_disk_exclusive_while_live() {
             size_bytes: 64 * 1024 * 1024,
             guest_mount: "/run/k7d/data".to_string(),
         }],
+        backend: Backend::Native,
         ..VmConfig::default()
     };
 
@@ -572,6 +573,7 @@ fn test_fc_data_disk_exclusive_while_live() {
                 .into_owned(),
         ),
         data_disks: disks.clone(),
+        backend: Backend::Native,
         ..VmConfig::default()
     };
     let fc = VmConfig {

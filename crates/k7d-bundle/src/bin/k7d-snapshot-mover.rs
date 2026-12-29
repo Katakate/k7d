@@ -12,7 +12,8 @@ use std::time::{Duration, SystemTime};
 use k7d_bundle::oci::{OciConfig, OciStore};
 use k7d_bundle::s3::{S3Config, S3Store};
 use k7d_bundle::{
-    gc, pull, push, verify, BlobStore, CpuProfile, Encoding, Layout, PullRequest, CPU_PROFILE_PATH,
+    delete_all, gc, pull, push, verify, BlobStore, CpuProfile, Encoding, Layout, PullRequest,
+    CPU_PROFILE_PATH,
 };
 
 fn main() {
@@ -26,7 +27,7 @@ fn run() -> Result<(), String> {
     let mut args = std::env::args().skip(1);
     let command = args
         .next()
-        .ok_or("usage: k7d-snapshot-mover <push|pull|gc|verify> ...")?;
+        .ok_or("usage: k7d-snapshot-mover <push|pull|delete|gc|verify> ...")?;
     let flags = Flags::parse(args)?;
     let encoding = flags.encoding()?;
     let layout = Layout {
@@ -56,10 +57,14 @@ fn run() -> Result<(), String> {
         "pull" => {
             let dest = flags.dest.as_deref().ok_or("--dest is required")?;
             let snapshot = flags.snapshot.as_deref().ok_or("--snapshot is required")?;
-            let cache = flags.cache_dir.clone().unwrap_or_else(|| {
-                PathBuf::from(k7d_bundle::CHUNK_CACHE_ROOT).join(&layout.tenant)
+            let cache = (!flags.no_cache).then(|| {
+                flags.cache_dir.clone().unwrap_or_else(|| {
+                    PathBuf::from(k7d_bundle::CHUNK_CACHE_ROOT).join(&layout.tenant)
+                })
             });
-            fs::create_dir_all(&cache).map_err(|e| format!("create {}: {e}", cache.display()))?;
+            if let Some(dir) = &cache {
+                fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+            }
             let cache_bytes = match flags.cache_bytes {
                 Some(0) => {
                     return Err(
@@ -68,17 +73,23 @@ fn run() -> Result<(), String> {
                     );
                 }
                 Some(n) => n,
-                None => k7d_bundle::cache_cap_bytes(&cache)?,
+                None => match &cache {
+                    Some(dir) => k7d_bundle::cache_cap_bytes(dir)?,
+                    None => 0,
+                },
             };
             let profile_path = flags
                 .cpu_profile
                 .clone()
                 .unwrap_or_else(|| PathBuf::from(CPU_PROFILE_PATH));
-            let profile: CpuProfile = serde_json::from_slice(
-                &fs::read(&profile_path)
-                    .map_err(|e| format!("cpu profile {}: {e}", profile_path.display()))?,
-            )
-            .map_err(|e| format!("cpu profile {}: {e}", profile_path.display()))?;
+            let profile: Option<CpuProfile> = if flags.no_cpu_check {
+                None
+            } else {
+                let bytes = fs::read(&profile_path)
+                    .map_err(|e| format!("cpu profile {}: {e}", profile_path.display()))?;
+                serde_json::from_slice(&bytes)
+                    .map_err(|e| format!("cpu profile {}: {e}", profile_path.display()))?
+            };
             let images = flags
                 .images_dir
                 .clone()
@@ -92,9 +103,9 @@ fn run() -> Result<(), String> {
                 &PullRequest {
                     dest,
                     snapshot_id: snapshot,
-                    local_profile: &profile,
+                    local_profile: profile.as_ref(),
                     images_dir: &images,
-                    cache_dir: &cache,
+                    cache_dir: cache.as_deref(),
                     cache_limit_bytes: cache_bytes,
                 },
             )?;
@@ -102,6 +113,10 @@ fn run() -> Result<(), String> {
                 "fetched {} chunks, skipped {}",
                 outcome.chunks_fetched, outcome.chunks_skipped
             );
+        }
+        "delete" => {
+            let deleted = delete_all(open(&flags)?.as_mut(), &layout)?;
+            println!("deleted {deleted} objects");
         }
         "gc" => {
             let grace = flags.grace_seconds.ok_or(
@@ -197,6 +212,8 @@ struct Flags {
     cpu_profile: Option<PathBuf>,
     images_dir: Option<PathBuf>,
     cache_dir: Option<PathBuf>,
+    no_cache: bool,
+    no_cpu_check: bool,
     cache_bytes: Option<u64>,
     grace_seconds: Option<u64>,
 }
@@ -229,6 +246,8 @@ impl Flags {
             cpu_profile: None,
             images_dir: None,
             cache_dir: None,
+            no_cache: false,
+            no_cpu_check: false,
             cache_bytes: None,
             grace_seconds: None,
         };
@@ -263,6 +282,8 @@ impl Flags {
                 "--password-file" => flags.password = Some(PathBuf::from(value()?)),
                 "--cpu-profile" => flags.cpu_profile = Some(PathBuf::from(value()?)),
                 "--images-dir" => flags.images_dir = Some(PathBuf::from(value()?)),
+                "--no-cache" => flags.no_cache = true,
+                "--no-cpu-check" => flags.no_cpu_check = true,
                 "--cache-dir" => flags.cache_dir = Some(PathBuf::from(value()?)),
                 "--cache-bytes" => {
                     let n: u64 = value()?

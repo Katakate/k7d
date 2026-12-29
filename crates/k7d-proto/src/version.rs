@@ -6,9 +6,12 @@
 //! The numbers change only when a wire type changes, not with every
 //! release. `fixtures/wire-shape.txt` is the committed declaration of
 //! those types. `cargo test -p k7d-proto` fails when a declaration
-//! changes and the file was not refreshed, and
-//! `utils/check-proto-version.sh` fails a pull request whose shape file
-//! changed while both constants stayed put.
+//! changes and the file was not refreshed. The plan check runs
+//! `utils/check-proto-version.sh` against the last tag reachable from
+//! the commit. It fails when the shape file changed since a final
+//! release and both constants stayed at that tag's values. A
+//! pre-release of a version that has no final tag, such as
+//! `v0.12.0-rc2`, does not freeze the protocol.
 
 /// Control-socket protocol name. `hello.proto` must be this.
 pub const CONTROL_PROTO_NAME: &str = "k7d-control";
@@ -16,9 +19,13 @@ pub const CONTROL_PROTO_NAME: &str = "k7d-control";
 /// Control-socket protocol version this crate speaks.
 ///
 /// Version 1 is the first handshake. Version 2 is that handshake after
-/// the `capabilities` reply took k7's names. A hello at version 0 is
-/// two behind and is refused.
-pub const CONTROL_PROTO_VERSION: u32 = 3;
+/// the `capabilities` reply took k7's names. Version 4 adds
+/// `sandbox_post_fork` and the `usage` op, and it is the version this
+/// crate speaks. 0.12.0 is unreleased, so a wire change inside that
+/// version does not bump it. A hello at version 2 is two behind and
+/// is refused. Version 3 is still accepted, which is what a 0.11.0
+/// client and k7 0.x send.
+pub const CONTROL_PROTO_VERSION: u32 = 4;
 
 /// Guest-agent protocol version this crate speaks.
 ///

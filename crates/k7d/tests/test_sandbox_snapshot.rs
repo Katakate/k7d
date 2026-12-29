@@ -4,6 +4,9 @@
 //!   disk), and a native sandbox keeps its CID;
 //! - snapshot, daemon killed and restarted, `fork_vm { snapshot_id }`
 //!   boots the snapshot's state;
+//! - snapshot, `StopVm` (the shim's pod delete), daemon restarted,
+//!   `fork_vm { snapshot_id }` into a new sandbox: the keyframe is
+//!   still there and guest memory matches;
 //! - `sandbox_snapshot_delete` is refused while a fork maps it;
 //! - duplicate names, budgets and virtio-fs are loud refusals;
 //! - a `sandbox_pause`d pod stays Running with restartCount 0 and drops
@@ -13,7 +16,8 @@
 
 mod common;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::time::{Duration, Instant};
@@ -187,7 +191,9 @@ fn snapshot(guard: &DaemonGuard, sandbox: &str, name: &str) -> (String, u64, u64
         } => {
             assert_eq!(keyframe_uuid.len(), 36, "keyframe_uuid: {keyframe_uuid}");
             assert!(
-                content_digest.starts_with("sha256:") && content_digest.len() == 71,
+                content_digest.starts_with(k7d::sandbox_snapshot::CONTENT_DIGEST_PREFIX)
+                    && content_digest.len()
+                        == k7d::sandbox_snapshot::CONTENT_DIGEST_PREFIX.len() + 64,
                 "content_digest: {content_digest}"
             );
             assert!(created_at_unix > 0);
@@ -284,7 +290,10 @@ fn write_then_rollback(backend: Backend, tag: &str) {
                 id, snap_id,
                 "a retry with the same name and labels returns the snapshot"
             );
-            assert!(content_digest.starts_with("sha256:"), "{content_digest}");
+            assert!(
+                content_digest.starts_with(k7d::sandbox_snapshot::CONTENT_DIGEST_PREFIX),
+                "{content_digest}"
+            );
         }
         other => panic!("if_name_exists=return: {other:?}"),
     }
@@ -309,7 +318,9 @@ fn write_then_rollback(backend: Backend, tag: &str) {
     );
     assert_eq!(listed[0].backend, backend);
     assert_eq!(listed[0].pod_namespace.as_deref(), Some("labs"));
-    assert!(listed[0].content_digest.starts_with("sha256:"));
+    assert!(listed[0]
+        .content_digest
+        .starts_with(k7d::sandbox_snapshot::CONTENT_DIGEST_PREFIX));
 
     // The live VM keeps running after the snapshot (and, on native, on
     // the endpoint it had).
@@ -376,6 +387,215 @@ fn test_native_snapshot_write_rollback_write_is_gone() {
 #[test]
 fn test_fc_snapshot_write_rollback_write_is_gone() {
     write_then_rollback(Backend::Firecracker, "rbf");
+}
+
+/// A pod netns with an `eth0` address, the minimum CNI hands the daemon.
+struct PodNetns {
+    name: String,
+    host_veth: String,
+    path: PathBuf,
+}
+
+impl PodNetns {
+    fn new(tag: &str) -> Self {
+        let n = std::process::id() % 1_000_000;
+        let name = format!("k7{tag}{n}");
+        let host_veth = format!("k7v{n}");
+        let peer = format!("k7e{n}");
+        let _ = Command::new("ip").args(["netns", "del", &name]).output();
+        let _ = Command::new("ip")
+            .args(["link", "del", &host_veth])
+            .output();
+        let add = Command::new("ip")
+            .args(["netns", "add", &name])
+            .output()
+            .expect("ip netns add");
+        assert!(
+            add.status.success(),
+            "ip netns add {name}: {}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+        let path = ["/run/netns", "/var/run/netns"]
+            .into_iter()
+            .map(|root| PathBuf::from(root).join(&name))
+            .find(|p| p.exists())
+            .expect("ip netns add created no netns file");
+        let veth = Command::new("ip")
+            .args([
+                "link", "add", &host_veth, "type", "veth", "peer", "name", &peer,
+            ])
+            .output()
+            .expect("ip link add veth");
+        assert!(
+            veth.status.success(),
+            "veth: {}",
+            String::from_utf8_lossy(&veth.stderr)
+        );
+        for args in [
+            vec!["link", "set", &peer, "netns", &name],
+            vec![
+                "netns", "exec", &name, "ip", "link", "set", &peer, "name", "eth0",
+            ],
+            vec!["netns", "exec", &name, "ip", "link", "set", "lo", "up"],
+            vec![
+                "netns",
+                "exec",
+                &name,
+                "ip",
+                "addr",
+                "add",
+                "10.42.0.50/24",
+                "dev",
+                "eth0",
+            ],
+            vec!["netns", "exec", &name, "ip", "link", "set", "eth0", "up"],
+        ] {
+            let out = Command::new("ip").args(&args).output().expect("ip");
+            assert!(
+                out.status.success(),
+                "ip {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Self {
+            name,
+            host_veth,
+            path,
+        }
+    }
+}
+
+impl Drop for PodNetns {
+    fn drop(&mut self) {
+        let _ = Command::new("ip")
+            .args(["netns", "del", &self.name])
+            .output();
+        let _ = Command::new("ip")
+            .args(["link", "del", &self.host_veth])
+            .output();
+    }
+}
+
+fn pod_ifaces(netns: &Path) -> Vec<String> {
+    let out = Command::new("nsenter")
+        .args([
+            &format!("--net={}", netns.display()),
+            "ip",
+            "-o",
+            "link",
+            "show",
+        ])
+        .output()
+        .expect("ip link show");
+    assert!(
+        out.status.success(),
+        "ip link show: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let rest = line.split_once(": ")?.1;
+            Some(rest.split([':', '@']).next()?.trim().to_string())
+        })
+        .collect()
+}
+
+fn assert_one_tap(netns: &Path) {
+    let ifaces = pod_ifaces(netns);
+    assert!(
+        ifaces.iter().any(|n| n == "k7-podbr0"),
+        "pod bridge missing: {ifaces:?}"
+    );
+    assert!(
+        ifaces.iter().all(|n| !n.starts_with("k7a")),
+        "parked TAP left behind: {ifaces:?}"
+    );
+    let taps: Vec<_> = ifaces
+        .iter()
+        .filter(|n| !matches!(n.as_str(), "lo" | "eth0" | "k7-podbr0"))
+        .collect();
+    assert_eq!(taps.len(), 1, "expected one TAP, got {ifaces:?}");
+}
+
+fn vm_ids(guard: &DaemonGuard) -> Vec<String> {
+    match call(guard, &Request::ListVms) {
+        Response::VmList { vms } => vms.into_iter().map(|v| v.vm_id).collect(),
+        other => panic!("list_vms: {other:?}"),
+    }
+}
+
+/// Firecracker rollback of a VM whose TAP CNI has moved into a pod
+/// netns. The old path deleted the persistent TAP in the host, where it
+/// no longer was, then `ip link set <tap> netns <pod>` returned
+/// `File exists` and the failure tore the sandbox down (issue 376).
+#[test]
+fn test_fc_rollback_in_pod_netns_keeps_the_sandbox() {
+    common::ensure_firecracker_installed();
+    let pod = PodNetns::new("rb");
+    let snaps = SnapRoot::new("rbp");
+    let guard = spawn_daemon("rbp", &snaps, &[]);
+    let sandbox = format!("sb-rbp-{}", std::process::id());
+    // `k7-br-<cluster>` must fit IFNAMSIZ (15 visible characters).
+    let cluster = format!("p{}", std::process::id() % 9_999_999);
+    let (vm_id, ep) = create(
+        &guard,
+        VmConfig {
+            network: Some(NetConfig {
+                cluster_id: cluster,
+                vm_index: Some(0),
+                pod_netns: Some(pod.path.to_string_lossy().into_owned()),
+            }),
+            ..config(Backend::Firecracker, &sandbox)
+        },
+    );
+    assert_one_tap(&pod.path);
+    sh(
+        &ep,
+        &format!("echo before > /tmp/m && echo before > {SCRATCH}/f && sync"),
+    );
+    let snap_id = snapshot(&guard, &sandbox, "clean").0;
+    sh(
+        &ep,
+        &format!("echo after > /tmp/m && echo after > {SCRATCH}/f && sync"),
+    );
+
+    let rollback = |guard: &DaemonGuard| match call(
+        guard,
+        &Request::SandboxRollback {
+            sandbox_id: Some(sandbox.clone()),
+            pod_uid: None,
+            snapshot_id: snap_id.clone(),
+        },
+    ) {
+        Response::SandboxRolledBack {
+            vm_id: rolled,
+            agent_endpoint,
+            ..
+        } => {
+            assert_eq!(rolled, vm_id, "rollback stays on the same VM id");
+            agent_endpoint
+        }
+        other => panic!("sandbox_rollback destroyed the sandbox or failed: {other:?}"),
+    };
+
+    let ep = rollback(&guard);
+    assert!(
+        vm_ids(&guard).contains(&vm_id),
+        "VM missing after rollback: {:?}",
+        vm_ids(&guard)
+    );
+    assert_eq!(sh(&ep, "cat /tmp/m"), "before");
+    assert_eq!(sh(&ep, &format!("cat {SCRATCH}/f")), "before");
+    assert_one_tap(&pod.path);
+
+    sh(&ep, "echo after-again > /tmp/m");
+    let ep = rollback(&guard);
+    assert_eq!(sh(&ep, "cat /tmp/m"), "before");
+    assert_one_tap(&pod.path);
+    assert!(vm_ids(&guard).contains(&vm_id));
+    stop(&guard, &vm_id);
 }
 
 /// Snapshot, kill the daemon (the VM dies with it), start a new daemon
@@ -490,6 +710,179 @@ fn test_native_snapshot_survives_restart_and_forks() {
 #[test]
 fn test_fc_snapshot_survives_restart_and_forks() {
     restart_then_fork(Backend::Firecracker, "rsf");
+}
+
+/// Pod teardown is `StopVm`. The snapshot directory and its keyframe
+/// id stay. A restarted daemon restores that keyframe into a new
+/// sandbox, and the guest memory written before the snapshot is back.
+fn teardown_then_restore(backend: Backend, tag: &str) {
+    if backend == Backend::Firecracker {
+        common::ensure_firecracker_installed();
+    }
+    let snaps = SnapRoot::new(tag);
+    let sandbox = format!("sb-{tag}-{}", std::process::id());
+    // Firecracker writes the snapshot on v1.16.2. The daemon that
+    // restores it is the default pin (v1.18.0) and must still load the
+    // stamped binary.
+    let pinned = [("K7D_FC_PINNED_VERSION", "v1.16.2")];
+    let writer_env: &[(&str, &str)] = if backend == Backend::Firecracker {
+        &pinned
+    } else {
+        &[]
+    };
+    let (snap_id, keyframe) = {
+        let guard = spawn_daemon(tag, &snaps, writer_env);
+        let (vm_id, ep) = create(&guard, config(backend, &sandbox));
+        sh(&ep, "echo kept-mem > /tmp/m");
+        let snap_id = snapshot(&guard, &sandbox, "suspend").0;
+        let listed = list(&guard, Some(&sandbox));
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        let keyframe = listed[0].keyframe_uuid.clone();
+        assert_eq!(keyframe.len(), 36, "{keyframe}");
+
+        stop(&guard, &vm_id);
+        let gone = call(
+            &guard,
+            &Request::LookupSandbox {
+                sandbox_id: sandbox.clone(),
+            },
+        );
+        assert!(
+            matches!(gone, Response::Error { .. }),
+            "pod teardown left the sandbox: {gone:?}"
+        );
+        let still = list(&guard, None);
+        assert_eq!(
+            still.len(),
+            1,
+            "pod teardown removed the snapshot: {still:?}"
+        );
+        assert_eq!(still[0].snapshot_id, snap_id);
+        assert_eq!(still[0].keyframe_uuid, keyframe);
+        assert!(
+            snaps.0.join(&snap_id).join("snapshot.json").is_file(),
+            "snapshot directory gone after StopVm"
+        );
+        (snap_id, keyframe)
+    };
+
+    let guard = spawn_daemon(tag, &snaps, &[]);
+    let listed = list(&guard, None);
+    assert_eq!(listed.len(), 1, "restart dropped the snapshot: {listed:?}");
+    assert_eq!(listed[0].snapshot_id, snap_id);
+    assert_eq!(listed[0].keyframe_uuid, keyframe);
+
+    let new_sandbox = format!("{sandbox}-new");
+    let before = firecracker_exes();
+    let ep = match call(
+        &guard,
+        &Request::ForkVm {
+            vm_id: None,
+            snapshot_id: Some(snap_id.clone()),
+            sandbox_id: Some(new_sandbox.clone()),
+            pod_uid: Some(format!("uid-{new_sandbox}")),
+            pod_namespace: Some("labs".into()),
+            pod_netns: None,
+            dilation: None,
+        },
+    ) {
+        Response::VmForked {
+            agent_endpoint: Some(ep),
+            ..
+        } => ep,
+        other => panic!("fork_vm from keyframe {snap_id}: {other:?}"),
+    };
+    assert_eq!(sh(&ep, "cat /tmp/m"), "kept-mem");
+    assert!(matches!(
+        call(
+            &guard,
+            &Request::LookupSandbox {
+                sandbox_id: new_sandbox,
+            }
+        ),
+        Response::SandboxFound { .. }
+    ));
+    if backend == Backend::Firecracker {
+        let stamp = stamped_firecracker_version(&snaps.0, &snap_id);
+        assert_eq!(stamp, "v1.16.2", "snapshot stamp {stamp}");
+        assert_new_firecracker_matches(&before, &stamp);
+    }
+}
+
+fn firecracker_exes() -> std::collections::BTreeMap<u32, String> {
+    let mut out = std::collections::BTreeMap::new();
+    let Ok(rd) = std::fs::read_dir("/proc") else {
+        return out;
+    };
+    for ent in rd.flatten() {
+        let Ok(pid) = ent.file_name().to_string_lossy().parse::<u32>() else {
+            continue;
+        };
+        let comm = std::fs::read_to_string(format!("/proc/{pid}/comm")).unwrap_or_default();
+        if !comm.starts_with("firecracker") {
+            continue;
+        }
+        let exe = std::fs::read_link(format!("/proc/{pid}/exe"))
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        out.insert(pid, exe);
+    }
+    out
+}
+
+fn stamped_firecracker_version(root: &Path, snapshot_id: &str) -> String {
+    let path = root.join(snapshot_id).join("fc.json");
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display()));
+    let meta: serde_json::Value = serde_json::from_str(&text).expect("fc.json");
+    meta.get("firecracker_version")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .unwrap_or_else(|| panic!("fc.json has no firecracker_version stamp"))
+}
+
+fn file_sha256(path: &str) -> String {
+    use sha2::Digest;
+    let mut file = std::fs::File::open(path).unwrap_or_else(|e| panic!("open {path}: {e}"));
+    let mut hasher = sha2::Sha256::new();
+    std::io::copy(&mut file, &mut hasher).unwrap_or_else(|e| panic!("hash {path}: {e}"));
+    hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn assert_new_firecracker_matches(before: &std::collections::BTreeMap<u32, String>, stamp: &str) {
+    let expected = file_sha256(&format!(
+        "/usr/local/lib/k7d/firecracker/{stamp}/firecracker"
+    ));
+    let after = firecracker_exes();
+    let new: Vec<_> = after
+        .iter()
+        .filter(|(pid, _)| !before.contains_key(pid))
+        .collect();
+    assert!(
+        !new.is_empty(),
+        "restore started no Firecracker process for stamp {stamp}"
+    );
+    for (pid, exe) in new {
+        let got = file_sha256(&format!("/proc/{pid}/exe"));
+        assert_eq!(
+            got, expected,
+            "pid {pid} exe {exe} is not the stamped {stamp}"
+        );
+    }
+}
+
+#[test]
+fn test_native_snapshot_survives_pod_teardown() {
+    teardown_then_restore(Backend::Native, "tdn");
+}
+
+#[test]
+fn test_fc_snapshot_survives_pod_teardown() {
+    teardown_then_restore(Backend::Firecracker, "tdf");
 }
 
 /// Budgets refuse instead of evicting, on both backends.
@@ -805,6 +1198,7 @@ spec:
     match daemon(&Request::SandboxPause {
         sandbox_id: Some(http_sandbox.clone()),
         pod_uid: None,
+        pod: None,
     }) {
         Response::Error { message } => {
             assert!(
@@ -829,6 +1223,7 @@ spec:
         match daemon(&Request::SandboxPause {
             sandbox_id,
             pod_uid,
+            pod: None,
         }) {
             Response::SandboxState { frozen: true, .. } => {}
             other => panic!("sandbox_pause: {other:?}"),
@@ -906,4 +1301,200 @@ spec:
         assert!(hello.contains("hello"), "{pod}: {hello:?}");
     }
     drop(guards);
+}
+
+/// `sandbox_post_fork` on Firecracker: the first call reseeds an open
+/// agent, the second must still get in after that call rotated the
+/// token, and a fork of the rotated guest must present the token the
+/// child's RAM inherited (issue 391). A frozen sandbox is refused.
+#[test]
+fn test_fc_sandbox_post_fork_reseeds_and_a_fork_authenticates() {
+    common::ensure_firecracker_installed();
+    let snaps = SnapRoot::new("pf");
+    let guard = spawn_daemon("pf", &snaps, &[]);
+    let sandbox = format!("sb-pf-{}", std::process::id());
+    let mut cfg = config(Backend::Firecracker, &sandbox);
+    // A pod uid makes pause ask kubectl for a pod this test never
+    // created. The frozen refusal is about the sandbox, not probes.
+    cfg.pod_uid = None;
+    let (vm_id, ep) = create(&guard, cfg);
+    let source_id = "0123456789abcdef0123456789abcdef";
+    sh(&ep, &format!("echo {source_id} > /etc/machine-id"));
+
+    let first = post_fork(&guard, &sandbox);
+    assert_eq!(first.0, vm_id);
+    assert!(first.1, "the CRNG was not reseeded");
+    assert_machine_id(&first.2, source_id);
+    assert_eq!(sh(&ep, "cat /etc/machine-id"), first.2);
+
+    let second = post_fork(&guard, &sandbox);
+    assert_machine_id(&second.2, &first.2);
+    assert_eq!(sh(&ep, "cat /etc/machine-id"), second.2);
+
+    let fork_sandbox = format!("{sandbox}-fork");
+    let (fork_id, fork_ep) = match call(
+        &guard,
+        &Request::ForkVm {
+            vm_id: Some(vm_id.clone()),
+            snapshot_id: None,
+            sandbox_id: Some(fork_sandbox.clone()),
+            pod_uid: Some(format!("uid-{fork_sandbox}")),
+            pod_namespace: Some("labs".into()),
+            pod_netns: None,
+            dilation: None,
+        },
+    ) {
+        Response::VmForked {
+            vm_id,
+            agent_endpoint: Some(ep),
+            ..
+        } => (vm_id, ep),
+        other => panic!("fork_vm: {other:?}"),
+    };
+    assert_eq!(
+        sh(&fork_ep, "cat /etc/machine-id"),
+        second.2,
+        "the fork must still be holding the source's machine id"
+    );
+    let forked = post_fork(&guard, &fork_sandbox);
+    assert_eq!(forked.0, fork_id);
+    assert!(forked.1);
+    assert_machine_id(&forked.2, &second.2);
+    assert_eq!(sh(&fork_ep, "cat /etc/machine-id"), forked.2);
+
+    match call(
+        &guard,
+        &Request::SandboxPause {
+            sandbox_id: Some(sandbox.clone()),
+            pod_uid: None,
+            pod: None,
+        },
+    ) {
+        Response::SandboxState { frozen: true, .. } => {}
+        other => panic!("pause: {other:?}"),
+    }
+    match call(
+        &guard,
+        &Request::SandboxPostFork {
+            sandbox_id: Some(sandbox.clone()),
+            pod_uid: None,
+        },
+    ) {
+        Response::Error { message } => assert!(message.contains("frozen"), "{message}"),
+        other => panic!("a frozen sandbox must be refused, got {other:?}"),
+    }
+    match call(
+        &guard,
+        &Request::SandboxResume {
+            sandbox_id: Some(sandbox.clone()),
+            pod_uid: None,
+        },
+    ) {
+        Response::SandboxState { frozen: false, .. } => {}
+        other => panic!("resume: {other:?}"),
+    }
+    let third = post_fork(&guard, &sandbox);
+    assert_machine_id(&third.2, &second.2);
+
+    stop(&guard, &vm_id);
+    stop(&guard, &fork_id);
+}
+
+/// The token file is keyed by the published UDS. Create, `post_fork`,
+/// delete, then create the same sandbox name again: the first VM's
+/// file is gone, and the new guest accepts a connection. A snapshot
+/// of the rotated guest writes that token into `fc.json` at mode 0600.
+#[test]
+fn test_fc_recreate_same_name_connects_and_meta_is_0600() {
+    common::ensure_firecracker_installed();
+    let snaps = SnapRoot::new("re");
+    let guard = spawn_daemon("re", &snaps, &[]);
+    let sandbox = format!("sb-re-{}", std::process::id());
+    let mut cfg = config(Backend::Firecracker, &sandbox);
+    cfg.pod_uid = None;
+    let before = fc_token_files();
+
+    let (vm_id, _) = create(&guard, cfg.clone());
+    let _ = post_fork(&guard, &sandbox);
+    let created: Vec<_> = fc_token_files().difference(&before).cloned().collect();
+    assert_eq!(
+        created.len(),
+        1,
+        "post_fork should write one token file, got {created:?}"
+    );
+    let token_file = &created[0];
+
+    let (snap_id, _, _, _) = snapshot(&guard, &sandbox, "clean");
+    let meta = snaps.0.join(&snap_id).join("fc.json");
+    let mode = std::fs::metadata(&meta)
+        .unwrap_or_else(|e| panic!("stat {}: {e}", meta.display()))
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "{}", meta.display());
+
+    stop(&guard, &vm_id);
+    assert!(
+        !token_file.exists(),
+        "token file {} survived StopVm",
+        token_file.display()
+    );
+
+    let (_, ep) = create(&guard, cfg);
+    assert_eq!(sh(&ep, "echo ok"), "ok");
+    assert!(
+        !token_file.exists(),
+        "recreate resurrected {}",
+        token_file.display()
+    );
+    assert_eq!(
+        fc_token_files(),
+        before,
+        "recreate wrote a token file for an open agent"
+    );
+}
+
+/// `fc-*` files in the agent-token directory. The path is
+/// `api::AGENT_TOKEN_DIR`; that constant is crate-private.
+fn fc_token_files() -> BTreeSet<PathBuf> {
+    let mut out = BTreeSet::new();
+    let Ok(rd) = std::fs::read_dir("/run/k7d/agent-tokens") else {
+        return out;
+    };
+    for ent in rd.flatten() {
+        let name = ent.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with("fc-") && !name.ends_with(".tmp") {
+            out.insert(ent.path());
+        }
+    }
+    out
+}
+
+/// `(vm_id, reseeded, machine_id)`.
+fn post_fork(guard: &DaemonGuard, sandbox_id: &str) -> (String, bool, String) {
+    match call(
+        guard,
+        &Request::SandboxPostFork {
+            sandbox_id: Some(sandbox_id.to_string()),
+            pod_uid: None,
+        },
+    ) {
+        Response::SandboxPostFork {
+            vm_id,
+            reseeded,
+            machine_id,
+            ..
+        } => (vm_id, reseeded, machine_id),
+        other => panic!("sandbox_post_fork({sandbox_id}): {other:?}"),
+    }
+}
+
+fn assert_machine_id(got: &str, previous: &str) {
+    assert_eq!(got.len(), 32, "machine id {got:?}");
+    assert!(
+        got.chars().all(|c| c.is_ascii_hexdigit()),
+        "machine id {got:?} is not hex"
+    );
+    assert_ne!(got, previous, "machine id was not rewritten");
 }

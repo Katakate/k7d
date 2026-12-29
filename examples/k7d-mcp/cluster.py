@@ -336,6 +336,8 @@ def bring_up(
                 "memory_mb": memory_mb,
                 "vcpus": ubuntu_src.NODE_VCPUS,
                 "vsock": True,
+                # Dials the guest by vsock CID. An omitted backend is Firecracker.
+                "backend": "native",
                 "cmdline": cmdline,
                 "block_devices": [{"host_path": str(dest), "readonly": False}],
                 "network": {

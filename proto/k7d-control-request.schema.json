@@ -589,6 +589,10 @@
             "sandbox_pause"
           ]
         },
+        "pod": {
+          "description": "The pod, as the Kubernetes API returns it. k7d reads its probes and its `metadata.uid`. Without it k7d runs `kubectl get pods` on the node, which needs a kubeconfig that uid `k7d` can read.",
+          "default": null
+        },
         "pod_uid": {
           "description": "Kubernetes pod UID.",
           "default": null,
@@ -618,6 +622,37 @@
           "type": "string",
           "enum": [
             "sandbox_resume"
+          ]
+        },
+        "pod_uid": {
+          "description": "Kubernetes pod UID.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sandbox_id": {
+          "description": "CRI sandbox identity.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    {
+      "description": "Give one sandbox its own kernel RNG state, `/etc/machine-id`, and SSH host keys. The reply is sent after the guest has finished. A second call does the work again; it does not replay the first reply. `fork_vm` does not do this: a fork keeps the source's RNG, machine id, and host keys until this op runs.\n\nName the sandbox by exactly one of `sandbox_id` / `pod_uid`. Refused while the sandbox is frozen.",
+      "type": "object",
+      "required": [
+        "op"
+      ],
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": [
+            "sandbox_post_fork"
           ]
         },
         "pod_uid": {
@@ -1536,6 +1571,137 @@
           "type": "string"
         }
       }
+    },
+    {
+      "description": "Resident memory, CPU time, and running or paused state of one sandbox, or of every sandbox when both names are omitted.\n\nName a sandbox by exactly one of `sandbox_id` or `pod_uid`. Both set is an error. Neither set lists every VM that has a sandbox id. An unknown id is an error. A VM with no sandbox id is not a sandbox and is left out of the list.",
+      "type": "object",
+      "required": [
+        "op"
+      ],
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": [
+            "usage"
+          ]
+        },
+        "pod_uid": {
+          "description": "Pod UID. Mutually exclusive with `sandbox_id`.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sandbox_id": {
+          "description": "CRI sandbox id. `None` with `pod_uid` also `None` lists every sandbox.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      }
+    },
+    {
+      "description": "Copy a snapshot directory onto `dst`.\n\n`src` is one VM (`memory.bin` in the directory) or a cluster of those, and it must sit in the snapshot store. `dst` must sit in the staging directory. The source CPU profile and VMM version are `host-stamp.json` in the snapshot. This daemon measures the target. The copy is refused, before any payload byte is read, unless both are AMD, the same family, the same `k7d-bundle` profile, and the same `kvm:<api>` or `firecracker:<release>`. The profile hash clears host APIC ids first. Only chunks the destination lacks are written. Holes are not written.",
+      "type": "object",
+      "required": [
+        "dst",
+        "op",
+        "src"
+      ],
+      "properties": {
+        "dst": {
+          "description": "Destination directory, inside the staging directory.",
+          "type": "string"
+        },
+        "op": {
+          "type": "string",
+          "enum": [
+            "replicate_copy"
+          ]
+        },
+        "src": {
+          "description": "Source snapshot directory, inside the snapshot store.",
+          "type": "string"
+        }
+      }
+    },
+    {
+      "description": "Copy `dir` into the snapshot store, one `snap-` id per VM.\n\n`dir` must sit in the staging directory. Same stamp refusal as `replicate_copy`. A cluster is the same loop. A member that fails removes the ids this call already published.",
+      "type": "object",
+      "required": [
+        "dir",
+        "op"
+      ],
+      "properties": {
+        "dir": {
+          "description": "Source snapshot directory, VM or cluster, inside staging.",
+          "type": "string"
+        },
+        "op": {
+          "type": "string",
+          "enum": [
+            "replicate_restore"
+          ]
+        }
+      }
+    },
+    {
+      "description": "Fork each restored snapshot, in order.\n\nA cluster is this list. The first failure names the id and stops the loop. `sandbox_id`, `pod_uid`, `pod_namespace`, and `pod_netns` are the fork pod. They are passed through to `fork_from_snapshot` the same way as the upgrade handoff, so the fork is registered and `sandbox_post_fork` can name it. Omit them and the fork is not registered. `sandbox_id` names one snapshot, not a cluster. A caller that omits the four fields still decodes: protocol 4 did not grow a new version. A sandbox that already runs the fork of that snapshot for that pod (its shim forked it at Create from `k7.katakate.org/resume`) gets that VM back. A sandbox that runs any other VM is refused.",
+      "type": "object",
+      "required": [
+        "op",
+        "snapshot_ids"
+      ],
+      "properties": {
+        "op": {
+          "type": "string",
+          "enum": [
+            "replicate_fork"
+          ]
+        },
+        "pod_namespace": {
+          "description": "Kubernetes namespace of the fork pod.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pod_netns": {
+          "description": "CNI netns of the fork pod. A networked snapshot whose source was attached to a pod netns must name one.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "pod_uid": {
+          "description": "Kubernetes pod UID of the fork pod.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "sandbox_id": {
+          "description": "CRI sandbox identity of the fork pod. One snapshot only.",
+          "default": null,
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "snapshot_ids": {
+          "description": "Snapshot ids from `replicate_restore`.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
     }
   ],
   "definitions": {
@@ -1566,10 +1732,10 @@
       ]
     },
     "Backend": {
-      "description": "VMM engine a VM is created on.\n\nSerde names are `\"native\"` and `\"firecracker\"`. Omitted fields deserialise as [`Backend::Native`].",
+      "description": "VMM engine a VM runs on.\n\nSerde names are `\"native\"` and `\"firecracker\"`. [`Default`] is [`Backend::Native`], which is what an omitted field means on a persisted record. A new create uses `default_create_backend` in `control` instead, and that is Firecracker.",
       "oneOf": [
         {
-          "description": "In-process KVM VMM (`crates/k7d/src/vm.rs`).",
+          "description": "In-process KVM VMM (`crates/k7d/src/vm.rs`). One trust domain per host: every VM of the host shares the daemon process.",
           "type": "string",
           "enum": [
             "native"
@@ -1967,8 +2133,8 @@
       "type": "object",
       "properties": {
         "backend": {
-          "description": "VMM engine. Omitted / `\"native\"` is the in-process KVM VMM; `\"firecracker\"` is stock Firecracker under the stock jailer. A Firecracker VM has no network, no disks and no virtiofs — those fields are rejected rather than ignored.",
-          "default": "native",
+          "description": "VMM engine for a new VM. Omitted is Firecracker: each VM gets its own jail. `\"native\"` is the in-process KVM VMM, and only when the caller sets it. Native keeps every VM of a host in one process, which is one trust domain per host. Virtiofs is refused on Firecracker. A sandbox record or a snapshot does not use this default: an absent field there is still native, so a 0.11.0 native sandbox restores on native.",
+          "default": "firecracker",
           "allOf": [
             {
               "$ref": "#/definitions/Backend"

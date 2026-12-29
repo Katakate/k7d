@@ -21,9 +21,9 @@ const OKD_DIR: &str = "/var/lib/okd-crio";
 const DISK: &str = "/var/lib/okd-crio/okd.qcow2";
 const OC_BIN: &str = "/var/cache/k7d-okd/oc";
 const SSH_KEY: &str = "/var/lib/okd-crio/id_ed25519";
-const NS: &str = "k7-crio-57a";
+const NS: &str = "k7-crio-docker";
 const TENANT: &str = "k7tenant";
-const TENANT_PASS: &str = "k7tenant-57a";
+const TENANT_PASS: &str = "k7tenant-crio";
 const SETUP: &str = "qemu-nested-kvm";
 const V010_URL: &str =
     "https://github.com/Katakate/k7d/releases/download/v0.10.0/k7d-v0.10.0-x86_64-linux.tar.gz";
@@ -229,15 +229,15 @@ exec qemu-system-x86_64 -name okd-crio -machine q35,accel=kvm -cpu host -smp 12 
   -drive file={DISK},if=virtio,cache=unsafe,discard=unmap \
   -netdev user,id=n0,net=10.0.2.0/24,host=10.0.2.2,dns=10.0.2.3,hostfwd=tcp:127.0.0.1:16443-:6443,hostfwd=tcp:127.0.0.1:2222-:22 \
   -device virtio-net-pci,netdev=n0 -display none \
-  -serial file:{OKD_DIR}/serial-disk-57a.log
+  -serial file:{OKD_DIR}/serial-disk-crio.log
 "#
     );
-    fs::write(format!("{OKD_DIR}/run-57a.sh"), script).expect("write run-57a.sh");
+    fs::write(format!("{OKD_DIR}/run-crio.sh"), script).expect("write run-crio.sh");
     let out = Command::new("bash")
         .args([
             "-c",
             &format!(
-                "chmod 755 {OKD_DIR}/run-57a.sh; nohup bash -c '{OKD_DIR}/run-57a.sh >>{OKD_DIR}/qemu-57a.out 2>&1' >/dev/null 2>&1 & echo $!"
+                "chmod 755 {OKD_DIR}/run-crio.sh; nohup bash -c '{OKD_DIR}/run-crio.sh >>{OKD_DIR}/qemu-crio.out 2>&1' >/dev/null 2>&1 & echo $!"
             ),
         ])
         .output()
@@ -386,7 +386,7 @@ fn ensure_tarball() -> PathBuf {
 }
 
 fn install_k7d(tarball: &Path) {
-    scp_to_node(tarball, "/tmp/k7d-57a.tgz");
+    scp_to_node(tarball, "/tmp/k7d-crio.tgz");
     // The tarball's unit still has RuntimeDirectory=. The workspace
     // unit does not. Install that unit, or the guest's second
     // `systemctl restart` dies 233/RUNTIME_DIRECTORY (SELinux).
@@ -399,13 +399,13 @@ fn install_k7d(tarball: &Path) {
     scp_to_node(&installer, "/tmp/k7d-install.sh");
     let script = r#"
 set -euo pipefail
-rm -rf /tmp/k7d-57a
-mkdir -p /tmp/k7d-57a
-tar -xzf /tmp/k7d-57a.tgz -C /tmp/k7d-57a --strip-components=1
-cp /tmp/k7d.service.in /tmp/k7d-57a/k7d.service.in
-cp /tmp/k7d-install.sh /tmp/k7d-57a/install.sh
-chmod 755 /tmp/k7d-57a/install.sh
-/tmp/k7d-57a/install.sh --with-crio
+rm -rf /tmp/k7d-crio
+mkdir -p /tmp/k7d-crio
+tar -xzf /tmp/k7d-crio.tgz -C /tmp/k7d-crio --strip-components=1
+cp /tmp/k7d.service.in /tmp/k7d-crio/k7d.service.in
+cp /tmp/k7d-install.sh /tmp/k7d-crio/install.sh
+chmod 755 /tmp/k7d-crio/install.sh
+/tmp/k7d-crio/install.sh --with-crio
 # v0.10.0 install.sh does not restorecon. CRI-O on SCOS refuses a
 # shim whose label is still the staging context. Main's install.sh
 # does this itself; running it again is idempotent.
@@ -933,7 +933,7 @@ fn record(test: &str, wall: Duration, scc: &str, extra: &str) {
         wall.as_secs()
     );
     eprintln!("{line}");
-    let path = format!("{OKD_DIR}/57a-results.tsv");
+    let path = format!("{OKD_DIR}/crio-results.tsv");
     let mut f = OpenOptions::new()
         .create(true)
         .append(true)
@@ -1196,9 +1196,9 @@ command -v docker
     let lab = format!(
         r#"
 set -eu
-rm -rf /tmp/lab57a
-mkdir -p /tmp/lab57a
-cd /tmp/lab57a
+rm -rf /tmp/labcrio
+mkdir -p /tmp/labcrio
+cd /tmp/labcrio
 cat > lab.conf <<'EOF'
 r1[0]="A"
 r1[1]="B"
@@ -1290,7 +1290,7 @@ kathara lclean
 echo LCLEAN_OK
 left=$(docker ps -a --format '{{{{.Names}}}}' | grep -E '^(r1|r2|h1|h2)$' || true)
 echo "LEFT=${{left:-none}}"
-nets=$(docker network ls --format '{{{{.Name}}}}' | grep -E 'lab57a|_A$|_B$|_C$' || true)
+nets=$(docker network ls --format '{{{{.Name}}}}' | grep -E 'labcrio|_A$|_B$|_C$' || true)
 echo "NETS=${{nets:-none}}"
 "#,
         frr = FRR,

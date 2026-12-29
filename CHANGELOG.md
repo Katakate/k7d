@@ -5,6 +5,200 @@ All notable changes to this project are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.12.0] — 2026-12-29
+
+### Breaking
+
+- The control protocol stays version 4. Version 3 is still
+  accepted, so a 0.11.0 client and k7 0.x still connect. Version 2
+  is two behind and is refused.
+
+### Changed (breaking)
+
+- A 0.11.0 client that sends `create_vm` with no `backend` used to
+  get native and now gets Firecracker. Virtiofs is refused. The guest
+  has no host vsock CID. Live dilation follows the Firecracker path.
+  Native stays available by `backend: native`, the annotation, or
+  RuntimeClass `k7`. On k3s the CRI does not stamp the handler and
+  RuntimeClass `k7` has no ConfigPath, so that empty shim signal stays
+  native. RuntimeClass `k7-fc` is the field `firecracker`. A sandbox
+  record or a snapshot that omits `backend` stays native. Native is
+  one trust domain per host: every VM shares the daemon process.
+- `K7D_POOL_BACKEND` defaults to `firecracker`, so a create that omits
+  `backend` is served from the pool. An operator who set
+  `K7D_POOL_SIZE` and relied on the native default must set
+  `K7D_POOL_BACKEND=native`. A native create misses a firecracker-only
+  pool and cold-boots.
+
+### Added
+
+- A native guest booted without vsock keeps CID 0. The helper listens
+  on vsock only when a virtio-vsock device (id 19) is present;
+  `/dev/vsock` alone is the protocol family and is not a device.
+  Otherwise it listens on COM2. After a restore-swap, reconnecting
+  that guest no longer waits for the boot marker the old serial
+  buffer took with it. The new UART has RX interrupts turned back
+  on, so the ping wakes the helper instead of timing out as
+  `Vsock { cid: 0 }`.
+- `replicate_fork` takes `sandbox_id`, `pod_uid`, `pod_namespace`, and
+  `pod_netns` and passes them to `fork_from_snapshot`, the same way the
+  upgrade handoff does. Omit them and the call still decodes. The
+  control protocol stays 4, and version 3 is still accepted.
+- `sandbox_post_fork` runs in one guest after `fork_vm`: reseed the
+  CRNG, write a new `/etc/machine-id`, regenerate SSH host keys the
+  guest already has, run `/etc/k7d/post-fork.d/*`, and send a
+  gratuitous ARP. `fork_vm` itself still leaves the fork
+  byte-identical.
+- `usage` reports one sandbox, or every sandbox when both names are
+  omitted. Each row has `private_memory_bytes`,
+  `shared_memory_bytes`, `cpu_time_ns`, and `state` (`running` or
+  `paused`). Keyframe-shared bytes are resident file pages, including
+  a file mapped by only one process.
+- A Firecracker snapshot restores on the version that wrote it.
+  `pins.env` `REVOKED` stops start, restore, and fork. `k7d
+  firecracker gc` removes a version only when it is not the default
+  and nothing is using it.
+- A sandbox snapshot survives pod teardown. `StopVm` drops the VM and
+  leaves the snapshot. Only an explicit delete, or a budget refusal
+  at creation, removes it.
+
+### Fixed
+
+- Usage of a Firecracker sandbox with more than 3 GiB of memory: k7d counts
+  both parts of its memory. Before, the call failed, and k7 could not move
+  such a sandbox to another node.
+- A sandbox can have 32 GiB of snapshots by default, not 16 GiB, so a 10 GiB
+  sandbox can have a snapshot and also be suspended.
+- A command without a terminal goes on when a snapshot or a live fork
+  cuts its connection into the guest: `kubectl exec` and the CRI connect
+  again and lose no output and no input. A terminal session still ends.
+- `kubectl exec -i` and `kubectl cp` into a sandbox did not work: a command
+  without a terminal got no input, its output arrived only when it ended, and
+  output that is not UTF-8 text was changed. Input and output are now passed on
+  as they come, byte for byte.
+- About one pod in 300 started ten seconds late: a helper program that ended at
+  once was reaped before the shim could wait for it, and the first attempt
+  failed. The same race could hide that a helper had failed. The shim now waits
+  for its own helpers only.
+- A native sandbox could stop answering some time after a snapshot, a
+  suspend or a fork, and so could every fork of it: a console write that was in
+  progress at the snapshot never continued, and the guest agent blocked
+  when the console buffer was full. The restored console now continues it.
+- The release has `k7d-snapshot-mover`, which copies an exported snapshot to
+  and from S3 or an OCI registry. Its new `delete` command removes one.
+- Export and import of a snapshot no longer read and hash the empty parts of
+  its disk, so a mostly empty disk is copied much sooner.
+- `k7d-snapshot-mover delete` works with S3 servers that write characters as
+  numeric references in their object lists.
+- A native snapshot, suspend or fork no longer ends the sandbox on a kernel
+  that refuses to write back a CPU register it reported itself, as
+  OpenShift's kernel does on AMD Zen 2.
+- A native guest no longer stops during boot when k7d runs inside a VM. KVM
+  sometimes left the guest's timer interrupt undelivered; k7d now notices
+  and makes KVM deliver it.
+- On Ubuntu and Debian, a system update no longer restarts k7d, which
+  ended every running VM: the installer tells `needrestart` to leave it.
+- A Firecracker point that was cut short, by an error or a daemon
+  crash, no longer leaves the next one incomplete: the next point is
+  Full. A restarted daemon keeps the last whole point.
+- On containerd, a snapshot could not be restored after its pod was
+  deleted: it named image files in the pod's shim directory, which goes
+  away with the pod. A snapshot now keeps its own copy of them. A fork
+  can also be forked or snapshotted after its source pod is gone.
+- `sandbox_pause` takes the pod in the request (`pod`), and reads the
+  probes from it. It used to need `kubectl` on the node and a kubeconfig
+  that uid `k7d` can read, so it failed on a worker node and on a k3s
+  server with the default file mode. Without `pod` it still does that.
+- With stock containerd or RKE2, a `k7-fc` pod failed with "hostPath /
+  unsupported PVC volumes are disabled", because the pod's own
+  `/dev/shm` directory was taken for a user hostPath. Their sandbox
+  directories are now recognized, as those of k3s and CRI-O were.
+- On a first install, `/var/lib/k7d/trees` stayed off the reflink disk
+  because the daemon, now uid `k7d`, cannot create the link itself.
+  Every snapshot keyframe was a full memory copy. `install.sh` creates
+  the link. It also stops when `mkfs.xfs` is missing and warns when
+  `mkfs.erofs` is.
+- A native `sandbox_snapshot` failed after the memory dump with
+  `KVM_GET_API_VERSION: Invalid argument`. The host stamp's ioctl
+  omitted its argument; the kernel requires that argument to be 0
+  and returns `EINVAL` otherwise. The snapshot was thrown away and
+  the caller's snapshot object stayed empty.
+- The snapshot content digest walks extents and hashes fixed-size
+  blocks of the logical bytes. An all-zero block is the same marker
+  whether it is a hole or written zeros, so the digest follows the
+  content. The prefix is `sha256-v2:`. A digest stored by rc1 or rc2
+  uses `sha256:` and is not compared with it. Hashing an 8 GiB
+  sparse scratch disk as a solid run of zeros took longer than the
+  caller's snapshot deadline, so the snapshot object stayed empty
+  while the daemon still published the copy and later retries
+  filled the per-sandbox budget.
+- `install.sh` snapshots live sandboxes before it restarts k7d and the
+  new process forks them back under the same sandbox ids. A restart
+  of the running daemon drops every VM, including Firecracker, and
+  deletes the reattach records, so lookup, exec, and rollback all
+  failed after an upgrade from 0.11.0. The checkpoint is taken by the
+  new binary against the daemon that is still serving, which is what
+  makes it work when that daemon is 0.11.0. Native rollback of a
+  sandbox restored that way retargets the snapshot's writable disks
+  at the files the restored VM has; the captured paths name a scratch
+  image the previous process deleted. One snapshot that cannot be
+  restored is written to `handoff.failed.json` and the daemon still
+  serves; a checkpoint that aborts deletes the snapshots it already
+  took. The guest that comes back is the checkpoint, not the instant
+  of the restart: guests are not paused across that gap, and the
+  `k7d.upgrade=handoff` snapshots are left in place because the
+  restored sandbox maps them. Pausing for the gap, and removing those
+  snapshots, are follow-ups.
+  `upgrade_from_0_11_0_keeps_live_sandboxes` passed in 71.52s on
+  `#406` at `0d4ab61d`, exit 0. The public v0.11.0 tarball sha256
+  is `1c7f38b3491f63645164c93f46c1ca8e487470ee5ab82958170d60941bc738a4`.
+  `PASS upgrade 0.11.0 -> this tree`.
+- `install.sh --with-k3s` no longer treats the `Do NOT add
+  BinaryName` comment as a `BinaryName` key, so a second run can
+  finish on a template that already has both runtime blocks.
+- Firecracker rollback no longer deletes the sandbox when the
+  persistent TAP is already in the pod netns. The live TAP is parked,
+  the replacement is loaded first, and a failed reattach puts the
+  running VM back.
+- A cold snapshot no longer injects `TRANSPORT_RESET` into a source
+  that keeps running. The event goes to the restored VM.
+- `serde_json` is 1.0.157 and `pin-project-lite` is 0.2.19.
+
+- A Firecracker sandbox was lost in an upgrade from 0.11.0 on newer
+  kernels. The kernel reports a link name that is already taken in
+  two different wordings, and the restore recognised only one.
+- On an Intel CPU with two kinds of core, a node could refuse its own
+  snapshot with `cpu profile mismatch`. The profile is now always read
+  on the lowest-numbered allowed CPU.
+- A snapshot delete that stopped halfway made every new snapshot fail.
+  Startup now removes what such a delete left.
+- A daemon that stopped during keyframe cleanup could later delete the
+  first keyframe while a suspended node still needed it.
+- Resume finds the memory generation of a suspended tree node when the
+  node it was forked from was prepared later.
+- A snapshot cannot be deleted while `tree_adopt_cluster` holds a VM
+  that was restored from it.
+- `prepare_fork_source` removes its directory when it fails. It used
+  to leave up to the guest's RAM size in `TMPDIR`.
+- `snapshot_export` keeps sparse files sparse when source and target
+  are on different filesystems, and accepts the shim's image slots.
+- `snapshot_import` names cached images by the sha256 of their bytes,
+  so an image that another node built differently no longer collides.
+- A pod with the annotation `k7.katakate.org/resume` starts from that
+  snapshot. The shim used to boot it fresh.
+- `install.sh` no longer stops when the running daemon lists a sandbox
+  whose record is gone.
+
+### Security
+
+- k7d and `install.sh` set the owner of state directories through an
+  open descriptor and do not follow links there. Before, uid `k7d`
+  could make root change the owner of another path.
+
+### Changed
+
+- The crate and `packaging/install.sh` are version 0.12.0.
+
 ## [0.11.0] — 2026-12-04
 
 ### Breaking
@@ -106,7 +300,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   written by v1.16.2 does not load on v1.18.0 (`PUT /snapshot/load`
   returns HTTP 400, `bitcode error`). Native stays the
   backend for trusted fleets. The `VmConfig.backend` serde default is
-  unchanged.
+  unchanged in this release. 0.12.0 changes a new create: omitting
+  `backend` is Firecracker. A 0.11.0 record that omits it stays native.
 
 ### Security
 
@@ -309,7 +504,7 @@ Guest time warp sits next to warm fork: a cluster can jump idle wall
 clock, dilate KVM time, and still snapshot and fork. Mid-tree forks
 take O(divergence) reflink keyframes. A host-enforced network jail
 contains a rogue agent, and the gym can fork, prepare, and score a
-live red-vs-blue lease.
+live red-vs-blue match.
 
 ### Added
 
@@ -356,7 +551,7 @@ live red-vs-blue lease.
 
 Ubuntu 24.04 is now a first-class guest: a three-node k3s cluster boots
 on bare VMs, takes Cilium, Tetragon, and Longhorn, and still warm-forks.
-A gym leases those nodes, a tree jailer contains them, and an MCP demo
+A gym checks out those nodes, a tree jailer contains them, and an MCP demo
 plus live viewer show a cluster-fork incident end to end.
 
 ### Added
@@ -367,7 +562,7 @@ plus live viewer show a cluster-fork incident end to end.
   fork-and-diff of Tetragon events.
 - Longhorn on Ubuntu nodes, plus persistent data disks that survive a
   warm fork as reflink-CoW copies.
-- Single-node gym: lease, act, score, TTL reap; a v0 fault catalog
+- Single-node gym: checkout, act, score, TTL reap; a v0 fault catalog
   (inject / contain / restore); a gym router with sticky groups and
   drain; Tetragon scoreboard and reset arm.
 - k7d MCP server and an incident demo (fork, inspect, remediate), with

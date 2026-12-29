@@ -38,16 +38,26 @@ fetch "$RAW/deployment.yaml" "$ROUTER_DEPLOYMENT_SHA256" "$TMP/router-deployment
 fetch "$RAW/service.yaml" "$ROUTER_SERVICE_SHA256" "$TMP/router-service.yaml"
 pin_image "$TMP/router-deployment.yaml" "registry.k8s.io/agent-sandbox/sandbox-router-go:latest" "$ROUTER_IMAGE"
 
+rollout() {
+  kubectl -n agent-sandbox-system rollout status "deploy/$1" --timeout=300s && return
+  {
+    kubectl -n agent-sandbox-system get pods -o wide
+    kubectl -n agent-sandbox-system get events --sort-by=.lastTimestamp | tail -n 20
+    kubectl describe nodes | grep -E '^(Name|Taints):|Pressure|Ready '
+  } >&2
+  return 1
+}
+
 echo "==> agent-sandbox $AGENT_SANDBOX_VERSION: CRDs + controller"
 kubectl apply --server-side --force-conflicts -f "$TMP/core.yaml"
 kubectl wait --for=condition=Established --timeout=120s \
   crd/sandboxes.agents.x-k8s.io crd/sandboxtemplates.extensions.agents.x-k8s.io \
   crd/sandboxclaims.extensions.agents.x-k8s.io crd/sandboxwarmpools.extensions.agents.x-k8s.io
-kubectl -n agent-sandbox-system rollout status deploy/agent-sandbox-controller --timeout=300s
+rollout agent-sandbox-controller
 
 echo "==> sandbox-router (Go) $AGENT_SANDBOX_VERSION"
 for f in router-sa router-rbac router-deployment router-service; do
   kubectl apply -f "$TMP/$f.yaml"
 done
-kubectl -n agent-sandbox-system rollout status deploy/sandbox-router --timeout=300s
+rollout sandbox-router
 echo "==> agent-sandbox $AGENT_SANDBOX_VERSION installed"

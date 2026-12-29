@@ -13,7 +13,7 @@
     },
     {
       "title": "Crate map",
-      "purpose": "Map crates/k7d (VMM library + daemon control plane), crates/shim (containerd shim v2 thin client), crates/agent (guest agent), crates/replicate (placeholder). Top-level gym/ is the Ubuntu lease/act/score harness; examples/ holds k7view, the MCP sidecar, and cluster-tree-search. Orientation also comes from the Mintlify architecture page.",
+      "purpose": "Map crates/k7d (VMM library + daemon control plane), crates/shim (containerd shim v2 thin client), crates/agent (guest agent), crates/replicate (placeholder). Top-level gym/ is the Ubuntu act/score harness; examples/ holds k7view, the MCP sidecar, and cluster-tree-search. Orientation also comes from the Mintlify architecture page.",
       "parent": null
     },
     {

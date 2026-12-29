@@ -24,7 +24,7 @@
 //! loop from scratch.
 //!
 //! Like `test_shim.rs`, this file is **kubectl-based** — it relies
-//! on the bare-metal node's running k3s, the `k7` `RuntimeClass`, and
+//! on the build host's running k3s, the `k7` `RuntimeClass`, and
 //! the shim binary at `/usr/local/bin/containerd-shim-k7-v1`. The
 //! `ensure_shim_installed` helper takes care of installing the
 //! freshly-built shim and registering the `RuntimeClass` if missing,

@@ -22,12 +22,22 @@
 #
 # Content-cached like `cached_erofs_image`: the key is a digest of this
 # script, the helper scripts and units, the pinned rootfs tarball digest,
-# the agent binary, the apt package list, and the pinned k3s artifacts,
-# so an unchanged input set never rebuilds and any change to any of them
-# produces a new image rather than a stale hit.
+# the agent binary, the apt package list, the pinned k3s artifacts, the
+# guest DNS lines, the mirror URL, and the CA digest, so an unchanged
+# input set never rebuilds and any change to any of them produces a new
+# image rather than a stale hit.
 #
 # Requires root (loop mount + chroot), network (apt), and $OUT_DIR on a
 # reflink-capable filesystem.
+#
+# Guest net settings, same contract as k7d::config::GuestNetConfig.
+# Unset keeps the public resolvers and the image CA, and leaves apt
+# sources alone. A set value replaces that one. An empty value fails.
+# This does not edit the metal host's apt mirror
+# (your node provisioning).
+#   K7D_GUEST_DNS     comma or whitespace separated IPs (default 1.1.1.1 8.8.8.8)
+#   K7D_GUEST_MIRROR  http(s) URL; replaces archive.ubuntu.com and security.ubuntu.com
+#   K7D_GUEST_CA      absolute path of a bundle copied over ca-certificates.crt
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
@@ -153,6 +163,198 @@ UNITS
 
 die() { echo "build-node-image: $*" >&2; exit 1; }
 
+# Must match k7d::config::DEFAULT_GUEST_DNS.
+guest_dns_lines() {
+    local names=()
+    if [[ ! -v K7D_GUEST_DNS ]]; then
+        names=(1.1.1.1 8.8.8.8)
+    else
+        [[ -n "${K7D_GUEST_DNS//[[:space:]]/}" ]] || die "K7D_GUEST_DNS is set but empty"
+        local part tok
+        local -a parts=()
+        IFS=',' read -r -a parts <<< "$K7D_GUEST_DNS"
+        for part in "${parts[@]}"; do
+            part="${part#"${part%%[![:space:]]*}"}"
+            part="${part%"${part##*[![:space:]]}"}"
+            [[ -n "$part" ]] || die "K7D_GUEST_DNS contains an empty resolver"
+            for tok in $part; do
+                guest_dns_ok "$tok" || die "K7D_GUEST_DNS resolver '$tok' is not a usable IP address"
+                names+=("$tok")
+            done
+        done
+    fi
+    [[ ${#names[@]} -gt 0 ]] || die "K7D_GUEST_DNS is set but empty"
+    local ip
+    for ip in "${names[@]}"; do
+        printf 'nameserver %s\n' "$ip"
+    done
+}
+
+guest_dns_ok() {
+    local ip=$1
+    if [[ $ip == *:* ]]; then
+        guest_ipv6_ok "$ip"
+        return
+    fi
+    guest_ipv4_ok "$ip"
+}
+
+guest_ipv4_ok() {
+    local ip=$1 o1 o2 o3 o4
+    [[ $ip =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+    o1=${BASH_REMATCH[1]} o2=${BASH_REMATCH[2]} o3=${BASH_REMATCH[3]} o4=${BASH_REMATCH[4]}
+    local o
+    for o in "$o1" "$o2" "$o3" "$o4"; do
+        [[ $o =~ ^0[0-9] ]] && return 1
+        ((10#$o <= 255)) || return 1
+    done
+    # Loopback, unspecified, multicast. Same rejections as the daemon.
+    ((10#$o1 == 127)) && return 1
+    ((10#$o1 >= 224 && 10#$o1 <= 239)) && return 1
+    [[ $ip == 0.0.0.0 ]] && return 1
+    return 0
+}
+
+# Expand to eight hextets, then reject unspecified (::), loopback (::1),
+# and multicast (ff00::/8). Same three rejections as std::net::IpAddr.
+# A compressed form such as ::0 is unspecified too, and a group count
+# other than eight is not an address.
+guest_ipv6_ok() {
+    local ip=$1
+    [[ $ip =~ ^[0-9A-Fa-f:]+$ ]] || return 1
+    [[ $ip == *::*::* ]] && return 1
+    [[ $ip == :* && $ip != ::* ]] && return 1
+    [[ $ip == *: && $ip != *:: ]] && return 1
+    [[ $ip == *:::* ]] && return 1
+    local -a left=() right=() all=() nums=()
+    local h t n zeros i g v zero loop
+    if [[ $ip == *::* ]]; then
+        h=${ip%%::*}
+        t=${ip#*::}
+        if [[ -n $h ]]; then
+            IFS=: read -r -a left <<< "$h"
+        fi
+        if [[ -n $t ]]; then
+            IFS=: read -r -a right <<< "$t"
+        fi
+        n=$(( ${#left[@]} + ${#right[@]} ))
+        if (( n >= 8 )); then
+            return 1
+        fi
+        zeros=$(( 8 - n ))
+        if ((${#left[@]})); then
+            all=("${left[@]}")
+        fi
+        for ((i = 0; i < zeros; i++)); do
+            all+=(0)
+        done
+        if ((${#right[@]})); then
+            all+=("${right[@]}")
+        fi
+    else
+        IFS=: read -r -a all <<< "$ip"
+        if (( ${#all[@]} != 8 )); then
+            return 1
+        fi
+    fi
+    if (( ${#all[@]} != 8 )); then
+        return 1
+    fi
+    for g in "${all[@]}"; do
+        [[ $g =~ ^[0-9A-Fa-f]{1,4}$ ]] || return 1
+        v=$((16#$g))
+        nums+=("$v")
+    done
+    zero=1
+    for v in "${nums[@]}"; do
+        if (( v != 0 )); then
+            zero=0
+        fi
+    done
+    if (( zero == 1 )); then
+        return 1
+    fi
+    loop=1
+    for ((i = 0; i < 7; i++)); do
+        if (( nums[i] != 0 )); then
+            loop=0
+        fi
+    done
+    if (( nums[7] != 1 )); then
+        loop=0
+    fi
+    if (( loop == 1 )); then
+        return 1
+    fi
+    if (( nums[0] >= 16#ff00 )); then
+        return 1
+    fi
+    return 0
+}
+
+guest_mirror_ok() {
+    [[ -v K7D_GUEST_MIRROR ]] || return 0
+    [[ -n "${K7D_GUEST_MIRROR//[[:space:]]/}" ]] || die "K7D_GUEST_MIRROR is set but empty"
+    [[ $K7D_GUEST_MIRROR == http://* || $K7D_GUEST_MIRROR == https://* ]] \
+        || die "K7D_GUEST_MIRROR must start with http:// or https://"
+    local rest=${K7D_GUEST_MIRROR#*://}
+    [[ -n ${rest%%/*} ]] || die "K7D_GUEST_MIRROR has no host"
+    [[ $K7D_GUEST_MIRROR =~ ^[A-Za-z0-9._:/?%=+~#@-]+$ ]] \
+        || die "K7D_GUEST_MIRROR has a character that is not allowed in a mirror URL"
+}
+
+guest_ca_ok() {
+    [[ -v K7D_GUEST_CA ]] || return 0
+    [[ -n "${K7D_GUEST_CA//[[:space:]]/}" ]] || die "K7D_GUEST_CA is set but empty"
+    [[ $K7D_GUEST_CA == /* ]] || die "K7D_GUEST_CA must be an absolute path"
+    [[ -f $K7D_GUEST_CA ]] || die "K7D_GUEST_CA is not a regular file: $K7D_GUEST_CA"
+    [[ -s $K7D_GUEST_CA ]] || die "K7D_GUEST_CA is empty: $K7D_GUEST_CA"
+}
+
+# Literal replace. The mirror URL is not a sed replacement, so '&' is
+# rejected above and this does not interpret it.
+literal_replace() {
+    local text=$1 pat=$2 repl=$3 out=""
+    while [[ $text == *"$pat"* ]]; do
+        out+="${text%%"$pat"*}${repl}"
+        text=${text#*"$pat"}
+    done
+    printf '%s' "${out}${text}"
+}
+
+apply_guest_apt_mirror() {
+    [[ -v K7D_GUEST_MIRROR ]] || return 0
+    local changed=0 f text new from
+    for f in "$MNT/etc/apt/sources.list" "$MNT/etc/apt/sources.list.d/"*; do
+        [[ -f $f ]] || continue
+        text=$(<"$f")
+        new=$text
+        for from in \
+            http://archive.ubuntu.com/ubuntu \
+            https://archive.ubuntu.com/ubuntu \
+            http://security.ubuntu.com/ubuntu \
+            https://security.ubuntu.com/ubuntu
+        do
+            new=$(literal_replace "$new" "$from" "$K7D_GUEST_MIRROR")
+        done
+        if [[ $new != "$text" ]]; then
+            printf '%s' "$new" > "$f"
+            changed=1
+        fi
+    done
+    [[ $changed -eq 1 ]] || die "K7D_GUEST_MIRROR is set but no archive.ubuntu.com or security.ubuntu.com URI was found to replace"
+}
+
+install_guest_ca() {
+    [[ -v K7D_GUEST_CA ]] || return 0
+    local dest="$MNT/etc/ssl/certs/ca-certificates.crt"
+    mkdir -p "$(dirname "$dest")"
+    # Replace, including after ca-certificates regenerates the bundle.
+    rm -f "$dest"
+    cp "$K7D_GUEST_CA" "$dest"
+    chmod 644 "$dest"
+}
+
 # True if any process holds `img` open. A FICLONE clone does not pin
 # its source; anything booted directly off the base would.
 img_is_open() {
@@ -216,6 +418,33 @@ if [[ "${1:-}" == --gc-only ]]; then
     exit 0
 fi
 
+guest_mirror_ok
+guest_ca_ok
+# Command substitution strips trailing newlines. Keep the final one so
+# resolv.conf matches the unset pair byte for byte.
+DNS_LINES=$(guest_dns_lines; printf x)
+DNS_LINES=${DNS_LINES%x}
+if [[ -v K7D_GUEST_CA ]]; then
+    CA_HASH=$(sha256sum "$K7D_GUEST_CA" | awk '{print $1}')
+else
+    CA_HASH=""
+fi
+
+if [[ "${1:-}" == --print-guest-net ]]; then
+    printf '%s' "$DNS_LINES"
+    if [[ -v K7D_GUEST_MIRROR ]]; then
+        printf 'mirror=%s\n' "$K7D_GUEST_MIRROR"
+    else
+        printf 'mirror=-\n'
+    fi
+    if [[ -v K7D_GUEST_CA ]]; then
+        printf 'ca=%s\n' "$K7D_GUEST_CA"
+    else
+        printf 'ca=-\n'
+    fi
+    exit 0
+fi
+
 PRINT_KEY=0
 [[ "${1:-}" == --print-key ]] && PRINT_KEY=1
 
@@ -250,6 +479,9 @@ KEY=$(
         echo "$ROOTFS_SHA256 $APT_PACKAGES $IMAGE_SIZE $NO_NETWORK_ONLINE_UNITS"
         echo "$MASKED_UNITS"
         echo "$K3S_VERSION $K3S_SHA256 $K3S_AIRGAP_SHA256 $K3S_IMAGES_TXT_SHA256"
+        printf '%s' "$DNS_LINES"
+        printf 'mirror=%s\n' "${K7D_GUEST_MIRROR-}"
+        printf 'ca=%s\n' "${CA_HASH:--}"
     } | sha256sum | cut -c1-16
 )
 BASE="ubuntu-${UBUNTU_RELEASE}-${KEY}"
@@ -337,7 +569,7 @@ tar -xpf "$TARBALL" -C "$MNT" --numeric-owner --xattrs-include='*'
 # systemd-resolved is masked below, and a dangling symlink is how a
 # guest ends up with working NAT and no DNS.
 rm -f "$MNT/etc/resolv.conf"
-printf 'nameserver 1.1.1.1\nnameserver 8.8.8.8\n' > "$MNT/etc/resolv.conf"
+printf '%s' "$DNS_LINES" > "$MNT/etc/resolv.conf"
 
 for d in dev dev/pts proc sys; do
     mkdir -p "$MNT/$d"
@@ -350,6 +582,8 @@ mount -t sysfs sysfs "$MNT/sys"
 in_chroot() { chroot "$MNT" /usr/bin/env DEBIAN_FRONTEND=noninteractive "$@"; }
 
 echo "==> installing $APT_PACKAGES"
+install_guest_ca
+apply_guest_apt_mirror
 in_chroot apt-get -qq update
 # shellcheck disable=SC2086 # word splitting of the package list is wanted
 in_chroot apt-get -qq install -y --no-install-recommends $APT_PACKAGES
@@ -357,6 +591,9 @@ in_chroot apt-get -qq install -y --no-install-recommends $APT_PACKAGES
 # behind it. Purge rather than mask so the binary is not even present.
 in_chroot apt-get -qq purge -y openssh-server >/dev/null 2>&1 || true
 in_chroot apt-get -qq clean
+# ca-certificates' postinst rebuilds the bundle. Put the operator
+# file back so the image ships that bundle, not the distro one.
+install_guest_ca
 
 KVER=$(ls "$MNT"/boot/vmlinuz-* | sed 's|.*/vmlinuz-||' | sort -V | tail -1)
 [[ -n "$KVER" ]] || die "no kernel installed in the image"
@@ -540,6 +777,9 @@ cat > "$MANIFEST" <<JSON
   "k3s_airgap_sha256": "${K3S_AIRGAP_SHA256}",
   "k3s_images_txt_sha256": "${K3S_IMAGES_TXT_SHA256}",
   "k3s_units_disabled": ["k3s.service", "k3s-agent.service"],
+  "guest_dns": "${DNS_LINES//$'\n'/ }",
+  "guest_mirror": "${K7D_GUEST_MIRROR-}",
+  "guest_ca_sha256": "${CA_HASH}",
   "no_network_online_units": "${NO_NETWORK_ONLINE_UNITS}",
   "masked_units": ${MASKED_JSON}
 }

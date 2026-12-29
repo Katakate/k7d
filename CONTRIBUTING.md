@@ -10,7 +10,7 @@ Thanks for contributing. Build, test, and RuntimeClass setup live in
 - Rust (version pinned in `rust-toolchain.toml`) and Docker
 - Optional: k3s for the kubectl / RuntimeClass suite
 
-macOS and the CI remote sandbox cannot compile the rust-vmm crates.
+macOS and a sandbox without KVM cannot compile the rust-vmm crates.
 If you edit elsewhere, use a remote Linux/KVM host via the Makefile
 `remote-*` targets (`K7_NODE_IP` required).
 

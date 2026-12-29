@@ -47,6 +47,7 @@ BUCKETS = [
     ("fork", "vmm", "Live CoW fork: fork source, keyframes, dirty bitmap", [
         "crates/k7d/src/fork.rs",
         "crates/k7d/src/vm/fork_ops.rs",
+        "crates/k7d/src/vm/irq_guard.rs",
     ]),
     ("clock", "vmm", "Clock owner: timer survey, warp, dilation", [
         "crates/k7d/src/vm/clock.rs",
@@ -77,6 +78,7 @@ BUCKETS = [
         "crates/k7d/src/control.rs",
         "crates/k7d/src/control/",
         "crates/k7d/src/sandbox_snapshot.rs",
+        "crates/k7d/src/upgrade_handoff.rs",
         "crates/k7d/src/api.rs",
         "crates/k7d/src/wire.rs",
         "crates/k7d-proto/src/",
@@ -86,6 +88,7 @@ BUCKETS = [
         "crates/k7d/src/latency.rs",
         "crates/k7d/src/guest.rs",
         "crates/k7d/src/cpu_profile.rs",
+        "crates/k7d/src/sandbox_usage.rs",
     ]),
     ("bundle", "tools", "Snapshot export bundle and mover", [
         "crates/k7d-bundle/src/",
@@ -108,7 +111,9 @@ BUCKETS = [
     ]),
     ("shim", "shim", "containerd-shim-k7-v1", ["crates/shim/src/"]),
     ("agent", "guest", "In-guest agent", ["crates/agent/src/"]),
-    ("replicate", "tools", "replicate (stub)", ["crates/replicate/src/"]),
+    ("replicate", "tools", "Cross-node snapshot copy, restore, and fork", [
+        "crates/replicate/src/",
+    ]),
 ]
 
 
@@ -187,6 +192,8 @@ def count(path):
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--max-core", type=int, help="fail if the core bucket exceeds this")
+    ap.add_argument("--max-replicate", type=int,
+                    help="fail if the replicate bucket exceeds this")
     ap.add_argument("--firecracker", type=pathlib.Path, metavar="DIR",
                     help="count a Firecracker checkout's matching core instead")
     args = ap.parse_args()
@@ -226,6 +233,10 @@ def main():
 
     if args.max_core is not None and totals["core"] > args.max_core:
         sys.exit(f"loc.py: core is {totals['core']} lines, over --max-core {args.max_core}")
+    if args.max_replicate is not None and totals["replicate"] > args.max_replicate:
+        sys.exit(
+            f"loc.py: replicate is {totals['replicate']} lines, over --max-replicate {args.max_replicate}"
+        )
 
 
 if __name__ == "__main__":

@@ -385,6 +385,7 @@ fn pty_read_until(s: &mut PtyExecSession, needle: &str, timeout: Duration) -> St
                     return acc;
                 }
             }
+            Ok(PtyEvent::Stderr(_)) => panic!("a terminal has no stderr"),
             Ok(PtyEvent::Exit(code)) => {
                 panic!("exec exited (code {code}) before {needle:?}; output: {acc:?}")
             }
@@ -416,6 +417,7 @@ fn pty_expect(s: &mut PtyExecSession, cmd: &str, needle: &str, timeout: Duration
                         return;
                     }
                 }
+                Ok(PtyEvent::Stderr(_)) => panic!("a terminal has no stderr"),
                 Ok(PtyEvent::Exit(code)) => {
                     panic!("exec exited (code {code}) before {needle:?}; output: {acc:?}")
                 }
@@ -436,6 +438,7 @@ fn pty_wait_exit(s: &mut PtyExecSession, timeout: Duration) -> i32 {
     while Instant::now() < deadline {
         match s.read_event() {
             Ok(PtyEvent::Stdout(_)) => {}
+            Ok(PtyEvent::Stderr(_)) => panic!("a terminal has no stderr"),
             Ok(PtyEvent::Exit(code)) => return code,
             Err(AgentError::Timeout) => {}
             Err(e) => panic!("pty stream error waiting for exit: {e}"),
@@ -494,6 +497,33 @@ fn test_container_exec_pty_protocol() {
         80,
     );
     assert!(err.is_err(), "pty exec in nonexistent container must fail");
+
+    // ── Pipes: input, bytes that are not text, stderr, exit code ──
+    let args = ["sh", "-c", "cat; echo err >&2; exit 5"].map(String::from);
+    let mut pipe = AgentClient::connect_pipe_exec(
+        &k7d::guest::AgentEndpoint::Vsock { cid },
+        Duration::from_secs(10),
+        "sandbox",
+        &args,
+    )
+    .expect("pipe handshake");
+    let sent: Vec<u8> = (0..=255).cycle().take(200_000).collect();
+    for part in sent.chunks(8192) {
+        pipe.send_stdin(part).unwrap();
+    }
+    pipe.send_eof().unwrap();
+    let (mut out, mut errors) = (Vec::new(), Vec::new());
+    let code = loop {
+        match pipe.read_event() {
+            Ok(k7d::api::PtyEvent::Stdout(b)) => out.extend(b),
+            Ok(k7d::api::PtyEvent::Stderr(b)) => errors.extend(b),
+            Ok(k7d::api::PtyEvent::Exit(code)) => break code,
+            Err(k7d::api::AgentError::Timeout) => {}
+            Err(e) => panic!("pipe exec: {e}"),
+        }
+    };
+    assert!(out == sent, "{} bytes of {}", out.len(), sent.len());
+    assert_eq!((errors.as_slice(), code), (&b"err\n"[..], 5));
 
     // ── Session 1: window size, resize, Ctrl+C, exit code ──
     let mut s = AgentClient::connect_pty_exec(

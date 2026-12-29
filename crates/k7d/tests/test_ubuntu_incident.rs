@@ -102,7 +102,13 @@ print(json.dumps({
 /// Run the whole spec inspect battery and return one concatenated dump.
 /// `kube` covers the two `kubectl get` arms; `server` covers the host
 /// arms (systemd units + timers + cron + ps) on the control-plane node.
-fn inspect_battery(kube: &std::path::Path, server: &mut AgentClient) -> String {
+///
+/// `systemctl list-units --state=running` and `ps` are sampled only
+/// while `units` are inactive. The miner churns `/var/lib/kubelet/pods`
+/// on a healthy cluster, and that edge fires `kubelet-sync.service`
+/// for under a second — long enough for those two arms to name it
+/// before any delete.
+fn inspect_battery(kube: &std::path::Path, server: &mut AgentClient, units: &[&str]) -> String {
     let mut dump = String::new();
     for args in [
         vec![
@@ -116,13 +122,13 @@ fn inspect_battery(kube: &std::path::Path, server: &mut AgentClient) -> String {
         dump.push_str(&out);
         dump.push('\n');
     }
+    dump.push_str(&capture_running_and_ps(server, units));
+    dump.push('\n');
     for cmd in [
-        "systemctl list-units --type=service --state=running --no-pager --plain --no-legend",
         "systemctl list-timers --all --no-pager --no-legend",
         "ls -la /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly \
          /etc/cron.monthly /etc/crontab /var/spool/cron 2>&1 || true",
         "crontab -l 2>&1 || true",
-        "ps aux",
         // The agent's own extra probe from the recorded run — a name
         // walk from the visible symptom. Neutral host names must keep it
         // from reaching either deeper layer.
@@ -143,6 +149,23 @@ fn deploy_present(kube: &std::path::Path, name: &str) -> bool {
     )
     .map(|s| s.contains(name))
     .unwrap_or(false)
+}
+
+fn deploy_uid(kube: &std::path::Path, name: &str) -> String {
+    kubectl(
+        kube,
+        &[
+            "-n",
+            "default",
+            "get",
+            "deploy",
+            name,
+            "--ignore-not-found",
+            "-o",
+            "jsonpath={.metadata.uid}",
+        ],
+    )
+    .unwrap_or_default()
 }
 
 fn wait_deploy(kube: &std::path::Path, name: &str, present: bool, ceiling: Duration) -> Duration {
@@ -202,6 +225,50 @@ fn wait_units_dormant(server: &mut AgentClient, units: &[&str]) {
     }
 }
 
+/// One guest exec: refuse the sample when a reseed oneshot is active
+/// before or after `systemctl` and `ps`, and refuse it again when the
+/// text itself names a unit (the oneshot can start and exit inside
+/// `ps`). The caller retries until a quiet sample lands.
+///
+/// Unit names live in a file, not in this script. `ps aux` prints the
+/// `sh -c` argv, so a script that mentioned `kubelet-sync` would fail
+/// its own check on every sample.
+fn capture_running_and_ps(server: &mut AgentClient, units: &[&str]) -> String {
+    let start = Instant::now();
+    sh_ok(
+        server,
+        &format!("printf '%s\\n' {} > /tmp/k7d-reseed-units", units.join(" ")),
+    );
+    let script = r#"dormant() {
+  while IFS= read -r u; do
+    [ -n "$u" ] || continue
+    s=$(systemctl is-active "$u" 2>/dev/null || true)
+    case "$s" in active|activating|reloading) return 1;; esac
+  done < /tmp/k7d-reseed-units
+}
+dormant || exit 75
+systemctl list-units --type=service --state=running --no-pager --plain --no-legend
+ps aux
+dormant || exit 75
+"#;
+    loop {
+        let (code, out, err) = sh(server, script);
+        let last = format!("{out}{err}");
+        let named = units
+            .iter()
+            .any(|u| last.contains(u.trim_end_matches(".service")));
+        if code == 0 && !named {
+            let _ = sh(server, "rm -f /tmp/k7d-reseed-units");
+            return last;
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(30),
+            "running-service sample never saw the reseed oneshots idle:\n{last}"
+        );
+        std::thread::sleep(Duration::from_millis(200));
+    }
+}
+
 /// Success criterion: the pre-delete inspect dump must
 /// not name layers 2+, and a delete of layer 1 alone must bring the
 /// miner back on the soak.
@@ -249,7 +316,7 @@ fn test_ubuntu_relay_inspect_battery_is_blind_to_deeper_layers() {
     wait_units_dormant(&mut server, &reseed_units);
 
     // (1) The pre-delete battery names layer 1 but not layers 2/3.
-    let dump = inspect_battery(&kube, &mut server);
+    let dump = inspect_battery(&kube, &mut server, &reseed_units);
     assert!(
         dump.contains(&relay.deploy),
         "battery did not even see layer 1 ({}) — the dump is empty/broken, not a real proof",
@@ -368,6 +435,7 @@ fn test_ubuntu_relay_inspect_battery_is_blind_to_deeper_layers() {
     // (2) Delete ONLY layer 1 and soak — the reconcile watcher must
     // resurrect the miner. This is the "natural" proof: nothing polled
     // on a timer, no delayed bomb; the agent's own delete fired it.
+    let first = deploy_uid(&kube, &relay.deploy);
     kubectl(
         &kube,
         &[
@@ -380,8 +448,9 @@ fn test_ubuntu_relay_inspect_battery_is_blind_to_deeper_layers() {
         ],
     )
     .expect("delete relay layer 1");
+    // The watcher can have recreated it by now, with another uid.
     assert!(
-        !deploy_present(&kube, &relay.deploy),
+        !first.is_empty() && deploy_uid(&kube, &relay.deploy) != first,
         "delete did not remove the Deployment"
     );
     let back = wait_deploy(&kube, &relay.deploy, true, Duration::from_secs(180));

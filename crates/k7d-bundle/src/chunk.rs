@@ -17,7 +17,7 @@ use crate::cpu::hex_bytes;
 /// Chunk plan of one regular file, plus the sha256 of every byte.
 #[derive(Debug)]
 pub struct FilePlan {
-    /// Hex sha256 of the whole file.
+    /// Hex sha256 of the whole file, or of the chunk list ([`plan_sparse`]).
     pub sha256: String,
     /// Chunks covering `[0, len)` with no gaps.
     pub chunks: Vec<ChunkRecord>,
@@ -25,6 +25,16 @@ pub struct FilePlan {
 
 /// Plan `path` at `chunk_size`.
 pub fn plan_file(path: &Path, chunk_size: u64) -> Result<FilePlan, String> {
+    plan(path, chunk_size, true)
+}
+
+/// Plan a snapshot file. `sha256` covers the chunk list, not the bytes: a
+/// writable disk is mostly holes, and hashing 8 GiB of zeros takes seconds.
+pub fn plan_sparse(path: &Path, chunk_size: u64) -> Result<FilePlan, String> {
+    plan(path, chunk_size, false)
+}
+
+fn plan(path: &Path, chunk_size: u64, every_byte: bool) -> Result<FilePlan, String> {
     check_chunk_size(chunk_size)?;
     let mut file = File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     let len = file
@@ -39,7 +49,9 @@ pub fn plan_file(path: &Path, chunk_size: u64) -> Result<FilePlan, String> {
         let end = offset + n;
         match span_is_hole(&file, offset, end)? {
             Some(true) => {
-                whole.update(vec![0u8; n as usize]);
+                if every_byte {
+                    whole.update(vec![0u8; n as usize]);
+                }
                 chunks.push(ChunkRecord {
                     offset,
                     len: n,
@@ -50,7 +62,9 @@ pub fn plan_file(path: &Path, chunk_size: u64) -> Result<FilePlan, String> {
             Some(false) | None => {
                 let bytes = read_at(&mut file, offset, n)?;
                 let hole = bytes.iter().all(|b| *b == 0);
-                whole.update(&bytes);
+                if every_byte {
+                    whole.update(&bytes);
+                }
                 chunks.push(ChunkRecord {
                     offset,
                     len: n,
@@ -64,6 +78,12 @@ pub fn plan_file(path: &Path, chunk_size: u64) -> Result<FilePlan, String> {
             }
         }
         offset = end;
+    }
+    if !every_byte {
+        for chunk in &chunks {
+            let digest = chunk.uncompressed_sha256.as_deref().unwrap_or("hole");
+            whole.update(format!("{} {} {digest}\n", chunk.offset, chunk.len));
+        }
     }
     Ok(FilePlan {
         sha256: hex_bytes(&whole.finalize()),
@@ -81,6 +101,9 @@ pub fn check_span(path: &Path, record: &ChunkRecord) -> Result<(), String> {
                 path.display(),
                 record.offset
             ));
+        }
+        if span_is_hole(&file, record.offset, record.offset + record.len)? == Some(true) {
+            return Ok(());
         }
         let bytes = read_at(&mut file, record.offset, record.len)?;
         if bytes.iter().any(|b| *b != 0) {

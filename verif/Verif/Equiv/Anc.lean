@@ -15,7 +15,7 @@ open Aeneas Aeneas.Std Result
 open Aeneas.Std.WP
 open k7d
 
-/-- The walk from a missing cursor is empty at every fuel. -/
+/-- The walk from a missing position is empty at every fuel. -/
 theorem walk_none (t : Tree.TreeModel) (f : Nat) :
     Tree.ancestorWalk t f none = [] := by
   cases f <;> rfl

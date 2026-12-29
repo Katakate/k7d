@@ -6,6 +6,7 @@
 use std::time::Instant;
 
 use crate::control::{Client, Request, Response, TreeForkedBranch, VmConfig};
+use crate::guest::Backend;
 use k7d_proto::TreeBudget;
 
 /// Wall-clocks from one quickstart run.
@@ -126,6 +127,10 @@ pub fn run_busybox_demo(
     let config = VmConfig {
         kernel: Some(kernel),
         initrd: Some(initrd),
+        // This busybox demo names the native engine: it asserts guest
+        // vsock CIDs and CoW forks. A create that omits the field is
+        // Firecracker.
+        backend: Backend::Native,
         ..VmConfig::default()
     };
 

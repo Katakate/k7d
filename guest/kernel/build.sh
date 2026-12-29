@@ -7,8 +7,10 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 KERNEL_VERSION="6.12.10"
 KERNEL_URL="https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz"
 # Line from https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc
-# 6.12.120 was tried for 0.11.0 and deferred: a native fork's source
-# agent does not accept a reconnect. See CHALLENGES.md.
+# The pin stays 6.12.10. Linux 6.12.112 walks virtio-mmio queues in
+# setup order; k7d does not patch that. A cold snapshot does not
+# inject TRANSPORT_RESET into a source that keeps running. See
+# CHALLENGES.md #337.
 KERNEL_TARBALL_SHA256="4a516e5ed748537a73cb42ec47fbbeb6df8b1298e8892c29c0e91de79095b297"
 BUILD_DIR="${SCRIPT_DIR}/linux-${KERNEL_VERSION}"
 CONFIG_FILE="${SCRIPT_DIR}/config-minimal"

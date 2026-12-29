@@ -23,8 +23,8 @@ use k7d_proto::bundle::{
 use k7d_proto::clock::ClockMode;
 use k7d_proto::control::{
     BlockDeviceConfig, ContainerScratchConfig, DataDiskConfig, DockerConfig, JailInfo, NetConfig,
-    Request, Response, ShareConfig, TreeForkedBranch, TreeSummary, TreeUsageInfo,
-    TreeWatchSnapshot, VmConfig, VmInfo,
+    Request, Response, SandboxRunState, SandboxUsageInfo, ShareConfig, TreeForkedBranch,
+    TreeSummary, TreeUsageInfo, TreeWatchSnapshot, VmConfig, VmInfo,
 };
 use k7d_proto::dilation::{DilationPolicyConfig, DilationPolicyMode};
 use k7d_proto::guest::{AgentEndpoint, Backend};
@@ -567,6 +567,7 @@ fn examples() -> Vec<(Request, Response)> {
             Request::SandboxPause {
                 sandbox_id: Some(SANDBOX.to_string()),
                 pod_uid: None,
+                pod: None,
             },
             sandbox_state(true),
         ),
@@ -576,6 +577,30 @@ fn examples() -> Vec<(Request, Response)> {
                 pod_uid: Some(POD.to_string()),
             },
             sandbox_state(false),
+        ),
+        (
+            Request::SandboxPostFork {
+                sandbox_id: Some(SANDBOX.to_string()),
+                pod_uid: None,
+            },
+            sandbox_post_fork_reply(),
+        ),
+        (
+            Request::Usage {
+                sandbox_id: Some(SANDBOX.to_string()),
+                pod_uid: None,
+            },
+            Response::SandboxUsage {
+                sandboxes: vec![SandboxUsageInfo {
+                    sandbox_id: SANDBOX.to_string(),
+                    pod_uid: Some(POD.to_string()),
+                    vm_id: VM.to_string(),
+                    private_memory_bytes: 64 * 1024 * 1024,
+                    shared_memory_bytes: 192 * 1024 * 1024,
+                    cpu_time_ns: 1_500_000_000,
+                    state: SandboxRunState::Running,
+                }],
+            },
         ),
         (
             Request::WarpClock {
@@ -847,6 +872,38 @@ fn examples() -> Vec<(Request, Response)> {
                 ladder: vec![8, 4, 2, 1],
             },
         ),
+        (
+            Request::ReplicateCopy {
+                src: "/var/lib/k7d/disks/snapshots/snap-aa".to_string(),
+                dst: "/var/lib/k7d/replicate-staging/snap-aa".to_string(),
+            },
+            Response::ReplicateCopied {
+                sent: 4096,
+                skipped: 0,
+                holes: 0,
+                members: 1,
+            },
+        ),
+        (
+            Request::ReplicateRestore {
+                dir: "/var/lib/k7d/replicate-staging/snap-aa".to_string(),
+            },
+            Response::ReplicateRestored {
+                snapshot_ids: vec!["snap-aa".to_string()],
+            },
+        ),
+        (
+            Request::ReplicateFork {
+                snapshot_ids: vec!["snap-aa".to_string()],
+                sandbox_id: Some("sandbox-1".to_string()),
+                pod_uid: Some("pod-uid-1".to_string()),
+                pod_namespace: Some("labs".to_string()),
+                pod_netns: Some("/var/run/netns/fork-1".to_string()),
+            },
+            Response::ReplicateForked {
+                vm_ids: vec!["vm-1".to_string()],
+            },
+        ),
     ]
 }
 
@@ -879,6 +936,19 @@ fn sandbox_state(frozen: bool) -> Response {
         sandbox_id: SANDBOX.to_string(),
         vm_id: VM.to_string(),
         frozen,
+    }
+}
+
+fn sandbox_post_fork_reply() -> Response {
+    Response::SandboxPostFork {
+        sandbox_id: SANDBOX.to_string(),
+        vm_id: VM.to_string(),
+        reseeded: true,
+        hostname: String::new(),
+        machine_id: "0123456789abcdef0123456789abcdef".to_string(),
+        ssh_host_keys: vec!["/etc/ssh/ssh_host_ed25519_key".to_string()],
+        hooks: vec!["/etc/k7d/post-fork.d/10-mark".to_string()],
+        garp: vec!["eth0".to_string()],
     }
 }
 

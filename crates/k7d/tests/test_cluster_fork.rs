@@ -883,7 +883,7 @@ fn test_cluster_fork_activate_drains_pending_tx_without_kick() {
 ///
 /// Takes the minimum of `REPEATS` independently-prepared clusters
 /// rather than a single sample. The quiet-host target is
-/// ~25–40 ms; [`FORK_CLUSTER_WARM_3VM`] (150 ms) absorbs bare-metal
+/// ~25–40 ms; [`FORK_CLUSTER_WARM_3VM`] (150 ms) absorbs build-host
 /// scheduler/KVM-cache jitter. The best-of-N pattern still catches
 /// genuine regressions (a real regression breaks every sample, not
 /// just the first one) while staying immune to host noise.

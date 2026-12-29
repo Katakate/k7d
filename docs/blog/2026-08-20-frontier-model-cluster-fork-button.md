@@ -183,9 +183,8 @@ for 21 × a full Ubuntu cluster.
 
 `relay` respawns once. Real cryptojacking is layered and
 self-healing, and it is worth grounding the demo in that. The XMRig
-campaign Innora traced on bare-metal — the same cloud this box is on —
-used an explicit
-[three-layer persistence architecture](https://innora.ai/blog/cloud-cryptojacking-xmrig-hetzner-rescue-mode-analysis)
+campaign Innora traced used an explicit three-layer persistence
+architecture
 (binary + restore script + crontab) that reinstalls *"within 30
 minutes"* if you only kill the process. Kinsing pairs a
 [cron job that re-downloads every minute](https://www.trendmicro.com/en/research/20/k/analysis-of-kinsing-malwares-use-of-rootkit.html)
@@ -247,7 +246,7 @@ run is the second row and needs the MCP reproduction block below.
 
 ## Reproduce the agent run
 
-Any KVM box (the numbers above: bare-metal AMD Ryzen 5 3600, 64 GiB,
+Any KVM box (the numbers above: AMD Ryzen 5 3600, 64 GiB,
 NVMe, Ubuntu 24.04 guests). k7d listens on a Unix socket only.
 
 ```bash
@@ -262,17 +261,17 @@ python3 examples/k7d-mcp/scenario_incident.py --policy scripted --both-arms
 #   agent shim: examples/k7d-mcp/agent_codex.py (installed as `agent`)
 export OPENROUTER_API_KEY=...   # or a 0600 key file, see agent_codex.py
 export OPENROUTER_MODEL=moonshotai/kimi-k3
-python3 examples/k7d-mcp/scenario_incident.py --policy cursor-agent \
+python3 examples/k7d-mcp/scenario_incident.py --policy scripted \
     --incident relay --view http://127.0.0.1:7474
 # the three-layer self-healing incident (add --no-fork for the ablation arm)
-python3 examples/k7d-mcp/scenario_incident.py --policy cursor-agent \
+python3 examples/k7d-mcp/scenario_incident.py --policy scripted \
     --incident dormant
 
 # plots
 python3 examples/k7d-mcp/plots.py --dir examples/k7d-mcp/logs --out /tmp/plots
 ```
 
-MCP config for any other MCP client (Cursor CLI, Claude Code):
+MCP config for any other MCP client:
 
 ```json
 {

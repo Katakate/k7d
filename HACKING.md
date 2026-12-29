@@ -157,7 +157,7 @@ Four steps register the `k7` RuntimeClass on a k3s node:
    ```toml
    [plugins."io.containerd.cri.v1.runtime".containerd.runtimes.k7]
      runtime_type = "io.containerd.k7.v1"
-     pod_annotations = ["k7d.katakate.org/*"]
+     pod_annotations = ["k7d.katakate.org/*", "k7.katakate.org/resume"]
      privileged_without_host_devices = true
      snapshotter = "overlayfs"
    ```
@@ -167,7 +167,8 @@ Four steps register the `k7` RuntimeClass on a k3s node:
    option value leaks into the cgroup path and breaks shim startup.
    `pod_annotations` forwards the `k7d.katakate.org/*` annotations
    (`cluster-id`, `fork-vm-index`, …) into the sandbox OCI spec, which
-   cluster-mode pods require.
+   cluster-mode pods require, and `k7.katakate.org/resume`, which makes
+   the shim fork a resume pod from its imported keyframe.
 4. **Restart k3s and create the RuntimeClass.**
 
    ```bash
@@ -180,6 +181,29 @@ Four steps register the `k7` RuntimeClass on a k3s node:
    handler: k7
    EOF
    ```
+
+### Behind a proxy or private registry
+
+`K7D_GUEST_DNS`, `K7D_GUEST_MIRROR`, and `K7D_GUEST_CA` follow one
+contract in the daemon and in `guest/ubuntu/build-node-image.sh`.
+Unset keeps the default for that setting. A set value replaces that
+one. An empty value fails. There is no second default.
+
+Set them on the `k7d` systemd unit. The daemon writes
+`/run/k7d/guest-net` before the warm pool starts, and refuses to
+start when a set value is empty. The shim reads that file, because
+containerd starts it with no environment. Export the same variables
+when building the Ubuntu image.
+
+| Variable | Unset | Set |
+|---|---|---|
+| `K7D_GUEST_DNS` | `1.1.1.1` and `8.8.8.8` | Comma- or whitespace-separated IPs replace that pair. Loopback, unspecified, and multicast addresses are rejected. |
+| `K7D_GUEST_MIRROR` | Direct apt sources and direct registry pulls | An `http://` or `https://` URL. The image build replaces `archive.ubuntu.com` and `security.ubuntu.com` with that URL. The daemon writes it as dockerd `registry-mirrors`. |
+| `K7D_GUEST_CA` | The payload file `etc/ssl/certs/ca-certificates.crt` | An absolute path of a non-empty regular file. The image build copies it over the bundle before apt and again after the `ca-certificates` postinst. The daemon uses it in place of the payload bundle. |
+
+The metal host apt mirror in `your node provisioning` is a
+separate setting. The image content key includes the DNS lines, the
+mirror, and the CA digest.
 
 Integration tests self-install all of this
 (`common::ensure_k7d_daemon_running()`, `ensure_shim_installed()`).

@@ -31,7 +31,7 @@ cp /bin/busybox "$ROOTFS/bin/busybox" 2>/dev/null || {
 chmod +x "$ROOTFS/bin/busybox"
 
 # Create busybox symlinks (core + networking)
-for cmd in sh cat echo ls mkdir mount umount sleep grep wc head tail stty \
+for cmd in sh cat echo ls mkdir mount umount sleep grep wc head tail stty sed \
            ifconfig ping route ip dmesg hostname uname mknod vi \
            ps kill env rm cp mv chmod chown ln basename dirname nc mkfifo; do
     ln -sf busybox "$ROOTFS/bin/$cmd"
@@ -91,6 +91,12 @@ chmod +x "$ROOTFS/usr/local/bin/k7-agent"
 # Install init script
 cp "$SCRIPT_DIR/init.sh" "$ROOTFS/init"
 chmod +x "$ROOTFS/init"
+
+# PID 1 is this script. A command it calls that is not in the tree
+# panics the guest (`sed: not found` → kernel panic). Fail the build
+# instead of shipping that initramfs.
+echo "==> Checking that every command init.sh calls is in the initramfs"
+python3 "$SCRIPT_DIR/check-init-commands.py" "$ROOTFS/init" "$ROOTFS"
 
 echo "==> Creating cpio archive"
 cd "$ROOTFS"

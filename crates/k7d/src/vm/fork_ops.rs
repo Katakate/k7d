@@ -31,7 +31,20 @@ impl Vm {
         let base_dir =
             std::env::temp_dir().join(format!("k7d-fork-src-{}-{seq}", std::process::id()));
         std::fs::create_dir_all(&base_dir)?;
-        let base_mem = self.prepare_fork_source_in(&base_dir)?;
+        let base_mem = match self.prepare_fork_source_in(&base_dir) {
+            Ok(mem) => mem,
+            Err(e) => {
+                // Nothing maps the directory yet: a restored copy that
+                // failed is dropped before it replaces this VM.
+                if let Err(rm) = std::fs::remove_dir_all(&base_dir) {
+                    log::warn!(
+                        "prepare_fork_source: remove {} after failure: {rm}",
+                        base_dir.display()
+                    );
+                }
+                return Err(e);
+            }
+        };
         // The tempdir is owned by this VM — clean up on Drop.
         self.fork_source_dir = Some(base_dir);
         Ok(base_mem)
@@ -189,9 +202,9 @@ impl Vm {
             return self.write_full_keyframe_paused(base_dir);
         }
         // The complete dirty set vs the ancestor keyframe: KVM's log ∪
-        // the device-DMA bitmaps ∪ the vhost-vsock rings (#101). The
-        // pages the TRANSPORT_RESET injection writes are merged inside
-        // `snapshot_vm_incremental`, which does the injection.
+        // the device-DMA bitmaps ∪ the vhost-vsock rings (#101).
+        // TRANSPORT_RESET is not written into this VM; the child injects
+        // it into its own mapping at restore.
         let mut dirty = self
             .get_and_accumulate_dirty()
             .map_err(crate::snapshot::SnapshotError::Vm)?
@@ -343,6 +356,14 @@ impl Vm {
         // fails, the source is dead and the error propagates loudly
         // (same blast radius as a failed swap had before).
         let source_cid = self.guest_cid;
+        // The restored copy opens the same image files. One whose path is
+        // gone can only be shared while it is still open.
+        let _images: Vec<_> = self
+            .block_devices
+            .iter()
+            .filter(|b| b.readonly)
+            .filter_map(|b| crate::block::open_read_only(&b.host_path).ok())
+            .collect();
         self.shutdown();
         self.mmio_registry.lock().unwrap().shutdown_all();
         if let Some(between) = between {

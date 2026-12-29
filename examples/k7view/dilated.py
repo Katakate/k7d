@@ -494,6 +494,8 @@ def create_ubuntu_source(
                 "memory_mb": ubuntu_src.NODE_MEMORY_MB,
                 "vcpus": ubuntu_src.NODE_VCPUS,
                 "vsock": True,
+                # Dials the guest by vsock CID. An omitted backend is Firecracker.
+                "backend": "native",
                 "dilation": dilation,
                 "cmdline": cmdline,
                 "block_devices": [{"host_path": str(dest), "readonly": False}],

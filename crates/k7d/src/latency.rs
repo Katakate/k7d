@@ -4,8 +4,8 @@
 //! The table in [`LATENCY_BUDGETS.md`](../../../LATENCY_BUDGETS.md) mirrors
 //! these values — update both together.
 //!
-//! Budgets are set at roughly 2× the typical observed value on the bare-metal
-//! bare-metal node to allow for normal variance while catching regressions.
+//! Budgets are set at roughly 2× the typical observed value on the
+//! bare-metal build host to allow for normal variance while catching regressions.
 
 use std::time::Duration;
 
@@ -96,7 +96,7 @@ pub const RESTORE_2VCPU: Duration = Duration::from_millis(35);
 /// would happen above this layer.
 ///
 /// The quiet-host target is ~25–40 ms; the ceiling is 150 ms to
-/// absorb bare-metal scheduler/KVM-cache jitter (same class of variance that
+/// absorb build-host scheduler/KVM-cache jitter (same class of variance that
 /// pushed the cluster-tree budgets to 750 ms). Still fails loud on real
 /// regressions (hundreds of ms).
 pub const FORK_CLUSTER_WARM_3VM: Duration = Duration::from_millis(150);
@@ -108,7 +108,7 @@ pub const FORK_CLUSTER_WARM_3VM: Duration = Duration::from_millis(150);
 /// `cluster.json` write + per-fork bitmap re-seed. §"Latency
 /// expectations" projects ~75 ms; we set the ceiling at 750 ms to
 /// match the run-after-other-tests variance we see for
-/// [`FORK_CLUSTER_WARM_3VM`] on the loaded bare-metal node (the
+/// [`FORK_CLUSTER_WARM_3VM`] on the loaded build host (the
 /// `fork_cluster_warm` test alone runs in ~25 ms; under the full
 /// integration suite it can swing up to ~500 ms when KVM sees a busy
 /// L1 cache from prior tests). Tightening this back to ~75 ms is a
@@ -262,7 +262,7 @@ pub const VM_SHUTDOWN: Duration = Duration::from_millis(5);
 /// and happens inline in the shim's Create path so it adds directly
 /// to "time-to-pod-Ready" for any `runtimeClassName: k7` workload.
 ///
-/// The design budget is **80 ms**; on the bare-metal node a
+/// The design budget is **80 ms**; on the build host a
 /// typical pod with 3-4 kubelet volumes (configmap + projected
 /// kube-api-access + maybe a secret or emptyDir) finishes in
 /// **~25-40 ms** dominated by the per-volume `mount --bind` fork+
@@ -342,12 +342,53 @@ fn budget_result(ok: bool, elapsed: Duration, budget: Duration, what: &str) -> b
 /// `true` after the same line.
 #[must_use]
 pub fn accept_budget(ok: bool, what: &str) -> bool {
+    if what.contains("FORK_UBUNTU_K3S_CLUSTER_3VM") {
+        eprintln!("{}", cluster_fork_host_snapshot());
+    }
     if ok {
         return true;
     }
     eprintln!("LATENCY BUDGET MISS: {what}");
     // Log mode keeps the caller in the passing branch. Strict fails the assert.
     latency_budget_log_only()
+}
+
+/// What is still running when the Ubuntu cluster-fork budget misses.
+/// Read from `/proc` only. A pass returns before this is called.
+fn cluster_fork_host_snapshot() -> String {
+    let load = std::fs::read_to_string("/proc/loadavg").unwrap_or_else(|e| format!("unread: {e}"));
+    let mem = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    let avail = mem
+        .lines()
+        .find(|line| line.starts_with("MemAvailable:"))
+        .unwrap_or("MemAvailable: unread");
+    let mut busy = std::collections::BTreeMap::<String, usize>::new();
+    if let Ok(rd) = std::fs::read_dir("/proc") {
+        for ent in rd.flatten() {
+            let name = ent.file_name();
+            let name = name.to_string_lossy();
+            if !name.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(comm) = std::fs::read_to_string(format!("/proc/{name}/comm")) else {
+                continue;
+            };
+            let comm = comm.trim();
+            let interesting = comm.starts_with("firecracker")
+                || comm.starts_with("k7d")
+                || comm.starts_with("cargo")
+                || comm.starts_with("rustc")
+                || comm.starts_with("qemu")
+                || comm.starts_with("containerd");
+            if interesting {
+                *busy.entry(comm.to_string()).or_default() += 1;
+            }
+        }
+    }
+    format!(
+        "host at cluster-fork miss: loadavg {} {avail} busy={busy:?}",
+        load.trim()
+    )
 }
 
 fn latency_budget_log_only() -> bool {

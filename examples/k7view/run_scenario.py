@@ -397,6 +397,8 @@ def guest_config(paths: dict[str, str], memory_mb: int) -> dict[str, Any]:
         "memory_mb": memory_mb,
         "vcpus": 1,
         "vsock": True,
+        # Reads guest_cids. An omitted backend is Firecracker.
+        "backend": "native",
     }
 
 

@@ -994,9 +994,10 @@ fn capture_cpu_state(vcpu_fd: &kvm_ioctls::VcpuFd) -> Result<CpuState, SnapshotE
 /// the guest driver processes it on resume and tears down all stale connections.
 /// Listen sockets remain active and accept new connections.
 ///
-/// The event is written into `target_mem_addr` — for cold snapshots, this is
-/// the source VM's own memory. For warm forks, pass the fork's `MAP_PRIVATE`
-/// mapping address to inject without disturbing the source's live connections.
+/// The event is written into `target_mem_addr`, which must be the restored
+/// VM's mapping, never the memory of a source that keeps running. A cold
+/// snapshot used to pass the source's own address so the dump captured the
+/// event; that also delivered it to the source on resume.
 ///
 /// `mem_span` is the guest physical address span (see [`Vm::mem_span`]), used
 /// to bounds-check the descriptor the guest published.
@@ -1718,8 +1719,8 @@ impl LiveKeyframe {
         Ok(())
     }
 
-    /// With `vm` **paused**: final harvest, `TRANSPORT_RESET` injection,
-    /// write the residual, publish `memory.bin`, write the state files.
+    /// With `vm` **paused**: final harvest, write the residual, publish
+    /// `memory.bin`, write the state files.
     /// Returns the bytes written while paused and the keyframe's
     /// physical cost: the pages it holds over the ancestor, or the whole
     /// span for a full keyframe (as [`crate::vm::Vm::write_keyframe_paused`]).
@@ -1728,19 +1729,7 @@ impl LiveKeyframe {
             return Err(SnapshotError::NotPaused);
         }
         let start = Instant::now();
-        let mut dirty = vm.harvest_dirty()?;
-        let device_states = vm.mmio_registry().lock().unwrap().snapshot_device_states();
-        for page in
-            inject_vsock_transport_reset_into(self.mem_span, &device_states, vm.mem_host_addr())
-        {
-            let word = (page / 64) as usize;
-            let w = dirty.get_mut(word).ok_or_else(|| {
-                SnapshotError::Kvm(format!(
-                    "TRANSPORT_RESET injection wrote page {page}, outside this VM's dirty bitmap"
-                ))
-            })?;
-            *w |= 1u64 << (page % 64);
-        }
+        let dirty = vm.harvest_dirty()?;
         let host_addr = self.host_addr(vm)?;
         // SAFETY: the borrowed (paused) VM keeps its mapping alive.
         let (bytes, runs) =
@@ -1889,10 +1878,10 @@ fn restrict_token_file(path: &Path) -> Result<(), SnapshotError> {
 ///
 /// `dirty_bitmap` must already be the complete set of pages that differ
 /// from the ancestor keyframe — the KVM log ∪ device-DMA ∪ vsock-ring
-/// merge `Vm::get_and_accumulate_dirty` returns. The
-/// `TRANSPORT_RESET` injection this function performs is a *host* write
-/// into guest RAM that no bitmap can have seen, so its pages are OR'd in
-/// here before anything is written.
+/// merge `Vm::get_and_accumulate_dirty` returns. This function does not
+/// inject `TRANSPORT_RESET`: that write would land in the live source,
+/// which keeps running. The VM restored from this keyframe injects the
+/// event into its own mapping.
 ///
 /// Returns the bytes of dirt written (the keyframe's physical cost).
 pub(crate) fn snapshot_vm_incremental(
@@ -1910,10 +1899,6 @@ pub(crate) fn snapshot_vm_incremental(
     let mem_span = vm.mem_span();
     let host_addr = dump_host_addr(vm)?;
 
-    // Clone before injecting: a non-reflink filesystem sends the caller
-    // to the full dump, which injects a TRANSPORT_RESET of its own, and
-    // two events in the guest's vsock event queue is not a state the
-    // driver ever sees on a real reset.
     let t_clone = Instant::now();
     let clone = ClonedKeyframe::clone_from(snapshot_dir, ancestor_mem, mem_span)?;
     log::info!(
@@ -1922,23 +1907,6 @@ pub(crate) fn snapshot_vm_incremental(
         t_clone.elapsed()
     );
 
-    let device_states_for_reset = {
-        let registry = vm.mmio_registry().lock().unwrap();
-        registry.snapshot_device_states()
-    };
-    let injected =
-        inject_vsock_transport_reset_into(mem_span, &device_states_for_reset, vm.mem_host_addr());
-    for page in injected {
-        let word = (page / 64) as usize;
-        if word >= dirty_bitmap.len() {
-            return Err(SnapshotError::Kvm(format!(
-                "TRANSPORT_RESET injection wrote page {page}, outside the \
-                 {}-word dirty bitmap of this VM",
-                dirty_bitmap.len()
-            )));
-        }
-        dirty_bitmap[word] |= 1u64 << (page % 64);
-    }
     for page in scrub_agent_token(vm)? {
         let word = (page / 64) as usize;
         if word >= dirty_bitmap.len() {
@@ -1985,17 +1953,12 @@ pub fn snapshot_vm(vm: &Vm, snapshot_dir: &Path) -> Result<(), SnapshotError> {
     let start = Instant::now();
     fs::create_dir_all(snapshot_dir)?;
 
-    // Inject VIRTIO_VSOCK_EVENT_TRANSPORT_RESET into the vsock event queue
-    // BEFORE dumping memory. This ensures the reset event is captured in
-    // the snapshot. On restore, the guest driver processes it and tears
-    // down stale connections, allowing new vsock connections to work.
-    // (Firecracker does this in prepare_save before serializing state.)
-    let device_states_for_reset = {
-        let registry = vm.mmio_registry().lock().unwrap();
-        registry.snapshot_device_states()
-    };
-    inject_vsock_transport_reset_into(vm.mem_span(), &device_states_for_reset, vm.mem_host_addr());
-
+    // Do not inject TRANSPORT_RESET into this VM. `snapshot()` resumes
+    // it, and the event would reset a source whose host-side vsock did
+    // not change. On Linux 6.12.112 and later the shared virtio-mmio IRQ
+    // walks RX before the event queue, so that reset also kills the
+    // reconnect the source accepts next (CHALLENGES #337). The restored
+    // VM injects the event into its own mapping.
     scrub_agent_token(vm)?;
     dump_memory(vm, snapshot_dir)?;
     log::info!(

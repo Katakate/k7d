@@ -641,6 +641,8 @@ class Gym:
             "memory_mb": self.cfg.memory_mb,
             "vcpus": 1,
             "vsock": True,
+            # Dials the guest by vsock CID. An omitted backend is Firecracker.
+            "backend": "native",
         }
         if kernel is not None and initrd is not None:
             if not Path(kernel).is_file():
@@ -717,6 +719,8 @@ class Gym:
                     "memory_mb": self.cfg.memory_mb,
                     "vcpus": ubuntu_src.NODE_VCPUS,
                     "vsock": True,
+                    # Dials the guest by vsock CID. An omitted backend is Firecracker.
+                    "backend": "native",
                     "cmdline": cmdline,
                     "block_devices": [{"host_path": str(dest), "readonly": False}],
                     "network": {
@@ -3113,7 +3117,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     # (CHALLENGES #72), and under the privilege split it reads the kernel
     # and the initrd itself as uid `k7d` — so the repo copy this used to
     # guess at is unopenable on a node where the workspace lives under a
-    # 0700 $HOME, which is every bare-metal node (CHALLENGES #253). Absent
+    # 0700 $HOME, which is every build host (CHALLENGES #253). Absent
     # these, `_create_source` sends no guest paths at all, exactly as the
     # shim does.
     p.add_argument("--kernel", default=env.get("K7D_KERNEL"))

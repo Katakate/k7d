@@ -88,7 +88,9 @@ pub struct CpuProfile {
     pub model: u32,
     /// Stepping.
     pub stepping: u32,
-    /// Hex sha256 of the guest-visible CPUID leaves and the XSAVE mask.
+    /// Hex sha256 of the guest-visible CPUID leaves and the XSAVE mask,
+    /// after host APIC ids are cleared: leaf 1 `ebx` bits 31:24, leaf
+    /// `0xB` and `0x1F` `edx`, and leaf `0x8000001E` `eax` and `ebx`.
     /// The preimage is not named by the spec; `k7d-bundle` documents the
     /// bytes it hashes.
     pub cpuid_hash: String,
@@ -110,11 +112,12 @@ pub enum BundleFileKind {
     Kernel,
     /// Guest initrd. `digest` is the sha256 of the file.
     Initrd,
-    /// Erofs image keyed in [`IMAGES_DIR`]. `digest` is that cache key,
-    /// not the sha256 of the erofs bytes.
+    /// Erofs image. `digest` is the sha256 of its bytes, and
+    /// [`IMAGES_DIR`]`/<digest>.erofs` is its name on import.
     BaseImage,
-    /// Docker payload. `digest` is the content hash in the
-    /// `docker-payload-<hash>.erofs` file name.
+    /// Docker payload. `digest` is the sha256 of its bytes, and
+    /// [`IMAGES_DIR`]`/docker-payload-<digest>.erofs` is its name on
+    /// import.
     DockerPayload,
 }
 

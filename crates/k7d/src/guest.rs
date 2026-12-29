@@ -212,14 +212,29 @@ impl Guest {
         }
     }
 
-    /// Token a native agent is checking now. Firecracker has no
-    /// host-side token file; its vsock is the jail socket.
+    /// Token the agent is checking now.
+    ///
+    /// Native: the CID file, which `post_fork` rewrites. Firecracker:
+    /// the token remembered on the VM (cmdline, or the last
+    /// `post_fork`). `None` while that agent is still open.
     #[must_use]
     pub fn current_agent_token(&self) -> Option<String> {
         match self {
             Self::Native(vm) => vm.current_agent_token(),
-            Self::Firecracker(_) => None,
+            Self::Firecracker(vm) => vm.agent_token().map(str::to_string),
         }
+    }
+
+    /// Remember `token` and publish it where the next client of this
+    /// guest will find it.
+    pub(crate) fn note_agent_token(&mut self, token: &str) -> Result<(), GuestError> {
+        match self {
+            Self::Native(vm) => vm
+                .set_agent_token(token.to_string())
+                .map_err(|e| GuestError::Vm(crate::vm::VmError::AgentToken(e.to_string())))?,
+            Self::Firecracker(vm) => vm.note_agent_token(token)?,
+        }
+        Ok(())
     }
 
     /// How a host client should reach the guest agent.
@@ -268,14 +283,10 @@ impl Guest {
         }
     }
 
-    /// Agent token a native VM issued. Firecracker guests are not given
-    /// one by this path; their vsock is the jail socket.
+    /// Agent token this guest is checking, if it requires one.
     #[must_use]
     pub fn agent_token(&self) -> Option<String> {
-        match self {
-            Self::Native(vm) => vm.current_agent_token(),
-            Self::Firecracker(_) => None,
-        }
+        self.current_agent_token()
     }
 
     /// Named persistent data disks attached to this guest, in
@@ -439,6 +450,18 @@ impl Guest {
         match self {
             Self::Native(vm) => vm.dilation(),
             Self::Firecracker(vm) => vm.dilation(),
+        }
+    }
+
+    /// Guest RAM is a `MAP_PRIVATE` mapping of a keyframe file.
+    ///
+    /// Native: [`Vm::maps_keyframe`]. Firecracker: the VM was restored
+    /// from `load_mem`. A cold boot is not keyframe-shared.
+    #[must_use]
+    pub fn keyframe_shared_memory(&self) -> bool {
+        match self {
+            Self::Native(vm) => vm.maps_keyframe(),
+            Self::Firecracker(vm) => vm.load_mem().is_some(),
         }
     }
 

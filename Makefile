@@ -1,4 +1,4 @@
-.PHONY: build build-agent build-guest-kernel build-guest-rootfs \
+.PHONY: build build-agent build-mover build-guest-kernel build-guest-rootfs \
        build-docker-payload \
        test test-latency test-integration test-crio-okd lint fmt-check deny bench warp-bench check gym-test \
        proto-schema \
@@ -34,13 +34,15 @@ targets="$$(cargo metadata --no-deps --format-version 1 \
   | jq -r '.packages[] | .name as $$p | .targets[] | select(.kind[] == "test") \
       | select(.test) | "\($$p) \(.name)"')"; \
 [ -n "$$targets" ] || { echo "no test targets found in cargo metadata" >&2; exit 1; }; \
-echo "$$targets" | while read -r pkg name; do \
+echo "$$targets" | { failed=""; while read -r pkg name; do \
   echo "==> test binary: $$name (package $$pkg)"; \
   feat=""; \
   if [ "$$pkg" = "k7d-proto" ]; then feat="--features schema"; fi; \
   cargo test -p "$$pkg" $$feat --test "$$name" -- $(1) --test-threads=1 \
-    || { echo "FAILED test binary: $$name (package $$pkg)" >&2; exit 1; }; \
-done
+    </dev/null \
+    || { echo "FAILED test binary: $$name (package $$pkg)" >&2; failed="$$failed $$name"; }; \
+done; \
+[ -z "$$failed" ] || { echo "FAILED test binaries:$$failed" >&2; exit 1; }; }
 endef
 
 # --- SSH setup (used by all remote-* targets) ---
@@ -66,6 +68,10 @@ build:
 
 build-agent:
 	cargo build --release --target x86_64-unknown-linux-musl -p k7-agent
+
+# Static, so that the k7 driver container can run it too.
+build-mover:
+	cargo build --release --target x86_64-unknown-linux-musl -p k7d-bundle --features net --bin k7d-snapshot-mover
 
 build-guest-kernel:
 	cd guest/kernel && ./build.sh
@@ -257,11 +263,12 @@ verif-build:
 # runtime); runc.amd64 is included as an extra so nodes without a host
 # runc still work (the shim's tools-image lookup includes
 # /opt/k7d/runc.amd64). `docker/` is the guest dockerd payload.
-# `firecracker-<ver>`, `jailer-<ver>` and `fc-pins.env` are the pinned
-# upstream binaries; the checksums are guest/fc/pins.env, copied as-is.
+# `firecracker-<ver>`, `jailer-<ver>`, `fc-pins.env` and `fc-known.env`
+# are the pinned upstream binaries and every version k7d has pinned.
+# The checksums are guest/fc/pins.env, copied as-is.
 #
 # Run ON a Linux/KVM host, or via `make remote-release`.
-release: build build-agent build-guest-kernel build-guest-rootfs build-docker-payload
+release: build build-agent build-mover build-guest-kernel build-guest-rootfs build-docker-payload
 	@test -f guest/kernel/vmlinux || { echo "missing guest/kernel/vmlinux" >&2; exit 1; }
 	@test -f guest/rootfs/initramfs.cpio.gz || { echo "missing guest/rootfs/initramfs.cpio.gz" >&2; exit 1; }
 	@test -f guest/rootfs/runc.amd64 || { echo "missing guest/rootfs/runc.amd64" >&2; exit 1; }
@@ -274,6 +281,7 @@ release: build build-agent build-guest-kernel build-guest-rootfs build-docker-pa
 	cp target/release/k7d "dist/$(RELEASE_NAME)/"
 	cp target/release/containerd-shim-k7-v1 "dist/$(RELEASE_NAME)/"
 	cp target/x86_64-unknown-linux-musl/release/k7-agent "dist/$(RELEASE_NAME)/"
+	cp target/x86_64-unknown-linux-musl/release/k7d-snapshot-mover "dist/$(RELEASE_NAME)/"
 	cp guest/kernel/vmlinux "dist/$(RELEASE_NAME)/"
 	cp guest/rootfs/initramfs.cpio.gz "dist/$(RELEASE_NAME)/"
 	cp guest/rootfs/runc.amd64 "dist/$(RELEASE_NAME)/"
@@ -290,7 +298,7 @@ release: build build-agent build-guest-kernel build-guest-rootfs build-docker-pa
 	@echo "==> $(RELEASE_TGZ)"
 	@tar -tzf "$(RELEASE_TGZ)"
 
-# --- Remote targets (rsync + run on bare-metal node via SSH) ---
+# --- Remote targets (rsync + run on the build host via SSH) ---
 
 # Every long-running remote target goes through utils/remote-run.sh: it
 # rsyncs, starts the command detached from the SSH connection (nohup
@@ -445,7 +453,7 @@ $(REFERENCE_DIR)/cubesandbox:
 # Pure Python, runs locally. Fails on any .rs file the manifest misses.
 .PHONY: loc loc-firecracker
 loc:
-	python3 utils/loc.py
+	python3 utils/loc.py --max-replicate 2000
 
 # The same count over Firecracker's matching core (README "Size").
 loc-firecracker: $(REFERENCE_DIR)/firecracker

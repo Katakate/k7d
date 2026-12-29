@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run a long command on the bare-metal node, detached from the SSH
+# Run a long command on the build host, detached from the SSH
 # connection that started it, and stream its output back.
 #
 # `ssh node "make check"` ties a 25-40 minute suite to a single TCP
@@ -73,7 +73,7 @@ mkdir -p "$(dirname "$LOCAL_LOG")"
 node_sh() { ssh "${SSH_OPTS[@]}" "$NODE" "$@"; }
 
 # The local viewer is a plain `ssh ... tail -f` piped into `tee -a`. If
-# the process that owned it was SIGKILLed (a dying agent, a closed
+# the process that owned it was SIGKILLed (a killed viewer, a closed
 # laptop), the ssh is orphaned and keeps appending to the local log —
 # and since the log's size is what a reattach uses as its resume
 # offset, a second viewer duplicates every line from there on. Reap any
@@ -109,16 +109,16 @@ run_state() {
 
 # One workspace on the node, one run at a time.
 #
-# Two agents rsyncing into and building in the same $REMOTE_DIR interleave:
+# Two checkouts rsyncing into and building in the same $REMOTE_DIR interleave:
 # one overwrites sources the other is compiling, and the result looks like a
 # flaky suite rather than like contention, so it gets retried instead of
-# fixed. The ops-side node lease is advisory (a launched agent still reads
+# fixed. A scheduler note is advisory (a launched run still reads
 # K7_NODE_IP from its own environment), so the hard interlock has to live
-# here, in the runner every agent already goes through.
+# here, in the runner every remote target already goes through.
 #
 # The lock is held by a detached node-side process, not by an ssh session,
 # because an ssh drop must not release it mid-build. The kernel releases it
-# if that process dies, so a killed agent cannot wedge the node.
+# if that process dies, so a killed run cannot wedge the node.
 acquire_workspace_lock() {
     node_sh "mkdir -p '$RUN_DIR' && rm -f '$RUN_DIR/lock.pid' '$RUN_DIR/lock.err' '$RUN_DIR/lock.launched'"
     # Write the holder to a file and launch that: a detached process cannot
@@ -134,7 +134,7 @@ if ! flock -w $LOCK_WAIT 9; then
 fi
 echo "$RUN_NAME pid \$\$ since \$(date -Is)" > '$LOCK_FILE.holder'
 # A status left by the last run of this name would end the wait below
-# at once and hand the lock to the next agent while this run builds.
+# at once and hand the lock to the next run while this run builds.
 rm -f '$RUN_DIR/status'
 echo \$\$ > '$RUN_DIR/lock.pid'
 started=\$(date +%s)
@@ -194,7 +194,7 @@ start_run() {
     acquire_workspace_lock || return $?
     # Giving up before the run exists must hand the node back now. The
     # holder's start grace would do it eventually, but "eventually" is
-    # minutes of another agent waiting on a lock nobody is using.
+    # minutes of another run waiting on a lock nobody is using.
     if ! bash utils/rsync-to-node.sh; then
         release_workspace_lock
         return 1
@@ -202,8 +202,8 @@ start_run() {
     echo "==> Starting '$RUN_NAME' on $NODE: $REMOTE_CMD"
     node_sh "mkdir -p '$RUN_DIR' && cat > '$RUN_DIR/cmd.sh'" <<<"$REMOTE_CMD"
     # Stamp who dispatched this run so a job found on a node is always
-    # attributable (host, agent id if any, user, time).
-    node_sh "cat > '$RUN_DIR/origin'" <<<"host=$(hostname) agent=${CURSOR_CONVERSATION_ID:-none} user=$(whoami) at=$(date -Is)"
+    # attributable (host, user, time).
+    node_sh "cat > '$RUN_DIR/origin'" <<<"host=$(hostname) user=$(whoami) at=$(date -Is)"
     # The wrapper records its own pid (setsid --fork means the starting
     # shell never sees it) and, from an EXIT trap, always records an
     # exit code — a run that dies without one is a failure we report

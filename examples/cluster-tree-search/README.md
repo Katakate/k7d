@@ -17,7 +17,7 @@ k7d forks a *whole Kubernetes cluster*, not a process sandbox.
 
 ## Prerequisites
 
-On a Linux KVM host with k7d already installed (the pinned bare-metal node
+On a Linux KVM host with k7d already installed (a build host
 is fine):
 
 ```bash

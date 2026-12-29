@@ -74,6 +74,7 @@ use std::time::{Duration, Instant};
 use k7d::api::AgentClient;
 use k7d::autowarp::{AutoWarpMode, AutoWarpStats, MAX_JUMP};
 use k7d::control::{BlockDeviceConfig, Daemon, NetConfig, Request, Response, VmConfig};
+use k7d::guest::Backend;
 use k7d::latency::BOOT_UBUNTU_K3S_CLUSTER_3NODE;
 
 use common::ubuntu::{
@@ -402,6 +403,9 @@ impl DaemonCluster {
             // property of the construction rather than of a loop that
             // has to remember.
             dilation: (self.dilation > 1).then_some(self.dilation),
+            // The harness talks to the guest over vsock and reads guest
+            // CIDs. That is the native engine, named explicitly.
+            backend: Backend::Native,
             ..VmConfig::default()
         };
         let guest_cid = match self.daemon.handle(Request::CreateVm { config }) {

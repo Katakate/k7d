@@ -115,8 +115,8 @@ server:
 # on the node, next to server.py
 python3 examples/k7view/ingest_mcp.py --dir examples/k7d-mcp/logs
 
-# then run the incident (scripted or codex agent policy)
-python3 examples/k7d-mcp/scenario_incident.py --policy cursor-agent \
+# then run the incident (scripted policy, or the non-scripted client)
+python3 examples/k7d-mcp/scenario_incident.py --policy scripted \
     --incident lateral --view http://127.0.0.1:7474
 
 # or re-render a finished run locally against gym/stub.py

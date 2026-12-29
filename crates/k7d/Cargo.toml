@@ -13,8 +13,9 @@ name = "k7d"
 path = "src/main.rs"
 
 [dependencies]
-k7d-proto = { path = "../k7d-proto", version = "=0.11.0" }
-k7d-bundle = { path = "../k7d-bundle", version = "=0.11.0" }
+k7d-proto = { path = "../k7d-proto", version = "=0.12.0" }
+k7d-bundle = { path = "../k7d-bundle", version = "=0.12.0" }
+k7-replicate = { path = "../replicate", version = "=0.12.0" }
 kvm-ioctls.workspace = true
 kvm-bindings = { workspace = true, features = ["fam-wrappers"] }
 vm-memory = { workspace = true, features = ["backend-mmap"] }

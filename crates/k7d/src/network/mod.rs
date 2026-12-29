@@ -118,6 +118,16 @@ pub struct TapDevice {
     /// while it sits unplaced in the host namespace, waiting to be
     /// moved into a pod's.
     netns: Option<String>,
+    /// Netns the link was moved into after [`Self::open`]. `Drop`
+    /// deletes the link there. A Firecracker TAP is `IFF_PERSIST`, so
+    /// `ip link delete` in the netns where it was created does not see
+    /// a device CNI has moved, and the name stays taken in the pod
+    /// (issue 376).
+    relocated: Option<PathBuf>,
+    /// `Drop` closes the descriptor and leaves the link alone, and a
+    /// node-broker mirror does not send `net.tap_destroy`. Rollback
+    /// sets this once the replacement owns the interface name.
+    disarmed: bool,
 }
 
 impl TapDevice {
@@ -243,6 +253,8 @@ impl TapDevice {
             anti_spoof: None,
             tree_id: None,
             netns: netns.map(str::to_string),
+            relocated: None,
+            disarmed: false,
         })
     }
 
@@ -318,6 +330,8 @@ impl TapDevice {
             anti_spoof: None,
             tree_id: Some(tree_id.to_string()),
             netns: None,
+            relocated: None,
+            disarmed: false,
         }
     }
 
@@ -340,7 +354,65 @@ impl TapDevice {
             anti_spoof: None,
             tree_id: Some(tree_id.to_string()),
             netns: None,
+            relocated: None,
+            disarmed: false,
         }
+    }
+
+    /// Remember that CNI moved this link into `netns`.
+    ///
+    /// [`Drop`] deletes the persistent device there. Without this, a
+    /// Firecracker rollback creates a new TAP of the same name and
+    /// `ip link set <tap> netns <pod>` returns `File exists`.
+    pub fn note_relocated(&mut self, netns: &Path) {
+        self.relocated = Some(netns.to_path_buf());
+    }
+
+    /// Stop [`Drop`] from deleting this link or sending
+    /// `net.tap_destroy`.
+    pub(crate) fn disarm(&mut self) {
+        self.disarmed = true;
+    }
+
+    /// Whether [`Drop`] will leave the kernel link alone.
+    ///
+    /// A Firecracker rollback disarms the live TAP after parking it
+    /// under another name. The index can be reused; the parked link
+    /// must not be deleted.
+    #[must_use]
+    pub(crate) fn is_disarmed(&self) -> bool {
+        self.disarmed
+    }
+
+    /// Undo [`Self::disarm`].
+    pub(crate) fn rearm(&mut self) {
+        self.disarmed = false;
+    }
+
+    /// A persistent link that already exists (the old TAP, parked under
+    /// its own name again after a failed rollback). No descriptor: the
+    /// running VMM holds the fd. `Drop` deletes the link in `live`.
+    pub(crate) fn claim_persistent(
+        bridge_name: &str,
+        vm_index: u32,
+        live: Option<&Path>,
+    ) -> Result<Self, String> {
+        let (name, mac, guest_ip) = tap_identity(bridge_name, vm_index);
+        let mut tap = Self {
+            fd: -1,
+            name,
+            mac,
+            guest_ip,
+            vm_index,
+            anti_spoof: None,
+            tree_id: None,
+            netns: None,
+            relocated: live.map(Path::to_path_buf),
+            disarmed: false,
+        };
+        tap.anti_spoof =
+            crate::netjail::TapAntiSpoof::install(&tap.name, tap.mac, tap.guest_ip, live)?;
+        Ok(tap)
     }
 
     /// Get the TAP file descriptor.
@@ -493,7 +565,7 @@ impl TapDevice {
 /// (including the NUL); bridge names are `k7-br-{cluster_id[..10]}`, so
 /// a 5-char hash of the bridge name + `t{vm_index}` (e.g. `t12ab3t0`)
 /// fits and stays unique across bridges.
-fn tap_identity(bridge_name: &str, vm_index: u32) -> (String, [u8; 6], Ipv4Addr) {
+pub(crate) fn tap_identity(bridge_name: &str, vm_index: u32) -> (String, [u8; 6], Ipv4Addr) {
     let guest_ip = Ipv4Addr::new(
         GUEST_SUBNET_BASE[0],
         GUEST_SUBNET_BASE[1],
@@ -713,6 +785,9 @@ impl Drop for TapDevice {
             // SAFETY: fd is valid; closing TAP device.
             unsafe { libc::close(self.fd) };
         }
+        if self.disarmed {
+            return;
+        }
         if let Some(tree_id) = &self.tree_id {
             // Also the only thing that removes a TAP handed to a jailed
             // Firecracker: `detach_for_vmm` made it `IFF_PERSIST`, so
@@ -726,13 +801,17 @@ impl Drop for TapDevice {
             return;
         }
         // `ip link delete` removes the device whether or not it was
-        // marked persistent for an external VMM. A namespace already
-        // deleted took the device with it.
-        let mut args = vec!["link", "delete", self.name.as_str()];
-        if let Some(ns) = &self.netns {
-            args.splice(0..0, ["-n", ns.as_str()]);
-        }
-        let _ = crate::spawner::command("ip").args(&args).output();
+        // marked persistent for an external VMM. Delete it where it
+        // lives now: a CNI move leaves `self.netns` pointing at the
+        // netns it was opened in, which no longer has the link.
+        // A namespace already deleted took the device with it.
+        let origin = if self.relocated.is_none() {
+            self.netns_path()
+        } else {
+            None
+        };
+        let ns = self.relocated.as_deref().or(origin.as_deref());
+        let _ = crate::netns::delete_link(ns, &self.name);
     }
 }
 
@@ -1095,8 +1174,10 @@ impl ClusterNetwork {
 
     /// Choose whether TAPs created from now on are placed on the bridge
     /// (the default) or left in the host for a pod attach to move.
-    pub fn set_place_taps(&mut self, place: bool) {
+    pub fn set_place_taps(&mut self, place: bool) -> bool {
+        let old = self.place_taps;
         self.place_taps = place;
+        old
     }
 
     /// Build this network's namespace, if it does not exist yet:
@@ -1472,6 +1553,15 @@ impl ClusterNetwork {
         self.entries.remove(&vm_index)
     }
 
+    /// Put back an entry [`Self::remove_entry`] took out.
+    ///
+    /// A Firecracker rollback removes the slot so it can allocate the
+    /// replacement TAP at the same index. If that replacement fails, the
+    /// running VM's identity goes back in the map.
+    pub fn restore_entry(&mut self, entry: VmNetworkEntry) {
+        self.entries.insert(entry.vm_index, entry);
+    }
+
     /// Iterate over all allocated network entries on this bridge.
     pub fn entries(&self) -> impl Iterator<Item = &VmNetworkEntry> {
         self.entries.values()
@@ -1545,14 +1635,12 @@ impl ClusterNetwork {
         // <name>` would not find a match in /var/run/netns).
         let nsenter = format!("--net={netns}");
 
-        run_cmd(
-            "nsenter",
+        // `-C` then `-A`: a rollback re-enters this netns, and a second
+        // copy of the same rule would stack. The first match still wins,
+        // but the table would grow on every rollback.
+        ensure_nat_rule(
+            &nsenter,
             &[
-                &nsenter,
-                "iptables",
-                "-t",
-                "nat",
-                "-A",
                 "PREROUTING",
                 "-d",
                 &pod_ip_s,
@@ -1562,14 +1650,9 @@ impl ClusterNetwork {
                 &guest_ip,
             ],
         )?;
-        run_cmd(
-            "nsenter",
+        ensure_nat_rule(
+            &nsenter,
             &[
-                &nsenter,
-                "iptables",
-                "-t",
-                "nat",
-                "-A",
                 "POSTROUTING",
                 "-s",
                 &guest_ip,
@@ -1595,14 +1678,9 @@ impl ClusterNetwork {
                 "net.ipv4.conf.all.route_localnet=1",
             ],
         )?;
-        run_cmd(
-            "nsenter",
+        ensure_nat_rule(
+            &nsenter,
             &[
-                &nsenter,
-                "iptables",
-                "-t",
-                "nat",
-                "-A",
                 "OUTPUT",
                 "-d",
                 "127.0.0.1",
@@ -1614,14 +1692,9 @@ impl ClusterNetwork {
                 &guest_ip,
             ],
         )?;
-        run_cmd(
-            "nsenter",
+        ensure_nat_rule(
+            &nsenter,
             &[
-                &nsenter,
-                "iptables",
-                "-t",
-                "nat",
-                "-A",
                 "POSTROUTING",
                 "-s",
                 "127.0.0.0/8",
@@ -1737,7 +1810,7 @@ impl ClusterNetwork {
         if let Err(e) = crate::netns::create_bridge_in_netns(pod_netns, "k7-podbr0", &[&tap_name]) {
             let msg = format!("create k7-podbr0 in pod netns: {e}");
             debug_log_cni(&format!("attach_to_pod_netns: STEP2 FAIL {msg}"));
-            return Err(msg);
+            return Err(return_tap_to_host(&tap_name, pod_netns, msg));
         }
         debug_log_cni("attach_to_pod_netns: STEP2 OK (create_bridge_in_netns)");
 
@@ -1746,7 +1819,7 @@ impl ClusterNetwork {
         //    entry.pod_ip and entry.pod_netns as a side effect.
         if let Err(e) = self.install_pod_nat(vm_index, pod_ip, pod_netns) {
             debug_log_cni(&format!("attach_to_pod_netns: STEP3 FAIL {e}"));
-            return Err(e);
+            return Err(return_tap_to_host(&tap_name, pod_netns, e));
         }
         debug_log_cni("attach_to_pod_netns: STEP3 OK (install_pod_nat)");
 
@@ -2475,15 +2548,37 @@ fn netns_arg(pod_netns: &Path) -> String {
     pod_netns.to_string_lossy().into_owned()
 }
 
+/// `iptables -C` the rule, and `-A` it only when it is absent.
+///
+/// `spec` is the chain plus the match, without `-t nat` and without
+/// `-A`/`-C` (`["PREROUTING", "-d", ip, "-j", "DNAT", ...]`).
+fn ensure_nat_rule(nsenter: &str, spec: &[&str]) -> Result<(), String> {
+    let mut args = Vec::with_capacity(5 + spec.len());
+    args.push(nsenter);
+    args.extend(["iptables", "-t", "nat", "-C"]);
+    args.extend_from_slice(spec);
+    let (status, _, _) =
+        crate::netns::run_capture("nsenter", &args).map_err(|e| format!("iptables -C: {e}"))?;
+    if status.success() {
+        return Ok(());
+    }
+    args[4] = "-A";
+    run_cmd("nsenter", &args)
+}
+
+/// The TAP is already in `pod_netns` and a later attach step failed.
+/// Put it back in the host netns so the caller's `Drop` can delete it
+/// by name. The caller's error stays the one that failed the attach.
+fn return_tap_to_host(tap_name: &str, pod_netns: &Path, err: String) -> String {
+    match crate::netns::return_link_to_host(tap_name, pod_netns) {
+        Ok(()) => err,
+        Err(back) => {
+            format!("{err}; and moving {tap_name} back to the host failed: {back}")
+        }
+    }
+}
+
 fn run_cmd(cmd: &str, args: &[&str]) -> Result<(), String> {
-    // Use the pidfd-based wait in netns.rs::run_capture so we don't
-    // race the Tokio runtime's SIGCHLD reaper when called from the
-    // shim's async create path. The previous std::process::Command::output()
-    // path failed with "No child processes (os error 10)" because
-    // Tokio reaped our child before our `waitpid` could collect it,
-    // silently breaking every `attach_to_pod_netns` call on
-    // a live cluster. See crate::netns::run_capture for the full
-    // background.
     let (status, _stdout, stderr) =
         crate::netns::run_capture(cmd, args).map_err(|e| format!("{cmd} failed: {e}"))?;
     if !status.success() {

@@ -127,7 +127,7 @@ def format_probe(p: dict[str, Any]) -> str:
 
 
 class RealProbe:
-    """Background vsock to live guests. Not a visible cursor.
+    """Background vsock to live guests. Not a visible text caret.
 
     Picks a random CID, waits a jittered gap, and does not ingest ticks
     or traces — those painted a yellow walk across the tree. Dirty-page

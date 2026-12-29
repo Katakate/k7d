@@ -56,7 +56,8 @@ fn test_fork_creates_independent_copy() {
         .exec(&["sh", "-c", "echo 'forked' > /tmp/data.txt"])
         .unwrap();
 
-    // Reconnect to source (vsock disrupted by pause/resume during fork)
+    // New host client. The source's listener must still accept: the fork
+    // pauses the source but does not reset its vsock.
     let mut source_agent = vm
         .connect_agent(Duration::from_secs(30))
         .expect("should reconnect to source");
@@ -149,7 +150,8 @@ fn test_fork_source_continues_running() {
     let mut forked = vm.fork("fork-resume").unwrap();
     forked.start().unwrap();
 
-    // Reconnect to source (vsock disrupted by pause/resume during fork)
+    // New host client. The source's listener must still accept: the fork
+    // pauses the source but does not reset its vsock.
     std::thread::sleep(Duration::from_secs(2));
     let mut source_agent = vm
         .connect_agent(Duration::from_secs(60))
@@ -191,7 +193,8 @@ fn test_fork_memory_independence() {
         .connect_agent(Duration::from_secs(60))
         .expect("should connect to fork");
 
-    // Reconnect to source (vsock disrupted by pause/resume during fork)
+    // New host client. The source's listener must still accept: the fork
+    // pauses the source but does not reset its vsock.
     let mut source_agent = vm
         .connect_agent(Duration::from_secs(60))
         .expect("should reconnect to source");

@@ -65,8 +65,8 @@
 //! `k7d`'s library is also linked into the containerd shim and into the
 //! test binaries, neither of which forks a spawner (and neither of which
 //! installs a seccomp filter). [`command`] therefore execs in-process
-//! when no spawner is registered, using the `pidfd` wait that
-//! `netns::run_capture` needed against the shim's Tokio `SIGCHLD` reaper.
+//! when no spawner is registered. Nothing else in such a process may
+//! reap children: the shim turns off the reaper of its library.
 //! In the daemon that path is unreachable: `start()` runs before anything
 //! can spawn and `main` exits if it fails.
 
@@ -1174,7 +1174,7 @@ fn spawn_local(
     let mut child = child?;
     let pid = child.id();
     // No pidfd, no race-free wait — kill what was just started rather
-    // than fall back to the `waitpid` the shim's Tokio reaper steals.
+    // than fall back to a `waitpid` that another reaper could win.
     let pidfd = match pidfd_open(pid) {
         Ok(fd) => fd,
         Err(e) => {
@@ -1259,10 +1259,7 @@ impl Child {
         }
         self.poll_exit()?;
         let status = match self.local.take() {
-            // In-process: collect through the pidfd rather than
-            // `waitpid`, which loses the status to the shim's Tokio
-            // SIGCHLD reaper (ECHILD — every `ip`/`nsenter` call in
-            // `attach_to_pod_netns` appeared to fail).
+            // In-process: collect through the pidfd.
             Some(child) => self.collect_local(child)?,
             None => self.collect_remote()?,
         };
@@ -1319,13 +1316,6 @@ impl Child {
         drop(child);
         if rc < 0 {
             let e = last_error();
-            if e.raw_os_error() == Some(libc::ECHILD) {
-                // A SIGCHLD reaper (Tokio, in the shim) got there first.
-                // The commands on this path are idempotent `ip`/`nsenter`
-                // invocations; success-of-unknown-status is what the
-                // pre-spawner code did and the alternative is to fall over.
-                return Ok(ExitStatus::from_raw(0));
-            }
             return Err(e);
         }
         // SAFETY: after a successful waitid these are the integer fields

@@ -8,6 +8,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::guest::Backend;
 
+fn legacy_backend() -> Backend {
+    Backend::Native
+}
+
 /// Network identity a fork from this snapshot must reproduce: the guest
 /// kept this slot's IP and MAC in memory.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
@@ -43,9 +47,12 @@ pub struct SnapshotRecord {
     pub snapshot_id: String,
     /// Identity of the memory keyframe, a random UUID.
     pub keyframe_uuid: String,
-    /// `sha256:` plus 64 hex digits over the keyframe files (everything
-    /// in the snapshot directory except the record file). Empty on a
-    /// record written before the field existed.
+    /// Content digest of the keyframe files (everything in the snapshot
+    /// directory except this record). Current writers store
+    /// `sha256-v2:` plus 64 hex digits. rc1 and rc2 stored `sha256:`
+    /// over those files; that prefix is a different format and is not
+    /// compared with `sha256-v2:`. Empty on a record written before
+    /// the field existed.
     #[serde(default)]
     pub content_digest: String,
     /// CRI sandbox the snapshot was taken of.
@@ -66,6 +73,10 @@ pub struct SnapshotRecord {
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
     /// VMM engine; a snapshot loads only on the engine that wrote it.
+    ///
+    /// Omitted means native. A 0.11.0 record that leaves the field out,
+    /// and any record written before the field existed, stays native.
+    #[serde(default = "legacy_backend")]
     pub backend: Backend,
     /// Unix seconds at capture.
     pub created_at_unix: u64,
@@ -92,4 +103,18 @@ pub struct SnapshotRecord {
     /// Network slot, when the sandbox was networked.
     #[serde(default)]
     pub net: Option<SnapshotNet>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omitted_backend_on_a_snapshot_record_is_native() {
+        let snap: SnapshotRecord = serde_json::from_str(
+            r#"{"snapshot_id":"s","keyframe_uuid":"k","sandbox_id":"x","vm_id":"y","name":"n","created_at_unix":1,"bytes_mem":0,"bytes_disk":0,"incremental":false,"memory_mb":256,"vcpus":1}"#,
+        )
+        .unwrap();
+        assert_eq!(snap.backend, Backend::Native);
+    }
 }

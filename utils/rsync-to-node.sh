@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Rsync the workspace to the bare-metal node, then bump the mtime of every
+# Rsync the workspace to the build host, then bump the mtime of every
 # file the transfer actually wrote.
 #
 # Why the touch: `rsync -a` preserves the *workspace's* mtime. If a file
@@ -59,9 +59,10 @@ if [[ "$rsync_rc" -ne 0 ]]; then
     exit "$rsync_rc"
 fi
 
-# Drop directories ("foo/") and deletions ("deleting foo") — only real
-# files transferred in this run need their mtime moved forward.
-FILES="$(awk '!/\/$/ && !/^deleting /' "$RAW_LIST")"
+# Drop directories ("foo/"), deletions ("deleting foo") and directories
+# kept for an excluded file ("cannot delete non-empty directory: foo") —
+# only real files transferred in this run need their mtime moved forward.
+FILES="$(awk '!/\/$/ && !/^deleting / && !/^cannot delete /' "$RAW_LIST")"
 if [[ -n "$FILES" ]]; then
     echo "==> Bumping mtime of $(wc -l <<<"$FILES") transferred file(s) on the node"
     printf '%s\n' "$FILES" | tr '\n' '\0' |

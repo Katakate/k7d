@@ -749,12 +749,10 @@ fn test_tree_prepare_incremental() {
     tree.prune(&root).unwrap();
 }
 
-/// CHALLENGES #101 class: the `TRANSPORT_RESET` the snapshot
-/// injects is a *host* write into guest RAM that KVM's dirty log cannot
-/// see. An incremental keyframe that patched only the KVM-visible dirt
-/// would ship its ancestor's stale vsock event ring, and the guest
-/// driver would never tear down the connections it inherited — so a
-/// fork off that keyframe could not be dialled.
+/// A fork of an incremental keyframe must be dialable. The keyframe
+/// carries the guest's vsock rings (KVM cannot see vhost DMA, #101).
+/// The fork, not the keyframe and not the live source, injects
+/// `TRANSPORT_RESET` into its own mapping.
 #[test]
 fn test_keyframe_includes_vsock_reset() {
     let _ = env_logger::builder().is_test(true).try_init();
@@ -988,7 +986,7 @@ fn test_resume_rejects_stale_base() {
         .resume(&leaf)
         .expect_err("resuming onto a base the pack does not name must fail loud, not corrupt");
     assert!(
-        err.to_string().contains("base generation"),
+        err.to_string().contains("no ancestor books generation"),
         "expected a base-identity mismatch, got: {err}"
     );
     assert_eq!(
@@ -996,6 +994,51 @@ fn test_resume_rejects_stale_base() {
         NodeState::Suspended,
         "a refused resume must leave the node suspended"
     );
+
+    tree.prune(&root).unwrap();
+}
+
+/// A suspended leaf forked from an unprepared mid names the root's
+/// generation. Preparing mid afterwards makes mid its nearest checkpoint
+/// but does not give mid that generation, so resume and the reap must
+/// find it among the ancestors (TLC run `tree-as-is` in `verif/tla`).
+#[test]
+fn test_pack_survives_intermediate_prepare() {
+    let _ = env_logger::builder().is_test(true).try_init();
+    let dir = tempfile::tempdir().unwrap();
+    let (mut tree, root) = live_root_tree(dir.path(), default_budget());
+    let root_gen = tree.get_node(&root).unwrap().base_identity;
+
+    let mid = tree.fork(&root, "mid").unwrap();
+    let other = tree.fork(&root, "other").unwrap();
+    let leaf = tree.fork(&mid, "leaf").unwrap();
+    write_marker(&mut tree, &leaf, "leaf-state");
+    tree.suspend(&leaf).unwrap();
+
+    tree.prepare_fork_source(&mid).unwrap();
+    assert_ne!(tree.get_node(&mid).unwrap().base_identity, root_gen);
+    tree.suspend(&mid).unwrap();
+    tree.prepare_fork_source_with(&root, true).unwrap();
+    assert!(
+        tree.get_node(&root)
+            .unwrap()
+            .retained_keyframes
+            .iter()
+            .any(|g| g.identity == root_gen),
+        "the refresh must retain the generation the leaf's pack names"
+    );
+    // Pruning a sibling runs the reap; `other` was the last live VM
+    // mapping the root's first keyframe.
+    tree.prune(&other).unwrap();
+
+    let root_mem = dir.path().join("nodes").join(&root).join("memory.bin");
+    assert!(
+        root_mem.is_file(),
+        "the reap deleted the root generation a suspended leaf's pack names"
+    );
+    tree.resume(&leaf)
+        .expect("the leaf's pack names the root's generation, still on disk");
+    assert_eq!(read_marker(&mut tree, &leaf), "leaf-state");
 
     tree.prune(&root).unwrap();
 }

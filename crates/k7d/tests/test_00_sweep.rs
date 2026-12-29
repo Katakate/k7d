@@ -267,7 +267,12 @@ fn test_sweep_spares_marked_tree_with_live_vm() {
     let mut c = k7d::control::Client::connect_env().expect("connect k7d");
     let created = c
         .call(&k7d::control::Request::TreeCreate {
-            config: k7d::control::VmConfig::default(),
+            config: k7d::control::VmConfig {
+                // A live VM so the sweep spares the tree. Named native:
+                // an omitted backend is Firecracker.
+                backend: k7d::guest::Backend::Native,
+                ..k7d::control::VmConfig::default()
+            },
             budget: None,
             tree_id: Some(tree_id.clone()),
             dilation_policy: None,

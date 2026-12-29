@@ -42,6 +42,7 @@ use crate::vsock::{allocate_cid, VhostVsockBackend};
 // and `crate::vm::*` paths keep resolving through the re-export.
 mod clock;
 mod fork_ops;
+mod irq_guard;
 pub use clock::*;
 
 /// Errors from VM operations.
@@ -1577,7 +1578,7 @@ impl VmBuilder {
         let agent_serial = Arc::new(std::sync::Mutex::new(agent_serial));
 
         Ok(Vm {
-            _kvm: kvm,
+            kvm,
             vm_fd,
             vcpus: self.vcpus,
             vcpu_fds,
@@ -1602,6 +1603,7 @@ impl VmBuilder {
             running: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
             vcpu_threads: Vec::new(),
+            irq_guard: None,
             vcpu_return_rxs: Vec::new(),
             vcpu_resume_txs: Vec::new(),
             vcpu_telemetry: Vec::new(),
@@ -1632,7 +1634,7 @@ impl VmBuilder {
 /// A running (or ready-to-run) KVM virtual machine.
 /// Field order matters for Drop: devices must be dropped before guest memory.
 pub struct Vm {
-    _kvm: Kvm,
+    kvm: Kvm,
     vm_fd: VmFd,
     /// Guest vCPU count this VM was built with. Restored /
     /// forked VMs inherit the captured vCPU count.
@@ -1693,6 +1695,8 @@ pub struct Vm {
     /// One run-loop thread per vCPU, in vCPU-index order. Lives for as
     /// long as the VM does, across any number of pauses.
     vcpu_threads: Vec<thread::JoinHandle<()>>,
+    /// See [`irq_guard`].
+    irq_guard: Option<thread::JoinHandle<()>>,
     /// Per-thread channels to receive each `VcpuFd` back when its
     /// run-loop thread parks or stops, in vCPU-index order.
     vcpu_return_rxs: Vec<mpsc::Receiver<VcpuFd>>,
@@ -1877,7 +1881,7 @@ impl Vm {
             "restored VM must carry at least one vCPU fd"
         );
         Self {
-            _kvm: kvm,
+            kvm,
             vm_fd,
             // Restored/forked VMs inherit the captured vCPU
             // count — one fd per captured CpuState, in index order.
@@ -1900,6 +1904,7 @@ impl Vm {
             running: Arc::new(AtomicBool::new(false)),
             paused: Arc::new(AtomicBool::new(false)),
             vcpu_threads: Vec::new(),
+            irq_guard: None,
             vcpu_return_rxs: Vec::new(),
             vcpu_resume_txs: Vec::new(),
             vcpu_telemetry: Vec::new(),
@@ -1991,6 +1996,7 @@ impl Vm {
             set_kvm_signal_mask(vcpu_fd)?;
         }
 
+        let nudge = Arc::new(AtomicBool::new(false));
         for (cpu_index, vcpu_fd) in self.vcpu_fds.drain(..).enumerate() {
             let serial = Arc::clone(&self.serial);
             let agent_serial = Arc::clone(&self.agent_serial);
@@ -2001,6 +2007,7 @@ impl Vm {
             let control = VcpuControl {
                 running: Arc::clone(&self.running),
                 paused: Arc::clone(&self.paused),
+                nudge: Arc::clone(&nudge),
                 return_tx,
                 resume_rx,
                 telemetry: Arc::clone(&telemetry),
@@ -2045,6 +2052,13 @@ impl Vm {
             self.vcpu_tids.push(tid);
             self.vcpu_kernel_tids.push(kernel_tid);
         }
+        let guard = irq_guard::IrqGuard {
+            running: Arc::clone(&self.running),
+            paused: Arc::clone(&self.paused),
+            nudge,
+            vcpu0: Arc::clone(&self.vcpu_kernel_tids[0]),
+        };
+        self.irq_guard = Some(guard.start(&self.kvm, &self.vm_fd)?);
         Ok(())
     }
 
@@ -2071,12 +2085,32 @@ impl Vm {
     /// Connect to the guest agent.
     /// Uses vsock if enabled, otherwise falls back to COM2 serial pipe.
     ///
-    /// For restored VMs, skips the serial boot marker wait and connects
-    /// via vsock directly (the guest agent is already running).
+    /// A restored VM's agent is already running. A vsock guest is dialled
+    /// on its CID. A guest booted without a virtio-vsock device keeps
+    /// CID 0 and speaks COM2. The boot marker was printed into the
+    /// serial buffer the restore replaced, and the new UART has RX
+    /// interrupts off, so waiting for that marker again never succeeds
+    /// and a ping never wakes the helper (`Vsock { cid: 0 }`).
     pub fn connect_agent(&self, timeout: Duration) -> Result<AgentClient, VmError> {
-        if self.is_restored() && self.guest_cid > 0 {
-            // Restored VM: agent is already running, connect via vsock directly.
-            return Ok(AgentClient::connect_vsock(self.guest_cid, timeout)?);
+        if self.is_restored() {
+            if self.guest_cid > 0 {
+                return Ok(AgentClient::connect_vsock(self.guest_cid, timeout)?);
+            }
+            self.agent_serial.lock().unwrap().enable_received_data_irq();
+            let mut client = AgentClient::new(Arc::clone(&self.agent_serial), timeout)?;
+            // One request can land before the guest's tty read is armed
+            // and vanish. Retry inside the caller's deadline.
+            let slice = Duration::from_secs(1).min(timeout);
+            client.set_request_timeout(slice);
+            let deadline = std::time::Instant::now() + timeout;
+            let mut last = crate::api::AgentError::Timeout;
+            while std::time::Instant::now() < deadline {
+                match client.ping() {
+                    Ok(_) => return Ok(client),
+                    Err(e) => last = e,
+                }
+            }
+            return Err(VmError::Agent(last));
         }
 
         let deadline = std::time::Instant::now() + timeout;
@@ -2186,6 +2220,15 @@ impl Vm {
     #[must_use]
     pub fn fork_memory_is_full_copy(&self) -> bool {
         self.fork_mem_file.is_some()
+    }
+
+    /// Guest RAM is a `MAP_PRIVATE` mapping of a keyframe file.
+    ///
+    /// False for a cold-boot memfd and for a full memfd copy of a fork
+    /// source. Those mappings are not shared with a keyframe.
+    #[must_use]
+    pub fn maps_keyframe(&self) -> bool {
+        self.cow_mmap_addr.is_some() && !self.fork_memory_is_full_copy()
     }
 
     /// Pause the VM, stopping the vCPU and returning the `VcpuFd` for register access.
@@ -2820,6 +2863,10 @@ impl Vm {
             }
         }
         self.running.store(false, Ordering::SeqCst);
+        if let Some(guard) = self.irq_guard.take() {
+            guard.thread().unpark();
+            let _ = guard.join();
+        }
         // Dropping the senders is what releases a thread parked in
         // `resume_rx.recv()`; the signal is for one that is somehow
         // still in `KVM_RUN`.
@@ -2889,6 +2936,8 @@ struct VcpuControl {
     paused: Arc<AtomicBool>,
     /// Where the `VcpuFd` goes when the thread parks or exits.
     return_tx: mpsc::Sender<VcpuFd>,
+    /// Set by [`irq_guard`], which then signals this thread.
+    nudge: Arc<AtomicBool>,
     /// Where it comes back from on resume. A closed channel means the
     /// VM is going away and already owns the fd.
     resume_rx: mpsc::Receiver<VcpuFd>,
@@ -2968,6 +3017,7 @@ fn vcpu_run_loop(
     let VcpuControl {
         running,
         paused,
+        nudge,
         return_tx,
         resume_rx,
         telemetry,
@@ -3139,6 +3189,14 @@ fn vcpu_run_loop(
             Err(e) => {
                 if e.errno() == libc::EINTR {
                     telemetry.eintrs.fetch_add(1, Ordering::Relaxed);
+                    // A pause sets `paused` before it signals, so a signal
+                    // dropped here cannot hide one: the loop checks next.
+                    if !paused.load(Ordering::SeqCst) {
+                        drain_vcpu_stop_signals();
+                        if cpu_index == 0 && nudge.swap(false, Ordering::SeqCst) {
+                            irq_guard::nudge(&vcpu_fd);
+                        }
+                    }
                     continue;
                 }
                 if e.errno() == libc::EAGAIN {

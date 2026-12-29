@@ -544,6 +544,17 @@ fn test_prepare_fork_source_virtiofs_policy() {
         .connect_agent(Duration::from_secs(90))
         .expect("should connect to agent");
 
+    let fork_src_dirs = || -> std::collections::BTreeSet<std::path::PathBuf> {
+        let prefix = format!("k7d-fork-src-{}-", std::process::id());
+        std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+            .map(|e| e.path())
+            .collect()
+    };
+    let before = fork_src_dirs();
+
     // Default policy: loud refusal naming the escape hatch.
     let msg = match vm.prepare_fork_source() {
         Ok(_) => panic!("prepare_fork_source on a virtiofs VM must fail without opt-in"),
@@ -552,6 +563,14 @@ fn test_prepare_fork_source_virtiofs_policy() {
     assert!(
         msg.contains("virtiofs") && msg.contains("allow_slow_fork"),
         "error must name the cause and the explicit opt-in, got: {msg}"
+    );
+    // The refusal comes after the fork-source directory is created, and
+    // nothing else would ever remove it (TLC run `pool-prep-fail` in
+    // `verif/tla`).
+    let leaked: Vec<_> = fork_src_dirs().difference(&before).cloned().collect();
+    assert!(
+        leaked.is_empty(),
+        "a failed prepare_fork_source left {leaked:?}"
     );
 
     // The refusal must leave the VM fully usable.

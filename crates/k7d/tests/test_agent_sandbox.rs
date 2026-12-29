@@ -72,6 +72,35 @@ impl Drop for AgentSandbox {
     }
 }
 
+/// A copy of RuntimeClass `of` under a name of the test's own, deleted on
+/// drop. k7's admission webhooks match the names `k7` and `k7-fc` and
+/// refuse the plain suspend of V7, so the copy lets the test run on a
+/// cluster that has k7.
+struct ClassCopy(String);
+
+impl ClassCopy {
+    fn create(of: &str) -> Self {
+        // The backend checks read the `-fc` suffix.
+        let fc = if of == "k7-fc" { "-fc" } else { "" };
+        let name = format!("{}{fc}", common::unique_name("asbx-class"));
+        let args = ["get", "runtimeclass", of, "-o", "jsonpath={.overhead}"];
+        let overhead = run(Command::new("kubectl").args(args)).unwrap();
+        let overhead = if overhead.is_empty() { "{}" } else { &overhead };
+        common::kubectl_apply(&format!(
+            "apiVersion: node.k8s.io/v1\nkind: RuntimeClass\nmetadata:\n  name: {name}\n\
+             handler: {of}\noverhead: {overhead}\n"
+        ))
+        .unwrap_or_else(|e| panic!("copy RuntimeClass {of}: {e}"));
+        ClassCopy(name)
+    }
+}
+
+impl Drop for ClassCopy {
+    fn drop(&mut self) {
+        let _ = run(Command::new("kubectl").args(["delete", "runtimeclass", &self.0]));
+    }
+}
+
 struct Ns(String);
 
 impl Ns {
@@ -247,7 +276,7 @@ fn assert_backend(pod: &str, rc: &str) -> String {
         .into_iter()
         .find(|v| v.vm_id == vm_id)
         .expect("daemon lists the pod VM");
-    let want = if rc == "k7-fc" {
+    let want = if rc.ends_with("-fc") {
         k7d::guest::Backend::Firecracker
     } else {
         k7d::guest::Backend::Native
@@ -295,9 +324,9 @@ fn sdk_venv() -> PathBuf {
     venv
 }
 
-fn suite(rc: &str) {
+fn suite(class: &str) {
     let _shim = common::ensure_shim_installed();
-    if rc == "k7-fc" {
+    if class == "k7-fc" {
         common::ensure_firecracker_installed();
         common::ensure_k7_fc_runtime_registered();
     }
@@ -314,7 +343,9 @@ fn suite(rc: &str) {
     .expect("local-path provisioner");
     let vms_before = vms().len();
     let disks_before = disk_images();
-    let tag = rc.replace('-', "");
+    let tag = class.replace('-', "");
+    let class = ClassCopy::create(class);
+    let rc = class.0.as_str();
     let install = AgentSandbox::install();
     let ns = Ns::create(&format!("test-asbx-{tag}"));
     for (img, key) in [
@@ -608,7 +639,7 @@ fn v7_pvc(ns: &Ns, rc: &str) {
     ) + "  volumeClaimTemplates:\n  - metadata: {name: data}\n    spec:\n      accessModes: [ReadWriteOnce]\n      \
          storageClassName: local-path\n      resources: {requests: {storage: 1Gi}}\n";
     ns.apply(&pvc);
-    if rc == "k7-fc" {
+    if rc.ends_with("-fc") {
         ns.wait(
             "V7 k7-fc refuses the hostPath-backed PVC loudly",
             READY,

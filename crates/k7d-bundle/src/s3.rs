@@ -174,9 +174,6 @@ struct ListPage {
 }
 
 fn parse_list(xml: &str) -> Result<ListPage, String> {
-    if xml.contains("&#") {
-        return Err("s3 list uses a numeric character reference; refusing to guess".to_string());
-    }
     let truncated = tag(xml, "IsTruncated")? == "true";
     let next = match tag(xml, "NextContinuationToken") {
         Ok(value) => Some(xml_unescape(&value)?),
@@ -214,13 +211,34 @@ fn tag(xml: &str, name: &str) -> Result<String, String> {
     Ok(rest[..end].to_string())
 }
 
+/// Named and numeric references, each read once: `&amp;lt;` is `&lt;`. Many
+/// servers write the quotes of an ETag as `&#34;`.
 fn xml_unescape(value: &str) -> Result<String, String> {
-    Ok(value
-        .replace("&amp;", "&")
-        .replace("&lt;", "<")
-        .replace("&gt;", ">")
-        .replace("&quot;", "\"")
-        .replace("&apos;", "'"))
+    let mut parts = value.split('&');
+    let mut out = parts.next().unwrap_or_default().to_string();
+    for part in parts {
+        let (name, rest) = part
+            .split_once(';')
+            .ok_or_else(|| format!("s3 list has an open reference &{part}"))?;
+        let code = match name.strip_prefix('#') {
+            Some(hex) if hex.starts_with(['x', 'X']) => u32::from_str_radix(&hex[1..], 16).ok(),
+            Some(decimal) => decimal.parse().ok(),
+            None => match name {
+                "amp" => Some(u32::from('&')),
+                "lt" => Some(u32::from('<')),
+                "gt" => Some(u32::from('>')),
+                "quot" => Some(u32::from('"')),
+                "apos" => Some(u32::from('\'')),
+                _ => None,
+            },
+        };
+        let char = code
+            .and_then(char::from_u32)
+            .ok_or_else(|| format!("s3 list has an unknown reference &{name};"))?;
+        out.push(char);
+        out.push_str(rest);
+    }
+    Ok(out)
 }
 
 enum SignedResponse {
@@ -516,6 +534,20 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_list_with_numeric_references_is_read() {
+        let page = parse_list(
+            "<ListBucketResult><IsTruncated>true</IsTruncated>\
+             <NextContinuationToken>a&#43;b&amp;lt;</NextContinuationToken>\
+             <Contents><Key>t/a&#x26;b</Key><ETag>&#34;d41d&#34;</ETag></Contents></ListBucketResult>",
+        )
+        .unwrap();
+        assert_eq!(page.keys, ["t/a&b"]);
+        assert_eq!(page.next.as_deref(), Some("a+b&lt;"));
+        assert!(xml_unescape("&nbsp;").is_err());
+        assert!(xml_unescape("a&b").is_err());
+    }
 
     #[test]
     fn path_style_put_sends_sigv4() {

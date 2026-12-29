@@ -3,16 +3,23 @@
 //! sandbox. The record store is [`crate::sandbox_snapshot`].
 
 use std::collections::BTreeMap;
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::api::{AgentClient, PostFork};
 
 use crate::sandbox_snapshot::{
-    allocated_bytes, now_unix, random_uuid, reflink_new, reflink_over, SnapshotDisk, SnapshotNet,
-    SnapshotRecord, SnapshotStore, DISKS_SUBDIR,
+    allocated_bytes, is_image_slot, keep_image_slot, now_unix, random_uuid, reflink_new,
+    reflink_over, SnapshotDisk, SnapshotNet, SnapshotRecord, SnapshotStore, DISKS_SUBDIR,
+    IMAGE_SLOTS_SUBDIR,
 };
 
 use super::{
     native, native_mut, registry_cid, AgentEndpoint, Backend, BridgeEntry, ClusterNetwork, Daemon,
-    ForkBridgeRef, Guest, NetConfig, Response, SandboxRecord, SnapLink, VmConfig, VmEntry,
+    ForkBridgeRef, Guest, NetConfig, Response, SandboxRecord, SandboxRunState, SandboxUsageInfo,
+    SnapLink, VmConfig, VmEntry,
 };
 
 /// Files besides `memory.bin` a native restore reads.
@@ -39,6 +46,37 @@ fn err(message: String) -> Response {
     Response::Error { message }
 }
 
+/// Parked name for the live TAP while a Firecracker rollback builds its
+/// replacement. `k7a` plus a `u32` index fits in `IFNAMSIZ`.
+fn fc_aside_name(vm_index: u32) -> String {
+    format!("k7a{vm_index}")
+}
+
+fn link_rename(netns: Option<&Path>, from: &str, to: &str) -> Result<(), String> {
+    if crate::broker::client::is_split() {
+        crate::broker::client::ok(&crate::broker::Verb::NetLinkRename {
+            netns: netns.map(|p| p.display().to_string()),
+            from: from.to_string(),
+            to: to.to_string(),
+        })
+        .map_err(|e| e.to_string())
+    } else {
+        crate::netns::rename_link(netns, from, to).map_err(|e| e.to_string())
+    }
+}
+
+fn link_rename_delete(netns: Option<&Path>, name: &str) -> Result<(), String> {
+    if crate::broker::client::is_split() {
+        crate::broker::client::ok(&crate::broker::Verb::NetLinkDelete {
+            netns: netns.map(|p| p.display().to_string()),
+            link: name.to_string(),
+        })
+        .map_err(|e| e.to_string())
+    } else {
+        crate::netns::delete_link(netns, name).map_err(|e| e.to_string())
+    }
+}
+
 /// `"return"` keeps an existing same-name, same-label snapshot.
 /// Omitted or `"error"` refuses a duplicate name.
 fn parse_if_name_exists(raw: Option<&str>) -> Result<bool, String> {
@@ -63,9 +101,26 @@ struct PauseProbes {
 /// pod IP, and a paused VM does not answer, so the probe would restart
 /// the pod. An app container with no readiness probe is refused too:
 /// kubelet would leave it Ready.
-fn pause_probes(pod_uid: &str) -> Result<PauseProbes, String> {
-    let pod = pod_by_uid(pod_uid)?;
-    probes_for_pause(&pod)
+///
+/// `given` is the pod the caller sent; it must be the sandbox's pod.
+fn pause_probes(
+    pod_uid: Option<&str>,
+    given: Option<&serde_json::Value>,
+) -> Result<Option<PauseProbes>, String> {
+    match (given, pod_uid) {
+        (Some(pod), uid) => {
+            let got = pod.pointer("/metadata/uid").and_then(|v| v.as_str());
+            if uid.is_some() && got != uid {
+                return Err(format!(
+                    "sandbox_pause refused: the pod in the request has uid {got:?}, \
+                     the sandbox belongs to {uid:?}"
+                ));
+            }
+            probes_for_pause(pod).map(Some)
+        }
+        (None, Some(uid)) => probes_for_pause(&pod_by_uid(uid)?).map(Some),
+        (None, None) => Ok(None),
+    }
 }
 
 fn pod_by_uid(uid: &str) -> Result<serde_json::Value, String> {
@@ -240,6 +295,32 @@ fn refuse_virtiofs(op: &str, sandbox_id: &str, vm: &Guest) -> Result<(), String>
     ))
 }
 
+/// Point a rollback base's writable virtio-blk devices at the live
+/// disks. The snapshot recorded the paths of the VM that was running
+/// when it was taken. After an upgrade that VM is gone and its scratch
+/// file went with it; the sandbox now runs on the disks the handoff
+/// fork opened. Restore opens whatever `metadata.json` names, so those
+/// names have to be the files the quiescent-window overwrite just
+/// filled with the snapshot's bytes.
+fn retarget_native_rollback_paths(base: &Path, live: &[(usize, PathBuf)]) -> Result<(), String> {
+    let path = base.join("metadata.json");
+    let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut meta: crate::snapshot::SnapshotMetadata =
+        serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    for (index, host) in live {
+        let Some(blk) = meta.block_devices.get_mut(*index) else {
+            return Err(format!(
+                "rollback base {} has no block device {index}",
+                path.display()
+            ));
+        };
+        blk.host_path.clone_from(host);
+    }
+    let json = serde_json::to_vec_pretty(&meta)
+        .map_err(|e| format!("serialize {}: {e}", path.display()))?;
+    std::fs::write(&path, json).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
 /// Reflink a native keyframe's memory and copy its state files into
 /// `base`, the private directory the live VM will run on.
 fn populate_base(keyframe: &Path, base: &Path) -> Result<(), String> {
@@ -251,9 +332,41 @@ fn populate_base(keyframe: &Path, base: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Copy the pod's image slots into `staging` and name the copies in
+/// `vm_state.json`, which a fork of the snapshot reads. `metadata.json`
+/// keeps the pod's own paths: only a rollback of that pod reads it.
+fn keep_native_image_slots(staging: &Path, published: &Path) -> Result<(), String> {
+    let path = staging.join("vm_state.json");
+    let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut state: serde_json::Value =
+        serde_json::from_slice(&bytes).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    let devices = state["block_devices"]
+        .as_array_mut()
+        .ok_or_else(|| format!("{} has no block_devices", path.display()))?;
+    let mut kept = false;
+    for (index, blk) in devices.iter_mut().enumerate() {
+        let host = PathBuf::from(blk["host_path"].as_str().unwrap_or_default());
+        if blk["readonly"] != true || !is_image_slot(&host) {
+            continue;
+        }
+        let file = crate::block::open_read_only(&host)?;
+        let open = PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
+        let copy = keep_image_slot(&open, staging, index)?;
+        let name = copy.strip_prefix(staging).map_err(|e| e.to_string())?;
+        blk["host_path"] = serde_json::json!(published.join(name));
+        kept = true;
+    }
+    if !kept {
+        return Ok(());
+    }
+    let json =
+        serde_json::to_vec(&state).map_err(|e| format!("serialize {}: {e}", path.display()))?;
+    std::fs::write(&path, json).map_err(|e| format!("write {}: {e}", path.display()))
+}
+
 /// Rewrite writable-drive paths in an exported `fc.json` from the
 /// staging directory to `published`, the path `publish` will rename it
-/// to. Read-only drives keep their original images.
+/// to. Images in the node's image cache keep their paths.
 fn retarget_fc_drives(staging: &Path, published: &Path) -> Result<(), String> {
     let path = staging.join(crate::fc::SUSPEND_META);
     let bytes = std::fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
@@ -273,14 +386,23 @@ fn retarget_fc_drives(staging: &Path, published: &Path) -> Result<(), String> {
             staging.display()
         ));
     }
-    let json = serde_json::to_vec_pretty(&meta)
+    write_fc_meta(&path, &meta)
+}
+
+/// Replace the `fc.json` at `path` with `meta`, fsynced, mode 0600.
+pub(super) fn write_fc_meta(path: &Path, meta: &crate::fc::SuspendMeta) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(meta)
         .map_err(|e| format!("serialize {}: {e}", path.display()))?;
     let mut file =
-        std::fs::File::create(&path).map_err(|e| format!("write {}: {e}", path.display()))?;
+        std::fs::File::create(path).map_err(|e| format!("write {}: {e}", path.display()))?;
     std::io::Write::write_all(&mut file, &json)
         .map_err(|e| format!("write {}: {e}", path.display()))?;
     file.sync_all()
         .map_err(|e| format!("fsync {}: {e}", path.display()))?;
+    // `File::create` above replaced the inode mode with `0666 & umask`.
+    // The token inside this file is a live credential.
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("chmod 0600 {}: {e}", path.display()))?;
     Ok(())
 }
 
@@ -476,7 +598,8 @@ impl Daemon {
             disks: Vec::new(),
             net,
         };
-        let staging = match entry.vm.backend() {
+        let backend = entry.vm.backend();
+        let staging = match backend {
             Backend::Native => Self::snapshot_native(&store, entry, &mut rec)?,
             Backend::Firecracker => Self::snapshot_fc(&store, entry, &mut rec)?,
         };
@@ -484,6 +607,8 @@ impl Daemon {
         let staging = scopeguard::guard(staging, |d| {
             let _ = std::fs::remove_dir_all(d);
         });
+        super::replicate_ops::write_snapshot_stamp(&staging, backend)?;
+        let slots_dir = staging.join(IMAGE_SLOTS_SUBDIR);
         let disks_dir = staging.join(DISKS_SUBDIR);
         rec.bytes_disk = if disks_dir.is_dir() {
             allocated_bytes(&disks_dir)?
@@ -493,17 +618,20 @@ impl Daemon {
                 .map(|d| allocated_bytes(&staging.join(&d.file)))
                 .sum::<Result<u64, String>>()?
         };
+        if slots_dir.is_dir() {
+            rec.bytes_disk += allocated_bytes(&slots_dir)?;
+        }
         rec.bytes_mem = allocated_bytes(&staging)?.saturating_sub(rec.bytes_disk);
         rec.content_digest = crate::sandbox_snapshot::content_digest(&staging)?;
         store.publish(&staging, &rec)?;
         Ok((rec, sessions_interrupted))
     }
 
-    /// Native keyframe + disk clones. The writer injects a vsock
-    /// `TRANSPORT_RESET` into the live guest's RAM, so the VM is then
-    /// restore-swapped onto a private copy of the keyframe (same CID),
-    /// exactly as a fork-source prepare does; the disks are cloned in
-    /// the swap's quiescent window. Returns the staging directory.
+    /// Native keyframe + disk clones. The keyframe does not carry a
+    /// vsock `TRANSPORT_RESET`; the restore-swap onto a private copy
+    /// (same CID) injects it into that copy, exactly as a fork-source
+    /// prepare does. The disks are cloned in the swap's quiescent
+    /// window. Returns the staging directory.
     fn snapshot_native(
         store: &SnapshotStore,
         entry: &mut VmEntry,
@@ -599,6 +727,7 @@ impl Daemon {
                 )
             });
         }
+        keep_native_image_slots(&staging, &store.dir(&rec.snapshot_id))?;
         Ok(scopeguard::ScopeGuard::into_inner(staging))
     }
 
@@ -678,17 +807,7 @@ impl Daemon {
         let result = (|| -> Result<(), String> {
             let store = SnapshotStore::from_env()?;
             store.get(snapshot_id)?;
-            let users: Vec<String> = self
-                .vms
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(_, e)| e.snap.from_snapshot.as_deref() == Some(snapshot_id))
-                .map(|(id, e)| match &e.sandbox_id {
-                    Some(s) => format!("{id} (sandbox {s})"),
-                    None => id.clone(),
-                })
-                .collect();
+            let users = self.snapshot_users(snapshot_id);
             if !users.is_empty() {
                 return Err(format!(
                     "snapshot {snapshot_id} is in use by live fork(s) {}; stop them first",
@@ -727,12 +846,154 @@ impl Daemon {
         }
     }
 
+    /// VMs whose memory is `snapshot_id`'s keyframe: registered forks,
+    /// and VMs `tree_adopt_cluster` has out of `vms` and may put back.
+    fn snapshot_users(&self, snapshot_id: &str) -> Vec<String> {
+        let vms = self.vms.lock().unwrap();
+        let mut users: Vec<String> = vms
+            .iter()
+            .filter(|(_, e)| e.snap.from_snapshot.as_deref() == Some(snapshot_id))
+            .map(|(id, e)| match &e.sandbox_id {
+                Some(s) => format!("{id} (sandbox {s})"),
+                None => id.clone(),
+            })
+            .collect();
+        users.extend(
+            self.adopting
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(_, s)| s.as_str() == snapshot_id)
+                .map(|(id, _)| format!("{id} (being adopted into a tree)")),
+        );
+        users
+    }
+
+    /// How long `sandbox_post_fork` waits for the guest to finish.
+    ///
+    /// Each `/etc/k7d/post-fork.d` script is allowed 60s. This covers
+    /// the reseed, the machine id, host-key generation, and two hooks.
+    /// A guest that never replies is an error, not an open connection.
+    const SANDBOX_POST_FORK_WAIT: Duration = Duration::from_secs(180);
+
+    /// `sandbox_post_fork`: reseed the guest CRNG, write a new
+    /// `/etc/machine-id`, and regenerate SSH host keys that already
+    /// exist. Returns only after the guest has finished. A second call
+    /// does the work again.
+    pub(super) fn sandbox_post_fork(
+        &self,
+        sandbox_id: Option<&str>,
+        pod_uid: Option<&str>,
+    ) -> Response {
+        let (sid, vm_id) = match self.resolve_sandbox(sandbox_id, pod_uid) {
+            Ok(found) => found,
+            Err(message) => return err(message),
+        };
+        let (endpoint, token) = {
+            let vms = self.vms.lock().unwrap();
+            let Some(entry) = vms.get(&vm_id) else {
+                return err(format!(
+                    "sandbox_post_fork({sid}): sandbox maps to unknown VM {vm_id}"
+                ));
+            };
+            if entry.snap.frozen {
+                return err(format!(
+                    "sandbox_post_fork({sid}) refused: the sandbox is frozen; resume it first"
+                ));
+            }
+            (
+                entry.vm.own_agent_endpoint(),
+                entry.vm.current_agent_token(),
+            )
+        };
+        let mut agent = match AgentClient::connect_endpoint(&endpoint, Duration::from_secs(30)) {
+            Ok(agent) => agent,
+            Err(e) => {
+                return err(format!("sandbox_post_fork({sid}): {e}"));
+            }
+        };
+        // `connect_fc_uds` presents a token file keyed by the published
+        // UDS. Under the split the daemon dials a `/proc/self/fd` link
+        // instead, which has no file, so the VM's copy is sent here.
+        // A native connect already authenticated from the CID file.
+        let pending = if agent.token().is_none() { token } else { None };
+        if let Some(token) = pending {
+            if let Err(e) = agent.authenticate(&token) {
+                return err(format!("sandbox_post_fork({sid}): {e}"));
+            }
+        }
+        agent.set_request_timeout(Self::SANDBOX_POST_FORK_WAIT);
+        let report = match agent.post_fork(&PostFork::tenant(None)) {
+            Ok(report) => report,
+            Err(e) => return err(format!("sandbox_post_fork({sid}): {e}")),
+        };
+        if let Some(token) = agent.token().map(str::to_string) {
+            let noted = {
+                let mut vms = self.vms.lock().unwrap();
+                match vms.get_mut(&vm_id) {
+                    Some(entry) => entry.vm.note_agent_token(&token),
+                    None => {
+                        return err(format!(
+                            "sandbox_post_fork({sid}): the guest finished ({}); VM {vm_id} went away before the new agent token was stored",
+                            report.machine_id
+                        ));
+                    }
+                }
+            };
+            if let Err(e) = noted {
+                return err(format!(
+                    "sandbox_post_fork({sid}): the guest finished ({}); the new agent token was not stored: {e}",
+                    report.machine_id
+                ));
+            }
+        }
+        if let Err(e) = self.refresh_sandbox_token(&sid, &vm_id) {
+            return err(format!(
+                "sandbox_post_fork({sid}): the guest finished ({}); the sandbox record was not updated: {e}",
+                report.machine_id
+            ));
+        }
+        log::info!(
+            "sandbox_post_fork: {sid} ({vm_id}) reseeded={} machine_id={} ssh_host_keys={} hooks={}",
+            report.reseeded,
+            report.machine_id,
+            report.ssh_host_keys.len(),
+            report.hooks.len()
+        );
+        Response::SandboxPostFork {
+            sandbox_id: sid,
+            vm_id,
+            reseeded: report.reseeded,
+            hostname: report.hostname,
+            machine_id: report.machine_id,
+            ssh_host_keys: report.ssh_host_keys,
+            hooks: report.hooks,
+            garp: report.garp,
+        }
+    }
+
+    /// Rewrite the on-disk sandbox record so its agent token matches
+    /// the file `post_fork` just rotated. A native guest's live token
+    /// is that file; the record is the copy a later restart reads.
+    fn refresh_sandbox_token(&self, sandbox_id: &str, vm_id: &str) -> Result<(), String> {
+        let created = super::read_sandbox_created(sandbox_id);
+        let record = {
+            let vms = self.vms.lock().unwrap();
+            let entry = vms.get(vm_id).ok_or_else(|| {
+                format!("sandbox {sandbox_id}: VM {vm_id} went away during sandbox_post_fork")
+            })?;
+            record_of(sandbox_id, vm_id, entry, created)
+        };
+        super::write_sandbox_record(&record)
+    }
+
     /// `sandbox_pause` / `sandbox_resume`.
     pub(super) fn sandbox_set_paused(
         &self,
         sandbox_id: Option<&str>,
         pod_uid: Option<&str>,
         pause: bool,
+        pod: Option<&serde_json::Value>,
     ) -> Response {
         let (sid, vm_id) = match self.resolve_sandbox(sandbox_id, pod_uid) {
             Ok(r) => r,
@@ -745,12 +1006,9 @@ impl Daemon {
                 .unwrap()
                 .get(&vm_id)
                 .and_then(|e| e.snap.pod_uid.clone());
-            match uid {
-                Some(uid) => match pause_probes(&uid) {
-                    Ok(p) => Some(p),
-                    Err(message) => return err(message),
-                },
-                None => None,
+            match pause_probes(uid.as_deref(), pod) {
+                Ok(p) => p,
+                Err(message) => return err(message),
             }
         } else {
             None
@@ -926,6 +1184,7 @@ impl Daemon {
         }
         let base = store.live_base_dir(vm_id).and_then(|base| {
             populate_base(dir, &base)
+                .and_then(|()| retarget_native_rollback_paths(&base, &live))
                 .map(|()| base.clone())
                 .inspect_err(|_| {
                     let _ = std::fs::remove_dir_all(&base);
@@ -964,10 +1223,15 @@ impl Daemon {
         Ok((entry.guest_cid, entry.vm.agent_endpoint()))
     }
 
-    /// Firecracker cannot load a snapshot into a running VMM, so the
-    /// sandbox gets a new process on the same network slot, under the
-    /// same VM id and sandbox record. Its agent socket path changes;
-    /// the record and the reply carry the new one.
+    /// Firecracker cannot load a snapshot into a running VMM, so a
+    /// successful rollback replaces the process, under the same VM id
+    /// and the same network slot. The replacement is loaded before the
+    /// old process is killed. The live TAP is parked under another name
+    /// first: it is `IFF_PERSIST` and, once CNI has moved it, `Drop`
+    /// used to delete it in the wrong netns, so the new
+    /// `ip link set <tap> netns <pod>` returned `File exists` and the
+    /// sandbox was torn down (issue 376). A failure puts the parked TAP
+    /// back and leaves the running VM in the registry.
     #[allow(clippy::too_many_lines)]
     fn rollback_fc(
         &self,
@@ -1004,20 +1268,204 @@ impl Daemon {
         };
         let was_paused = entry.vm.paused();
         let created = super::read_sandbox_created(sid);
-        if let (Some(c), Some(ns), Some(idx)) =
-            (&entry.cluster_id, &entry.pod_netns, entry.vm_index)
-        {
-            if let Some(b) = self.bridges.lock().unwrap().get(c) {
-                if let Err(e) = b.net.detach_from_pod_netns(idx, ns) {
-                    log::warn!(
-                        "sandbox_rollback({sid}): detach {vm_id} from {}: {e}",
-                        ns.display()
-                    );
+        let tap_name = entry
+            .vm
+            .as_fc()
+            .ok()
+            .and_then(|fc| fc.tap().map(|t| t.name().to_string()));
+        let origin_ns = entry
+            .vm
+            .as_fc()
+            .ok()
+            .and_then(|fc| fc.tap().and_then(crate::network::TapDevice::netns_path));
+        // A pod attach moves the link out of the netns it was opened in.
+        let live_ns = entry.pod_netns.clone().or(origin_ns);
+        let aside = entry.vm_index.map(fc_aside_name);
+        let cluster_id = entry.cluster_id.clone();
+        let vm_index = entry.vm_index;
+        let pod_netns = entry.pod_netns.clone();
+
+        let mut parked = false;
+        let mut broker_disarmed = false;
+        let mut slot_replaced = false;
+        let mut saved_entry = None;
+        let mut saved_place = None;
+
+        if let (Some(name), Some(aside_name)) = (&tap_name, &aside) {
+            // A leftover from a crashed rollback would make the park
+            // rename fail with `File exists`. It is not the live device.
+            let _ = link_rename_delete(live_ns.as_deref(), aside_name);
+            if let Err(e) = link_rename(live_ns.as_deref(), name, aside_name) {
+                self.vms.lock().unwrap().insert(vm_id.to_string(), entry);
+                return Err(format!(
+                    "sandbox_rollback({sid}): could not park {name} ({e}); the VM is still running"
+                ));
+            }
+            parked = true;
+            if crate::broker::client::is_split() {
+                if let (Some(c), Some(idx)) = (&cluster_id, vm_index) {
+                    if let Err(e) = crate::broker::client::ok(&crate::broker::Verb::NetTapDisarm {
+                        tree_id: c.clone(),
+                        vm_index: idx,
+                        disarmed: true,
+                    }) {
+                        self.undo_fc_rollback(
+                            vm_id,
+                            entry,
+                            live_ns.as_deref(),
+                            Some(name),
+                            Some(aside_name),
+                            true,
+                            Some(c),
+                            Some(idx),
+                            false,
+                            false,
+                            None,
+                            None,
+                        );
+                        return Err(format!(
+                            "sandbox_rollback({sid}): disarm {name} ({e}); the VM is still running"
+                        ));
+                    }
+                    broker_disarmed = true;
                 }
             }
         }
+
+        let tap = match (&cluster_id, vm_index) {
+            (Some(c), Some(idx)) => {
+                let mut bridges = self.bridges.lock().unwrap();
+                let Some(b) = bridges.get_mut(c) else {
+                    drop(bridges);
+                    self.undo_fc_rollback(
+                        vm_id,
+                        entry,
+                        live_ns.as_deref(),
+                        tap_name.as_deref(),
+                        aside.as_deref(),
+                        parked,
+                        Some(c),
+                        Some(idx),
+                        broker_disarmed,
+                        false,
+                        None,
+                        None,
+                    );
+                    return Err(format!(
+                        "sandbox_rollback({sid}): no bridge for cluster {c}; the VM is still \
+                         running"
+                    ));
+                };
+                saved_place = Some(b.net.set_place_taps(pod_netns.is_none()));
+                saved_entry = b.net.remove_entry(idx);
+                let made = b.net.add_tap_at(idx);
+                drop(bridges);
+                match made {
+                    Ok(tap) => {
+                        slot_replaced = true;
+                        Some(tap)
+                    }
+                    Err(e) => {
+                        self.undo_fc_rollback(
+                            vm_id,
+                            entry,
+                            live_ns.as_deref(),
+                            tap_name.as_deref(),
+                            aside.as_deref(),
+                            parked,
+                            Some(c),
+                            Some(idx),
+                            broker_disarmed,
+                            false,
+                            saved_entry.take(),
+                            saved_place.take(),
+                        );
+                        return Err(format!(
+                            "sandbox_rollback({sid}): new TAP ({e}); the VM is still running"
+                        ));
+                    }
+                }
+            }
+            _ => None,
+        };
+        let (mut fc, _) =
+            match crate::fc::FcVm::load_exported(dir, tap, crate::fork::ClockMode::Wall) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.undo_fc_rollback(
+                        vm_id,
+                        entry,
+                        live_ns.as_deref(),
+                        tap_name.as_deref(),
+                        aside.as_deref(),
+                        parked,
+                        cluster_id.as_deref(),
+                        vm_index,
+                        broker_disarmed,
+                        slot_replaced,
+                        saved_entry.take(),
+                        saved_place.take(),
+                    );
+                    return Err(format!(
+                        "sandbox_rollback({sid}): load snapshot: {e}; the VM is still running"
+                    ));
+                }
+            };
+        let attached = match (&cluster_id, vm_index) {
+            (Some(c), Some(idx)) => {
+                match self.attach_pod_netns(c, idx, pod_netns.as_deref().and_then(Path::to_str)) {
+                    Ok(path) => path,
+                    Err(e) => {
+                        drop(fc);
+                        self.undo_fc_rollback(
+                            vm_id,
+                            entry,
+                            live_ns.as_deref(),
+                            tap_name.as_deref(),
+                            aside.as_deref(),
+                            parked,
+                            Some(c),
+                            Some(idx),
+                            broker_disarmed,
+                            slot_replaced,
+                            saved_entry.take(),
+                            saved_place.take(),
+                        );
+                        return Err(format!(
+                            "sandbox_rollback({sid}): {e}; the VM is still running"
+                        ));
+                    }
+                }
+            }
+            _ => None,
+        };
+        if let Some(ns) = &attached {
+            fc.note_tap_relocated(ns);
+        }
+        if was_paused {
+            if let Err(e) = fc.pause() {
+                drop(fc);
+                self.undo_fc_rollback(
+                    vm_id,
+                    entry,
+                    live_ns.as_deref(),
+                    tap_name.as_deref(),
+                    aside.as_deref(),
+                    parked,
+                    cluster_id.as_deref(),
+                    vm_index,
+                    broker_disarmed,
+                    slot_replaced,
+                    saved_entry.take(),
+                    saved_place.take(),
+                );
+                return Err(format!(
+                    "sandbox_rollback({sid}): re-pause: {e}; the VM is still running"
+                ));
+            }
+        }
         let VmEntry {
-            vm,
+            mut vm,
             cpu_cgroup,
             cpu_quota,
             cpu_period,
@@ -1025,53 +1473,27 @@ impl Daemon {
             sandbox_id,
             cluster_id,
             vm_index,
-            pod_netns,
+            pod_netns: _,
             snap,
         } = entry;
+        if let Ok(old) = vm.as_fc_mut() {
+            old.disarm_tap();
+        }
+        // Close the old VMM's fd before deleting the parked name. The
+        // link is `IFF_PERSIST`, so the close does not remove it, and
+        // `Drop` is disarmed so it does not delete the replacement,
+        // which now owns the canonical name.
         drop(vm);
         drop(cpu_cgroup);
-
-        let fail = |why: String| -> String {
-            if let (Some(c), Some(idx)) = (&cluster_id, vm_index) {
-                Self::release_bridge_locked(&mut self.bridges.lock().unwrap(), c, Some(idx));
+        if parked {
+            if let Some(aside_name) = &aside {
+                if let Err(e) = link_rename_delete(live_ns.as_deref(), aside_name) {
+                    log::error!("sandbox_rollback({sid}): delete parked {aside_name}: {e}");
+                }
             }
-            self.sandboxes.lock().unwrap().remove(sid);
-            super::remove_sandbox_record(sid);
-            crate::broker::client::release_vm(vm_id);
-            format!(
-                "sandbox_rollback({sid}) failed after VM {vm_id} stopped: {why}; the sandbox's \
-                 VM is gone"
-            )
-        };
-        let tap = match (&cluster_id, vm_index) {
-            (Some(c), Some(idx)) => {
-                let mut bridges = self.bridges.lock().unwrap();
-                let made = bridges
-                    .get_mut(c)
-                    .ok_or_else(|| format!("no bridge for cluster {c}"))
-                    .and_then(|b| {
-                        b.net.remove_entry(idx);
-                        b.net.set_place_taps(pod_netns.is_none());
-                        b.net.add_tap_at(idx)
-                    });
-                drop(bridges);
-                Some(made.map_err(fail)?)
-            }
-            _ => None,
-        };
-        let (fc, _) = crate::fc::FcVm::load_exported(dir, tap, crate::fork::ClockMode::Wall)
-            .map_err(|e| fail(format!("load snapshot: {e}")))?;
-        let mut guest = Guest::from(fc);
-        let attached = match (&cluster_id, vm_index) {
-            (Some(c), Some(idx)) => self
-                .attach_pod_netns(c, idx, pod_netns.as_deref().and_then(Path::to_str))
-                .map_err(fail)?,
-            _ => None,
-        };
-        if was_paused {
-            guest.pause().map_err(|e| fail(format!("re-pause: {e}")))?;
         }
-        let entry = VmEntry {
+        let guest = Guest::from(fc);
+        let new_entry = VmEntry {
             guest_cid: registry_cid(&guest),
             vm: guest,
             cpu_cgroup: None,
@@ -1083,12 +1505,75 @@ impl Daemon {
             pod_netns: attached,
             snap,
         };
-        let record = record_of(sid, vm_id, &entry, created);
-        let reply = (entry.guest_cid, entry.vm.agent_endpoint());
-        self.vms.lock().unwrap().insert(vm_id.to_string(), entry);
+        let record = record_of(sid, vm_id, &new_entry, created);
+        let reply = (new_entry.guest_cid, new_entry.vm.agent_endpoint());
+        self.vms
+            .lock()
+            .unwrap()
+            .insert(vm_id.to_string(), new_entry);
         super::write_sandbox_record(&record)
             .map_err(|e| format!("sandbox_rollback({sid}): persist sandbox record: {e}"))?;
         Ok(reply)
+    }
+
+    /// Put a Firecracker rollback's running VM back after the
+    /// replacement failed. The caller has already dropped the
+    /// replacement, which frees the TAP slot on the node broker.
+    #[allow(clippy::too_many_arguments)]
+    fn undo_fc_rollback(
+        &self,
+        vm_id: &str,
+        entry: VmEntry,
+        live_ns: Option<&Path>,
+        name: Option<&str>,
+        aside: Option<&str>,
+        parked: bool,
+        cluster_id: Option<&str>,
+        vm_index: Option<u32>,
+        broker_disarmed: bool,
+        slot_replaced: bool,
+        saved_entry: Option<crate::network::VmNetworkEntry>,
+        saved_place: Option<bool>,
+    ) {
+        if parked {
+            if let (Some(aside), Some(name)) = (aside, name) {
+                if let Err(e) = link_rename(live_ns, aside, name) {
+                    log::error!("sandbox_rollback({vm_id}): rename {aside} back to {name}: {e}");
+                }
+            }
+        }
+        if let (Some(c), Some(idx)) = (cluster_id, vm_index) {
+            if slot_replaced && crate::broker::client::is_split() {
+                if let Err(e) = crate::broker::client::ok(&crate::broker::Verb::NetTapClaim {
+                    tree_id: c.to_string(),
+                    vm_index: idx,
+                    netns: live_ns.map(|p| p.display().to_string()),
+                }) {
+                    log::error!("sandbox_rollback({vm_id}): reclaim TAP: {e}");
+                }
+            } else if broker_disarmed && crate::broker::client::is_split() {
+                if let Err(e) = crate::broker::client::ok(&crate::broker::Verb::NetTapDisarm {
+                    tree_id: c.to_string(),
+                    vm_index: idx,
+                    disarmed: false,
+                }) {
+                    log::error!("sandbox_rollback({vm_id}): rearm TAP: {e}");
+                }
+            }
+            let mut bridges = self.bridges.lock().unwrap();
+            if let Some(b) = bridges.get_mut(c) {
+                if slot_replaced {
+                    b.net.remove_entry(idx);
+                }
+                if let Some(place) = saved_place {
+                    b.net.set_place_taps(place);
+                }
+                if let Some(old) = saved_entry {
+                    b.net.restore_entry(old);
+                }
+            }
+        }
+        self.vms.lock().unwrap().insert(vm_id.to_string(), entry);
     }
 
     /// `fork_vm` with `snapshot_id`: a new VM from a named snapshot.
@@ -1115,6 +1600,50 @@ impl Daemon {
             Ok(r) => r,
             Err(message) => err(message),
         }
+    }
+
+    /// The VM `sandbox_id` runs, when it is the fork of `snapshot_id`
+    /// for the same pod. k7 creates the resume pod, whose shim forks the
+    /// snapshot at Create (`k7.katakate.org/resume`),
+    /// and then calls `replicate_fork` for that sandbox, so the call
+    /// returns this VM. Any other VM under the sandbox is an error: a
+    /// second fork would collide with its bridge.
+    pub(super) fn existing_snapshot_fork(
+        &self,
+        snapshot_id: &str,
+        sandbox_id: &str,
+        pod_uid: Option<&str>,
+    ) -> Result<Option<String>, String> {
+        let Some(vm_id) = self.sandboxes.lock().unwrap().get(sandbox_id).cloned() else {
+            return Ok(None);
+        };
+        let vms = self.vms.lock().unwrap();
+        let entry = vms
+            .get(&vm_id)
+            .ok_or_else(|| format!("sandbox {sandbox_id} maps to unknown VM {vm_id}"))?;
+        match entry.snap.from_snapshot.as_deref() {
+            Some(from) if from == snapshot_id => {}
+            from => {
+                let what = from.map_or_else(
+                    || "which was not forked from a snapshot".to_string(),
+                    |s| format!("which was forked from {s}"),
+                );
+                return Err(format!(
+                    "sandbox {sandbox_id} already runs VM {vm_id}, {what}; its pod must carry \
+                     k7.katakate.org/resume: {snapshot_id} so the shim forks the snapshot at \
+                     sandbox Create instead of booting it fresh"
+                ));
+            }
+        }
+        if let (Some(want), Some(have)) = (pod_uid, entry.snap.pod_uid.as_deref()) {
+            if want != have {
+                return Err(format!(
+                    "sandbox {sandbox_id} runs fork {vm_id} of {snapshot_id} for pod {have}, \
+                     not pod {want}"
+                ));
+            }
+        }
+        Ok(Some(vm_id))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1194,11 +1723,14 @@ impl Daemon {
         });
 
         let (guest, cpu_cgroup) = if fc {
-            let (child, _) =
+            let (mut child, _) =
                 crate::fc::FcVm::load_exported(&dir, tap, crate::fork::ClockMode::Wall)
                     .map_err(|e| format!("fork of snapshot {snapshot_id}: {e}"))?;
             if let Some(idx) = vm_index {
                 attached = self.attach_pod_netns(&fork_key, idx, pod_netns)?;
+            }
+            if let Some(ns) = &attached {
+                child.note_tap_relocated(ns);
             }
             (Guest::from(child), None)
         } else {
@@ -1206,6 +1738,10 @@ impl Daemon {
             let cap = VmConfig {
                 cpu_quota: rec.cpu_quota,
                 cpu_period: rec.cpu_period,
+                // Applied to a native restore. The cap reads only the
+                // quota fields; the engine is named so this is not a
+                // Firecracker config.
+                backend: Backend::Native,
                 ..VmConfig::default()
             };
             let guest = Guest::from(vm);
@@ -1272,6 +1808,83 @@ impl Daemon {
         })
     }
 
+    /// Fork every sandbox in the upgrade handoff back under its own id.
+    ///
+    /// No file is success. A sandbox that is already live is left
+    /// alone. Each entry is restored on its own: a missing or corrupt
+    /// snapshot is logged and written to `handoff.failed.json`, and
+    /// the daemon still serves. The handoff file is removed either
+    /// way, so systemd does not restart into the same failure.
+    pub fn restore_upgrade_handoff(&self) {
+        let handoff = match crate::upgrade_handoff::load() {
+            Ok(Some(handoff)) => handoff,
+            Ok(None) => return,
+            Err(e) => {
+                log::error!("upgrade handoff: {e}; moving the file aside and serving");
+                if let Err(e) = crate::upgrade_handoff::quarantine_unreadable() {
+                    log::error!("upgrade handoff: {e}");
+                }
+                return;
+            }
+        };
+        let mut failed = Vec::new();
+        let mut restored = 0usize;
+        for mut sb in handoff.sandboxes {
+            if self.sandboxes.lock().unwrap().contains_key(&sb.sandbox_id) {
+                log::info!(
+                    "upgrade handoff: sandbox {} is already live; not forking it again",
+                    sb.sandbox_id
+                );
+                continue;
+            }
+            let resp = self.fork_from_snapshot(
+                &sb.snapshot_id,
+                Some(&sb.sandbox_id),
+                sb.pod_uid.clone(),
+                sb.pod_namespace.clone(),
+                sb.pod_netns.as_deref(),
+                None,
+            );
+            match resp {
+                Response::VmForked { vm_id, .. } => {
+                    log::info!(
+                        "upgrade handoff: restored sandbox {} as {vm_id} from {}",
+                        sb.sandbox_id,
+                        sb.snapshot_id
+                    );
+                    restored += 1;
+                }
+                Response::Error { message } => {
+                    log::error!(
+                        "upgrade handoff: restore sandbox {} from {} failed: {message}",
+                        sb.sandbox_id,
+                        sb.snapshot_id
+                    );
+                    sb.error = Some(message);
+                    failed.push(sb);
+                }
+                other => {
+                    let message = format!("unexpected response {other:?}");
+                    log::error!(
+                        "upgrade handoff: restore sandbox {} from {} failed: {message}",
+                        sb.sandbox_id,
+                        sb.snapshot_id
+                    );
+                    sb.error = Some(message);
+                    failed.push(sb);
+                }
+            }
+        }
+        let n_failed = failed.len();
+        if let Err(e) = crate::upgrade_handoff::write_failed(&failed) {
+            log::error!("upgrade handoff: recording failures: {e}");
+        }
+        if let Err(e) = crate::upgrade_handoff::remove() {
+            log::error!("upgrade handoff: {e}");
+        }
+        log::info!("upgrade handoff: restored {restored} sandbox(es), {n_failed} failed");
+    }
+
     /// A running native VM from a snapshot directory: `MAP_PRIVATE` of
     /// its `memory.bin`, the captured state, writable devices
     /// reflinked out of its disk clones.
@@ -1326,6 +1939,253 @@ impl Daemon {
         vm.set_fork_source_base_path(keyframe);
         Ok(vm)
     }
+
+    /// `usage`. Neither name lists every sandbox. Exactly one name
+    /// selects that sandbox. Both set, or an unknown id, is an error.
+    pub(super) fn sandbox_usage(
+        &self,
+        sandbox_id: Option<&str>,
+        pod_uid: Option<&str>,
+    ) -> Response {
+        let targets = match (sandbox_id, pod_uid) {
+            (None, None) => {
+                let vms = self.vms.lock().unwrap();
+                let mut ids: Vec<(String, String)> = vms
+                    .iter()
+                    .filter_map(|(id, entry)| entry.sandbox_id.clone().map(|sid| (sid, id.clone())))
+                    .collect();
+                ids.sort();
+                ids
+            }
+            _ => match self.resolve_sandbox(sandbox_id, pod_uid) {
+                Ok(one) => vec![one],
+                Err(message) => return err(message),
+            },
+        };
+        let mut rows = Vec::with_capacity(targets.len());
+        for (sid, vm_id) in targets {
+            match self.one_sandbox_usage(&sid, &vm_id) {
+                Ok(row) => rows.push(row),
+                Err(message) => return err(message),
+            }
+        }
+        rows.sort_by(|left, right| left.sandbox_id.cmp(&right.sandbox_id));
+        Response::SandboxUsage { sandboxes: rows }
+    }
+
+    fn one_sandbox_usage(&self, sid: &str, vm_id: &str) -> Result<SandboxUsageInfo, String> {
+        let sample = {
+            let vms = self.vms.lock().unwrap();
+            let entry = vms
+                .get(vm_id)
+                .ok_or_else(|| format!("sandbox {sid}: VM {vm_id} is gone"))?;
+            sample_usage(sid, vm_id, entry)?
+        };
+        measure_usage(&sample)
+    }
+}
+
+struct UsageSample {
+    sandbox_id: String,
+    pod_uid: Option<String>,
+    vm_id: String,
+    state: SandboxRunState,
+    keyframe: bool,
+    target: UsageTarget,
+}
+
+enum UsageTarget {
+    Native {
+        start: u64,
+        len: u64,
+        tids: Vec<u32>,
+    },
+    Firecracker {
+        pid: u32,
+        jail_vm_id: String,
+        memory_bytes: u64,
+        vcpus: u32,
+    },
+}
+
+fn sample_usage(sid: &str, vm_id: &str, entry: &VmEntry) -> Result<UsageSample, String> {
+    let state = if entry.vm.paused() || entry.snap.frozen {
+        SandboxRunState::Paused
+    } else if entry.vm.is_running() {
+        SandboxRunState::Running
+    } else {
+        return Err(format!(
+            "sandbox {sid}: VM {vm_id} is neither running nor paused"
+        ));
+    };
+    let target = match &entry.vm {
+        Guest::Native(vm) => {
+            let tids = vm
+                .vcpu_kernel_tids(std::time::Duration::ZERO)
+                .ok_or_else(|| {
+                    format!("sandbox {sid}: vCPU threads have not published kernel tids")
+                })?;
+            UsageTarget::Native {
+                start: vm.mem_host_addr(),
+                len: vm.mem_span(),
+                tids,
+            }
+        }
+        Guest::Firecracker(vm) => {
+            let memory_bytes = vm
+                .memory_mb()
+                .checked_mul(1024 * 1024)
+                .ok_or_else(|| format!("sandbox {sid}: memory_mb {} overflows", vm.memory_mb()))?;
+            UsageTarget::Firecracker {
+                pid: vm.pid(),
+                jail_vm_id: vm.vm_id().to_string(),
+                memory_bytes,
+                vcpus: vm.vcpu_count(),
+            }
+        }
+    };
+    Ok(UsageSample {
+        sandbox_id: sid.to_string(),
+        pod_uid: entry.snap.pod_uid.clone(),
+        vm_id: vm_id.to_string(),
+        state,
+        keyframe: entry.vm.keyframe_shared_memory(),
+        target,
+    })
+}
+
+fn measure_usage(sample: &UsageSample) -> Result<SandboxUsageInfo, String> {
+    let (totals, ticks) = match &sample.target {
+        UsageTarget::Native { start, len, tids } => {
+            let totals = native_totals(&sample.sandbox_id, *start, *len)?;
+            let ticks = crate::sandbox_usage::thread_ticks(tids)
+                .map_err(|err| format!("sandbox {}: {err}", sample.sandbox_id))?;
+            (totals, ticks)
+        }
+        UsageTarget::Firecracker {
+            pid,
+            jail_vm_id,
+            memory_bytes,
+            vcpus,
+        } => firecracker_totals(&sample.sandbox_id, *pid, jail_vm_id, *memory_bytes, *vcpus)?,
+    };
+    let resident = crate::sandbox_usage::split_resident(totals, sample.keyframe)
+        .map_err(|err| format!("sandbox {}: {err}", sample.sandbox_id))?;
+    let cpu_time_ns = crate::sandbox_usage::ticks_to_ns(ticks, crate::cpu_sample::clk_tck())
+        .map_err(|err| format!("sandbox {}: {err}", sample.sandbox_id))?;
+    Ok(SandboxUsageInfo {
+        sandbox_id: sample.sandbox_id.clone(),
+        pod_uid: sample.pod_uid.clone(),
+        vm_id: sample.vm_id.clone(),
+        private_memory_bytes: resident.private_bytes,
+        shared_memory_bytes: resident.shared_bytes,
+        cpu_time_ns,
+        state: sample.state,
+    })
+}
+
+fn native_totals(
+    sid: &str,
+    start: u64,
+    len: u64,
+) -> Result<crate::sandbox_usage::SmapsTotals, String> {
+    if crate::broker::client::is_split() {
+        let snap = broker_guest_mem(&[crate::broker::KsmRange { start, len }], None, 0)
+            .map_err(|err| format!("sandbox {sid}: {err}"))?;
+        if snap.cpu_ticks != 0 || snap.cpu_threads != 0 {
+            return Err(format!(
+                "sandbox {sid}: native guest mem reply carried cpu ticks"
+            ));
+        }
+        return Ok(snap.totals);
+    }
+    let vmas = crate::sandbox_usage::read_smaps(std::process::id())
+        .map_err(|err| format!("sandbox {sid}: {err}"))?;
+    crate::sandbox_usage::totals_covering(&vmas, start, len)
+        .map_err(|err| format!("sandbox {sid}: {err}"))
+}
+
+fn firecracker_totals(
+    sid: &str,
+    pid: u32,
+    jail_vm_id: &str,
+    memory_bytes: u64,
+    vcpus: u32,
+) -> Result<(crate::sandbox_usage::SmapsTotals, u64), String> {
+    if crate::broker::client::is_split() {
+        let snap = broker_guest_mem(&[], Some(jail_vm_id.to_string()), memory_bytes)
+            .map_err(|err| format!("sandbox {sid}: {err}"))?;
+        if snap.cpu_threads != vcpus {
+            return Err(format!(
+                "sandbox {sid}: found {} vcpu threads, VM has {vcpus}",
+                snap.cpu_threads
+            ));
+        }
+        return Ok((snap.totals, snap.cpu_ticks));
+    }
+    if pid == 0 {
+        return Err(format!("sandbox {sid}: Firecracker pid is not known"));
+    }
+    let vmas =
+        crate::sandbox_usage::read_smaps(pid).map_err(|err| format!("sandbox {sid}: {err}"))?;
+    let totals = crate::sandbox_usage::totals_of_size(&vmas, memory_bytes)
+        .map_err(|err| format!("sandbox {sid}: {err}"))?;
+    let (ticks, threads) =
+        crate::sandbox_usage::vcpu_ticks(pid).map_err(|err| format!("sandbox {sid}: {err}"))?;
+    if threads != vcpus {
+        return Err(format!(
+            "sandbox {sid}: found {threads} vcpu threads, VM has {vcpus}"
+        ));
+    }
+    Ok((totals, ticks))
+}
+
+struct GuestMemSnap {
+    totals: crate::sandbox_usage::SmapsTotals,
+    cpu_ticks: u64,
+    cpu_threads: u32,
+}
+
+fn broker_guest_mem(
+    ranges: &[crate::broker::KsmRange],
+    fc_vm_id: Option<String>,
+    memory_bytes: u64,
+) -> Result<GuestMemSnap, String> {
+    let (reply, fds) = crate::broker::client::call(
+        &crate::broker::Verb::GuestMem {
+            ranges: ranges.to_vec(),
+            fc_vm_id,
+            memory_bytes,
+        },
+        &[],
+    )
+    .map_err(|err| format!("guest mem: {err}"))?;
+    if !fds.is_empty() {
+        return Err(format!("guest mem reply carried {} descriptors", fds.len()));
+    }
+    match reply {
+        crate::broker::Reply::GuestMem {
+            rss_kb,
+            private_kb,
+            shared_kb,
+            ksm_kb,
+            anonymous_kb,
+            cpu_ticks,
+            cpu_threads,
+        } => Ok(GuestMemSnap {
+            totals: crate::sandbox_usage::SmapsTotals {
+                rss_kb,
+                private_kb,
+                shared_kb,
+                ksm_kb,
+                anonymous_kb,
+            },
+            cpu_ticks,
+            cpu_threads,
+        }),
+        crate::broker::Reply::Failed { message, .. } => Err(message),
+        other => Err(format!("guest mem: unexpected reply {other:?}")),
+    }
 }
 
 #[cfg(test)]
@@ -1338,6 +2198,52 @@ mod tests {
             Response::Error { message } => message,
             other => panic!("expected an error, got {other:?}"),
         }
+    }
+
+    /// The pod's shim deletes its image slots with the pod. A snapshot
+    /// taken before, or of a fork that still has them open, must keep
+    /// their bytes.
+    #[test]
+    fn a_native_snapshot_keeps_the_image_slots_of_a_deleted_pod() {
+        let root = std::env::temp_dir().join(format!("k7d-keep-slots-{}", std::process::id()));
+        let shim = root.join("k7d-shim-a/image-slots");
+        let staging = root.join("staging");
+        let published = root.join("snap-a");
+        std::fs::create_dir_all(&shim).unwrap();
+        std::fs::create_dir_all(&staging).unwrap();
+        let slot = shim.join("slot-0.img");
+        std::fs::write(&slot, [7u8; 512]).unwrap();
+        let state = serde_json::json!({"block_devices": [
+            {"host_path": "/var/lib/k7d/images/a.erofs", "readonly": true},
+            {"host_path": root.join("scratch.img"), "readonly": false},
+            {"host_path": slot, "readonly": true},
+        ], "tsc": u64::MAX});
+        std::fs::write(staging.join("vm_state.json"), state.to_string()).unwrap();
+
+        let running = crate::block::open_read_only(&slot).unwrap();
+        std::fs::remove_dir_all(root.join("k7d-shim-a")).unwrap();
+        keep_native_image_slots(&staging, &published).unwrap();
+        drop(running);
+        assert!(crate::block::open_read_only(&slot).is_err());
+
+        std::fs::rename(&staging, &published).unwrap();
+        let kept: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(published.join("vm_state.json")).unwrap())
+                .unwrap();
+        let copy = published.join("image-slots/slot-2.img");
+        assert_eq!(
+            kept["block_devices"][2]["host_path"],
+            serde_json::json!(copy)
+        );
+        assert_eq!(std::fs::read(&copy).unwrap(), [7u8; 512]);
+        for (i, device) in state["block_devices"].as_array().unwrap()[..2]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(&kept["block_devices"][i], device);
+        }
+        assert_eq!(kept["tsc"], state["tsc"]);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1384,6 +2290,7 @@ mod tests {
         let neither = message(d.handle(Request::SandboxPause {
             sandbox_id: None,
             pod_uid: None,
+            pod: None,
         }));
         assert!(neither.contains("exactly one"), "{neither}");
         let unknown = message(d.handle(Request::SandboxResume {
@@ -1397,6 +2304,21 @@ mod tests {
             snapshot_id: "snap-0123456789abcdef".into(),
         }));
         assert!(gone.contains("no-such-sandbox"), "{gone}");
+        let post = message(d.handle(Request::SandboxPostFork {
+            sandbox_id: None,
+            pod_uid: None,
+        }));
+        assert!(post.contains("exactly one"), "{post}");
+        let post_both = message(d.handle(Request::SandboxPostFork {
+            sandbox_id: Some("sb".into()),
+            pod_uid: Some("uid".into()),
+        }));
+        assert!(post_both.contains("exactly one"), "{post_both}");
+        let post_gone = message(d.handle(Request::SandboxPostFork {
+            sandbox_id: Some("no-such-sandbox".into()),
+            pod_uid: None,
+        }));
+        assert!(post_gone.contains("no-such-sandbox"), "{post_gone}");
         let bad = message(d.handle(Request::SandboxSnapshot {
             sandbox_id: Some("s".into()),
             pod_uid: None,
@@ -1405,6 +2327,42 @@ mod tests {
             if_name_exists: Some("maybe".into()),
         }));
         assert!(bad.contains("if_name_exists"), "{bad}");
+    }
+
+    #[test]
+    fn sandbox_post_fork_wire_is_a_write_and_names_one_sandbox() {
+        let req: Request =
+            serde_json::from_str(r#"{"op":"sandbox_post_fork","sandbox_id":"sb-1"}"#).unwrap();
+        assert_eq!(req.op_name(), "sandbox_post_fork");
+        assert!(req.is_mutating());
+        let by_pod: Request =
+            serde_json::from_str(r#"{"op":"sandbox_post_fork","pod_uid":"pod-1"}"#).unwrap();
+        assert!(matches!(
+            by_pod,
+            Request::SandboxPostFork {
+                sandbox_id: None,
+                pod_uid: Some(_),
+            }
+        ));
+    }
+
+    #[test]
+    fn pause_reads_the_probes_of_the_pod_in_the_request() {
+        let pod = serde_json::json!({
+            "metadata": {"namespace": "labs", "name": "job", "uid": "pod-1"},
+            "spec": {"containers": [{
+                "name": "sandbox",
+                "readinessProbe": {"exec": {"command": ["ready"]}}
+            }]}
+        });
+        let probes = pause_probes(Some("pod-1"), Some(&pod)).unwrap().unwrap();
+        assert_eq!(probes.readiness_exec, vec![vec!["ready"]]);
+        let other = pause_probes(Some("pod-2"), Some(&pod)).err().unwrap();
+        assert!(
+            other.contains("pod-1") && other.contains("pod-2"),
+            "{other}"
+        );
+        assert!(pause_probes(None, None).unwrap().is_none());
     }
 
     #[test]
@@ -1468,5 +2426,76 @@ mod tests {
         }))
         .unwrap_err();
         assert!(bare.contains("no readinessProbe"), "{bare}");
+    }
+
+    /// A handoff that names a snapshot the store does not have must not
+    /// fail the start. The entry is recorded and the handoff file is
+    /// consumed, which is what keeps systemd from crash-looping.
+    #[test]
+    fn missing_snapshot_is_set_aside_and_the_daemon_stays_up() {
+        let dir = std::env::temp_dir().join(format!(
+            "k7d-handoff-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let handoff_path = dir.join("handoff.json");
+        let snaps = dir.join("snaps");
+        std::fs::create_dir_all(&snaps).unwrap();
+        std::fs::write(
+            &handoff_path,
+            r#"{"version":1,"sandboxes":[
+                {"sandbox_id":"already","snapshot_id":"snap-aaaaaaaaaaaaaaaa"},
+                {"sandbox_id":"missing","snapshot_id":"snap-bbbbbbbbbbbbbbbb","pod_netns":"/var/run/netns/cni-x"}
+            ]}"#,
+        )
+        .unwrap();
+        struct EnvRestore {
+            handoff: Option<String>,
+            root: Option<String>,
+            dir: std::path::PathBuf,
+        }
+        impl Drop for EnvRestore {
+            fn drop(&mut self) {
+                match self.handoff.take() {
+                    Some(v) => std::env::set_var("K7D_UPGRADE_HANDOFF", v),
+                    None => std::env::remove_var("K7D_UPGRADE_HANDOFF"),
+                }
+                match self.root.take() {
+                    Some(v) => std::env::set_var("K7D_SNAPSHOT_ROOT", v),
+                    None => std::env::remove_var("K7D_SNAPSHOT_ROOT"),
+                }
+                let _ = std::fs::remove_dir_all(&self.dir);
+            }
+        }
+        let _env = EnvRestore {
+            handoff: std::env::var("K7D_UPGRADE_HANDOFF").ok(),
+            root: std::env::var("K7D_SNAPSHOT_ROOT").ok(),
+            dir: dir.clone(),
+        };
+        std::env::set_var("K7D_UPGRADE_HANDOFF", &handoff_path);
+        std::env::set_var("K7D_SNAPSHOT_ROOT", &snaps);
+        let daemon = Daemon::new();
+        daemon
+            .sandboxes
+            .lock()
+            .unwrap()
+            .insert("already".into(), "vm-x".into());
+        daemon.restore_upgrade_handoff();
+        assert!(
+            !handoff_path.exists(),
+            "the handoff file must be consumed so the next start does not retry it"
+        );
+        let failed = std::fs::read_to_string(dir.join("handoff.failed.json"))
+            .expect("failed entries are recorded");
+        assert!(failed.contains("missing"), "{failed}");
+        assert!(failed.contains("no such snapshot"), "{failed}");
+        assert!(
+            !failed.contains("already"),
+            "a live sandbox is not a failure: {failed}"
+        );
     }
 }

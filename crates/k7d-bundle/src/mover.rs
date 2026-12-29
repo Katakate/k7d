@@ -170,12 +170,14 @@ pub struct PullRequest<'a> {
     pub dest: &'a Path,
     /// Snapshot id, the manifest object name.
     pub snapshot_id: &'a str,
-    /// Profile of this node. Compared before any chunk download.
-    pub local_profile: &'a CpuProfile,
+    /// Profile of this node, compared before any chunk download. `None`
+    /// leaves the comparison to `snapshot_import`.
+    pub local_profile: Option<&'a CpuProfile>,
     /// `/var/lib/k7d/images`, or a test stand-in.
     pub images_dir: &'a Path,
-    /// `/var/lib/k7d/chunks`, or a test stand-in.
-    pub cache_dir: &'a Path,
+    /// `/var/lib/k7d/chunks`, or a test stand-in. `None` keeps no copy
+    /// of the chunks.
+    pub cache_dir: Option<&'a Path>,
     /// Cap on the tenant cache. Zero is refused.
     pub cache_limit_bytes: u64,
 }
@@ -291,7 +293,7 @@ pub fn pull(
     if hmac_key.is_empty() {
         return Err("HMAC key is empty".into());
     }
-    if req.cache_limit_bytes == 0 {
+    if req.cache_dir.is_some() && req.cache_limit_bytes == 0 {
         return Err(
             "cache_limit_bytes is 0; the default cap is 20% of the filesystem, and an explicit 0 is refused"
                 .into(),
@@ -326,7 +328,9 @@ pub fn pull(
             manifest.snapshot_id, req.snapshot_id
         ));
     }
-    compare_cpu(req.local_profile, &manifest.cpu_profile)?;
+    if let Some(local) = req.local_profile {
+        compare_cpu(local, &manifest.cpu_profile)?;
+    }
     if req.dest.exists() {
         return Err(format!("import dir {} already exists", req.dest.display()));
     }
@@ -362,21 +366,28 @@ pub fn pull(
             })?;
             layer_i += 1;
             let digest_hex = digest_hex(&descriptor.digest)?;
-            let cached = cache_path(req.cache_dir, &layout.tenant, digest_hex);
-            let stored = if cached.is_file() && sha256_file(&cached)? == digest_hex {
-                skipped += 1;
-                fs::read(&cached).map_err(|e| format!("read {}: {e}", cached.display()))?
-            } else {
-                let bytes = fetch_checked(store, layout, descriptor)?;
-                remember_cache(
-                    req.cache_dir,
-                    &layout.tenant,
-                    digest_hex,
-                    &bytes,
-                    req.cache_limit_bytes,
-                )?;
-                fetched += 1;
-                bytes
+            let cached = req
+                .cache_dir
+                .map(|dir| cache_path(dir, &layout.tenant, digest_hex));
+            let stored = match cached {
+                Some(path) if path.is_file() && sha256_file(&path)? == digest_hex => {
+                    skipped += 1;
+                    fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?
+                }
+                _ => {
+                    let bytes = fetch_checked(store, layout, descriptor)?;
+                    if let Some(dir) = req.cache_dir {
+                        remember_cache(
+                            dir,
+                            &layout.tenant,
+                            digest_hex,
+                            &bytes,
+                            req.cache_limit_bytes,
+                        )?;
+                    }
+                    fetched += 1;
+                    bytes
+                }
             };
             let raw = decode_chunk(&stored, &descriptor.media_type, encoding)?;
             let expect = chunk.uncompressed_sha256.as_deref().ok_or_else(|| {
@@ -439,6 +450,20 @@ pub fn gc(
             .head(&key)?
             .ok_or_else(|| format!("listed blob {key} disappeared"))?;
         if is_older(&info, now, grace)? {
+            store.delete(&key)?;
+            deleted += 1;
+        }
+    }
+    Ok(deleted)
+}
+
+/// Delete everything the tenant stores, manifests first, so that an
+/// interrupted call leaves no manifest that names a deleted blob.
+pub fn delete_all(store: &dyn BlobStore, layout: &Layout) -> Result<u64, String> {
+    layout.require_tenant()?;
+    let mut deleted = 0u64;
+    for prefix in [layout.manifest_prefix(), layout.blob_prefix()] {
+        for key in store.list(&prefix)? {
             store.delete(&key)?;
             deleted += 1;
         }

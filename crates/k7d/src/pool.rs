@@ -564,6 +564,9 @@ mod tests {
         VmConfig {
             kernel: Some("/tmp/k7d-pool-pred-kernel".into()),
             initrd: Some("/tmp/k7d-pool-pred-initrd".into()),
+            // This request names native so it matches `native_pool`.
+            // An omitted backend is Firecracker.
+            backend: Backend::Native,
             ..VmConfig::default()
         }
     }
@@ -573,7 +576,7 @@ mod tests {
         let pool = native_pool();
         assert!(
             pool.compatible(&hit_config()),
-            "stock vsock request must hit"
+            "an explicit native vsock request must hit the native pool"
         );
 
         let mut dilation_one = hit_config();
@@ -615,6 +618,20 @@ mod tests {
         assert!(!pool.compatible(&disks), "data_disks must miss");
 
         let fc = fc_pool();
+        let omitted = VmConfig {
+            kernel: Some("/tmp/k7d-pool-pred-kernel".into()),
+            initrd: Some("/tmp/k7d-pool-pred-initrd".into()),
+            ..VmConfig::default()
+        };
+        assert_eq!(omitted.backend, Backend::Firecracker);
+        assert!(
+            !pool.compatible(&omitted),
+            "a create that omits the backend is Firecracker and misses a native-only pool"
+        );
+        assert!(
+            fc.compatible(&omitted),
+            "a create that omits the backend hits an FC pool"
+        );
         let mut fc_cfg = hit_config();
         fc_cfg.backend = Backend::Firecracker;
         assert!(fc.compatible(&fc_cfg), "plain FC request hits an FC pool");

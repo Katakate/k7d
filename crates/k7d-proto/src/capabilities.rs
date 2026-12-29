@@ -66,10 +66,10 @@ pub fn unsupported(backend: Backend, capability: Capability) -> String {
 
 /// The capability bits of one backend.
 ///
-/// JSON names match k7 v1 one-to-one. Bits that are false here are
-/// operations this tree does not serve: cross-node fork, replicate, and
-/// migrate land with the replica ops, and snapshot export lands with the
-/// export bundle. Egress policy is CIDR, not FQDN.
+/// JSON names match k7 v1 one-to-one. Cross-node fork, replicate, and
+/// migrate stay false. Snapshot export is true: a snapshot can be
+/// copied without a dense dump, then restored and forked on the target.
+/// Egress policy is CIDR, not FQDN.
 #[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Capabilities {
@@ -92,7 +92,7 @@ pub struct Capabilities {
     pub replicate: bool,
     /// Move a sandbox to another node. Not in this tree.
     pub migrate: bool,
-    /// Export a snapshot as a bundle a mover can carry. Not in this tree.
+    /// Copy a snapshot without a dense dump, then restore and fork it on the target.
     #[serde(rename = "snapshot-export")]
     pub snapshot_export: bool,
     /// `tree_fork` / `tree_fork_batch`: one cut for every member.
@@ -156,7 +156,7 @@ pub fn for_backend(kind: Backend, dilation_kvm_patch: bool) -> BackendCapabiliti
         fork_cross_node: false,
         replicate: false,
         migrate: false,
-        snapshot_export: false,
+        snapshot_export: true,
         group_fork: true,
         clock_warp: true,
         egress_fqdn: false,
@@ -186,7 +186,8 @@ mod tests {
         assert!(native.dilation && native.pci && native.ksm && native.virtio_fs);
         assert!(native.dilation_kvm_patch);
         assert!(!native.fork_cross_node && !native.replicate && !native.migrate);
-        assert!(!native.snapshot_export && !native.egress_fqdn && !native.vm_isolation);
+        assert!(native.snapshot_export);
+        assert!(!native.egress_fqdn && !native.vm_isolation);
         assert!(!native.guest_debug);
 
         let fc = for_backend(Backend::Firecracker, false).capabilities;
@@ -196,7 +197,8 @@ mod tests {
         assert!(fc.vm_isolation);
         assert!(!fc.share_memory && !fc.ksm && !fc.virtio_fs && !fc.guest_debug);
         assert!(!fc.fork_cross_node && !fc.replicate && !fc.migrate);
-        assert!(!fc.snapshot_export && !fc.egress_fqdn);
+        assert!(fc.snapshot_export);
+        assert!(!fc.egress_fqdn);
         assert!(!fc.dilation_kvm_patch);
     }
 

@@ -71,7 +71,10 @@ use serde::{Deserialize, Serialize};
 pub mod client;
 pub mod jail;
 pub mod node;
+mod owned_dir;
 pub mod paths;
+
+use owned_dir::chown;
 
 pub use crate::seqmsg::{FDS_MAX, MESSAGE_MAX};
 
@@ -310,6 +313,11 @@ pub struct FcJailRecord {
     /// Firecracker runs with `--enable-pci` ([`crate::fc::FcConfig::pci`]).
     #[serde(default)]
     pub pci: bool,
+    /// Release of the jailed binary (`v1.18.0`). The node broker fills
+    /// this from the sha256 of `/proc/<pid>/exe` when that matches an
+    /// installed version, else from the version it spawned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firecracker_version: Option<String>,
 }
 
 /// Records per `fc.list` page: each carries two descriptors and a
@@ -504,6 +512,60 @@ pub enum Verb {
         /// Target network namespace path.
         netns: String,
     },
+    /// Rename a link in `netns` (`None`: the host netns).
+    ///
+    /// The device stays, so a VMM that holds its fd keeps the NIC. A
+    /// Firecracker rollback parks the live TAP under another name so the
+    /// replacement can take the canonical one, and renames it back if
+    /// the replacement fails (issue 376). Both names are interface
+    /// tokens; the node broker refuses anything else.
+    NetLinkRename {
+        /// Netns the link is in. `None` is the host.
+        netns: Option<String>,
+        /// Current name.
+        from: String,
+        /// New name.
+        to: String,
+    },
+    /// Delete a link in `netns` (`None`: the host netns).
+    NetLinkDelete {
+        /// Netns the link is in. `None` is the host.
+        netns: Option<String>,
+        /// Interface name.
+        link: String,
+    },
+    /// [`crate::network::TapDevice::disarm`] or
+    /// [`crate::network::TapDevice::rearm`] on the node broker's TAP.
+    ///
+    /// Rollback disarms the live TAP before `net.tap_create` replaces
+    /// the slot, so that drop does not delete the link the running VMM
+    /// still holds. A failed rollback rearms it when the slot was not
+    /// replaced.
+    NetTapDisarm {
+        /// Tree the TAP belongs to.
+        tree_id: String,
+        /// Index inside the tree.
+        vm_index: u32,
+        /// `true` to disarm, `false` to rearm.
+        disarmed: bool,
+    },
+    /// Re-adopt a persistent TAP the node broker no longer holds.
+    ///
+    /// A failed Firecracker rollback has already replaced the slot with
+    /// the new TAP and then destroyed that new TAP. The old device is
+    /// still in `netns` under its canonical name, and the running VMM
+    /// holds the fd. This inserts a descriptor-less
+    /// [`crate::network::TapDevice`] whose `Drop` deletes that link when
+    /// the VM finally stops. `netns`:
+    /// `None` means the host. Refused when the slot is occupied.
+    NetTapClaim {
+        /// Tree the TAP belongs to.
+        tree_id: String,
+        /// Index inside the tree.
+        vm_index: u32,
+        /// Netns the link lives in now. `None` is the host.
+        netns: Option<String>,
+    },
 
     /// Bind-mount a share root onto itself and remount it read-only.
     ShareRemountRo {
@@ -577,6 +639,10 @@ pub enum Verb {
         /// `--enable-pci` ([`crate::fc::FcConfig::pci`]).
         #[serde(default)]
         pci: bool,
+        /// Version directory to exec (`v1.18.0`). `None` is the build
+        /// pin. The node broker resolves it; this side never names a path.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        firecracker_version: Option<String>,
     },
     /// Connect one of the jail's sockets and hand over the stream.
     FcConnect {
@@ -688,6 +754,23 @@ pub enum Verb {
         /// VM broker's address space.
         ranges: Vec<KsmRange>,
     },
+
+    /// Read guest-RAM `smaps` and, for a Firecracker jail, its vCPU
+    /// CPU ticks.
+    ///
+    /// The node broker resolves a jail from `fc_vm_id`. The verb does
+    /// not take a pid, so it cannot be pointed at another process.
+    /// `fc_vm_id` of `None` reads the VM broker's own mappings over
+    /// `ranges`. A set id reads the jail and ignores `ranges`.
+    GuestMem {
+        /// Host ranges in the VM broker. Empty when `fc_vm_id` is set.
+        ranges: Vec<KsmRange>,
+        /// Firecracker jail to read. `None` is the VM broker.
+        fc_vm_id: Option<String>,
+        /// Guest RAM size in bytes. Used only for a Firecracker jail,
+        /// whose mapping is the VMA of this size. Zero otherwise.
+        memory_bytes: u64,
+    },
 }
 
 /// One guest-RAM range for [`Verb::KsmQuery`].
@@ -782,6 +865,29 @@ pub enum Reply {
         merging_pages: Vec<u64>,
         /// `/proc/<vm-broker-pid>/ksm_stat`.
         stat: crate::ksm::KsmProcStat,
+    },
+    /// Answer to [`Verb::GuestMem`].
+    ///
+    /// Counters are KiB sums of the guest-RAM VMAs. `cpu_ticks` and
+    /// `cpu_threads` are zero when the target is the VM broker: that
+    /// process reads its own vCPU tids. For a Firecracker jail they
+    /// are the vCPU threads' utime+stime and how many of those threads
+    /// were found.
+    GuestMem {
+        /// `Rss` of the guest RAM, in KiB.
+        rss_kb: u64,
+        /// `Private_Clean` + `Private_Dirty`, in KiB.
+        private_kb: u64,
+        /// `Shared_Clean` + `Shared_Dirty`, in KiB. Includes `Ksm`.
+        shared_kb: u64,
+        /// `Ksm`, in KiB. Already included in `shared_kb` and `anonymous_kb`.
+        ksm_kb: u64,
+        /// `Anonymous`, in KiB. Resident pages not backed by a file.
+        anonymous_kb: u64,
+        /// Cumulative vCPU ticks. Zero for the VM broker target.
+        cpu_ticks: u64,
+        /// vCPU threads found. Zero for the VM broker target.
+        cpu_threads: u32,
     },
     /// The verb was refused or the syscall failed. `errno` is preserved
     /// so `io::ErrorKind` survives the hop; `message` is for the log.
@@ -922,6 +1028,14 @@ fn respawn_args(args: &[String]) -> Result<Option<(std::os::fd::RawFd, u32, Path
 /// and any thread. `fork` from a multi-threaded process hands the child
 /// whatever locks the other threads held, and both halves allocate.
 pub fn start() -> Result<Role, String> {
+    // Root still owns the process here, including the unsplit daemon
+    // and the respawn successor before it drops. The VM broker cannot
+    // `chown`, so a root-owned state directory has to be handed over
+    // before the uid drop.
+    let root = std::path::Path::new("/");
+    if unsafe_geteuid() == 0 {
+        own_state_dirs_at(root)?;
+    }
     if !enabled()? {
         return Ok(Role::Unsplit);
     }
@@ -931,6 +1045,7 @@ pub fn start() -> Result<Role, String> {
             unsafe_geteuid()
         ));
     }
+    check_state_dirs_at(root)?;
     let uid = lookup_uid(VM_BROKER_USER)?;
     let gid = lookup_gid(VM_BROKER_USER)?;
     let kvm = lookup_gid(KVM_GROUP)?;
@@ -1250,11 +1365,11 @@ fn join_cgroup(dir: &std::path::Path) -> Result<(), String> {
 /// mode `0700` and owned by root, and the broker's next `chmod` of it
 /// returns EPERM.
 pub(crate) fn hand_agent_token_dir_to_vm_broker() -> Result<(), String> {
-    let dir = std::path::Path::new(crate::api::AGENT_TOKEN_DIR);
-    std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {}: {e}", dir.display()))?;
     let uid = lookup_uid(VM_BROKER_USER)?;
     let gid = lookup_gid(VM_BROKER_USER)?;
-    chown(dir, uid, gid)
+    let dir = std::path::Path::new(crate::api::AGENT_TOKEN_DIR);
+    let opened = owned_dir::open_dir(std::path::Path::new("/"), dir)?;
+    owned_dir::give(&opened, uid, gid).map_err(|e| format!("chown {}: {e}", dir.display()))
 }
 
 /// A token file written by root has to be readable by the VM broker.
@@ -1266,18 +1381,100 @@ pub(crate) fn chown_agent_token_to_vm_broker(path: &std::path::Path) -> Result<(
     chown(path, uid, gid)
 }
 
-fn chown(path: &std::path::Path, uid: u32, gid: u32) -> Result<(), String> {
-    let c = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
-        .map_err(|e| format!("{}: {e}", path.display()))?;
-    // SAFETY: `c` is a valid C string that outlives the call.
-    if unsafe { libc::chown(c.as_ptr(), uid, gid) } < 0 {
-        return Err(format!(
-            "chown {} to {uid}:{gid}: {}",
-            path.display(),
-            io::Error::last_os_error()
-        ));
+/// Same, for a file root holds open.
+pub(crate) fn give_file_to_vm_broker(file: &std::fs::File) -> Result<(), String> {
+    let uid = lookup_uid(VM_BROKER_USER)?;
+    let gid = lookup_gid(VM_BROKER_USER)?;
+    owned_dir::give(file, uid, gid).map_err(|e| format!("chown to {VM_BROKER_USER}: {e}"))
+}
+
+/// Every directory under `/var/lib/k7d` and `/run/k7d` that the VM
+/// broker creates files in as uid `k7d`, with its mode. Neither broker
+/// writes under `/var/cache/k7d`. `k7d_own_state_dirs` in
+/// `packaging/k7d-account.sh` provisions the same list at install and
+/// upgrade; [`own_state_dirs_at`] repairs it at every start. A new
+/// directory the VM broker writes goes in both.
+///
+/// `/var/lib/k7d` itself, `fc` and `disks/fc` are root's: the node
+/// broker stages jails there and uid `k7d` must not unlink in them.
+/// `/var/lib/k7d/chunks` is written by `k7d-snapshot-mover`, not by
+/// the daemon.
+pub(crate) const VM_BROKER_STATE_DIRS: &[(&str, u32)] = &[
+    ("/run/k7d", 0o750),
+    ("/run/k7d/agent-tokens", 0o700),
+    // A jailed Firecracker's lease uid traverses this to its chroot.
+    ("/var/lib/k7d/disks", 0o755),
+    ("/var/lib/k7d/disks/trees", 0o750),
+    ("/var/lib/k7d/disks/data", 0o750),
+    ("/var/lib/k7d/disks/snapshots", 0o750),
+    ("/var/lib/k7d/trees", 0o750),
+    ("/var/lib/k7d/sandboxes", 0o750),
+    ("/var/lib/k7d/stage", 0o750),
+    ("/var/lib/k7d/upgrade", 0o750),
+    ("/var/lib/k7d/exports", 0o750),
+    ("/var/lib/k7d/images", 0o750),
+    ("/var/lib/k7d/replicate-staging", 0o750),
+];
+
+fn state_dir(root: &std::path::Path, dir: &str) -> PathBuf {
+    root.join(dir.trim_start_matches('/'))
+}
+
+/// Create every [`VM_BROKER_STATE_DIRS`] entry under `root` and hand it
+/// to uid `k7d`. Only the directory itself, except the export holds,
+/// which are walked so an upgrade repairs files written 0600: install's `chown -R` is the one-time
+/// migration, and the shim's root-owned images must stay root's.
+///
+/// By descriptor ([`owned_dir`]): most entries are inside another one,
+/// so uid `k7d` can swap them for a link while this runs.
+pub(crate) fn own_state_dirs_at(root: &std::path::Path) -> Result<(), String> {
+    if unsafe_geteuid() != 0 {
+        return Err("owning the VM broker's state directories needs root".to_string());
+    }
+    let uid = lookup_uid(VM_BROKER_USER)?;
+    let gid = lookup_gid(VM_BROKER_USER)?;
+    for (dir, mode) in VM_BROKER_STATE_DIRS {
+        let path = state_dir(root, dir);
+        let opened = owned_dir::open_dir(root, std::path::Path::new(dir))?;
+        if *dir == k7d_proto::bundle::EXPORT_ROOT {
+            owned_dir::give_export_tree(&opened, &path, uid, gid)?;
+        } else {
+            owned_dir::give_mode(&opened, uid, gid, *mode)
+                .map_err(|e| format!("own {} as {mode:o}: {e}", path.display()))?;
+        }
     }
     Ok(())
+}
+
+/// Refuse to start when a [`VM_BROKER_STATE_DIRS`] entry under `root`
+/// is not a directory owned by uid `k7d`. Without this the VM broker
+/// starts and its first write there fails with `Permission denied`.
+pub(crate) fn check_state_dirs_at(root: &std::path::Path) -> Result<(), String> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = lookup_uid(VM_BROKER_USER)?;
+    let mut wrong = Vec::new();
+    for (dir, _) in VM_BROKER_STATE_DIRS {
+        let path = state_dir(root, dir);
+        match std::fs::metadata(&path) {
+            Ok(meta) if !meta.is_dir() => {
+                wrong.push(format!("{} is not a directory", path.display()));
+            }
+            Ok(meta) if meta.uid() != uid => wrong.push(format!(
+                "{} is owned by uid {}, not {VM_BROKER_USER} ({uid})",
+                path.display(),
+                meta.uid()
+            )),
+            Ok(_) => {}
+            Err(e) => wrong.push(format!("stat {}: {e}", path.display())),
+        }
+    }
+    if wrong.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the VM broker cannot write its state: {}. Run packaging/install.sh again",
+        wrong.join("; ")
+    ))
 }
 
 /// `/proc/sys/kernel/cap_last_cap`. Read rather than assumed: a
@@ -1537,6 +1734,25 @@ mod tests {
                 link: "t12ab3t0".into(),
                 netns: "/run/netns/cni-1".into(),
             },
+            Verb::NetLinkRename {
+                netns: Some("/run/netns/cni-1".into()),
+                from: "t12ab3t0".into(),
+                to: "k7a0".into(),
+            },
+            Verb::NetLinkDelete {
+                netns: None,
+                link: "k7a0".into(),
+            },
+            Verb::NetTapDisarm {
+                tree_id: "t".into(),
+                vm_index: 3,
+                disarmed: true,
+            },
+            Verb::NetTapClaim {
+                tree_id: "t".into(),
+                vm_index: 3,
+                netns: Some("/run/netns/cni-1".into()),
+            },
         ]
     }
 
@@ -1596,6 +1812,7 @@ mod tests {
                     }],
                 }),
                 pci: false,
+                firecracker_version: Some("v1.18.0".into()),
             },
             Verb::FcSpawn {
                 vm_id: "vm-2".into(),
@@ -1611,6 +1828,7 @@ mod tests {
                     shared: true,
                 }),
                 pci: true,
+                firecracker_version: None,
             },
             Verb::FcConnect {
                 vm_id: "vm-1".into(),
@@ -1641,6 +1859,19 @@ mod tests {
             Verb::RestartHello { epoch: 2 },
             Verb::HelperWait { pid: 4242 },
             Verb::HelperReap { pid: 4242 },
+            Verb::GuestMem {
+                ranges: vec![KsmRange {
+                    start: 0x7f00_0000_0000,
+                    len: 256 * 1024 * 1024,
+                }],
+                fc_vm_id: None,
+                memory_bytes: 0,
+            },
+            Verb::GuestMem {
+                ranges: Vec::new(),
+                fc_vm_id: Some("vm-1".into()),
+                memory_bytes: 256 * 1024 * 1024,
+            },
         ]
     }
 
@@ -1688,8 +1919,18 @@ mod tests {
                     }],
                     restored_from: None,
                     pci: true,
+                    firecracker_version: Some("v1.18.0".into()),
                 }],
                 more: false,
+            },
+            Reply::GuestMem {
+                rss_kb: 64 * 1024,
+                private_kb: 16 * 1024,
+                shared_kb: 48 * 1024,
+                ksm_kb: 0,
+                anonymous_kb: 16 * 1024,
+                cpu_ticks: 250,
+                cpu_threads: 1,
             },
             Reply::failed(libc::EACCES, "no"),
         ]
@@ -1773,6 +2014,7 @@ mod tests {
             ("broker/mod.rs", include_str!("mod.rs")),
             ("broker/node.rs", include_str!("node.rs")),
             ("broker/client.rs", include_str!("client.rs")),
+            ("broker/owned_dir.rs", include_str!("owned_dir.rs")),
             ("broker/paths.rs", include_str!("paths.rs")),
             ("spawner.rs", include_str!("../spawner.rs")),
             ("main.rs", include_str!("../main.rs")),
@@ -1844,7 +2086,8 @@ mod tests {
         for (needle, want) in [
             ("libc::mount(", vec!["volumes.rs"]),
             ("libc::umount2(", vec!["volumes.rs"]),
-            ("libc::chown(", vec!["broker/mod.rs", "fc/stage.rs"]),
+            ("libc::chown(", vec!["fc/stage.rs"]),
+            ("libc::fchownat(", vec!["broker/owned_dir.rs"]),
             ("libc::setresuid", vec!["broker/mod.rs"]),
             ("libc::setgroups", vec!["broker/mod.rs"]),
         ] {
@@ -1871,20 +2114,28 @@ mod tests {
             "k7d_create_account",
             "k7d_install_udev_rule",
             "k7d_own_state_dirs",
+            "k7d_own_export_dir",
             "k7d_provision_vm_broker_identity",
+            "/var/lib/k7d/exports",
         ] {
             assert!(account.contains(needed), "k7d-account.sh lost {needed}");
         }
+        // Read here, not included: the public source has no such script.
+        let reset = std::fs::read_to_string(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../your node provisioning"
+        ))
+        .unwrap_or_default();
         for (name, body) in [
             (
                 "install.sh",
                 include_str!("../../../../packaging/install.sh"),
             ),
-            (
-                "setup-node-after-reset.sh",
-                include_str!("../../../../your node provisioning"),
-            ),
+            ("setup-node-after-reset.sh", reset.as_str()),
         ] {
+            if body.is_empty() {
+                continue;
+            }
             assert!(
                 body.contains("k7d-account.sh")
                     && body.contains("k7d_provision_vm_broker_identity"),
@@ -1956,5 +2207,230 @@ mod tests {
             "RestrictSUIDSGID makes openat2 return ENOSYS, which is every \
              path validation and the jail's setgid run/ (CHALLENGES #249)"
         );
+    }
+
+    fn export_owner() -> (u32, u32) {
+        (
+            lookup_uid(VM_BROKER_USER).expect("k7d account"),
+            lookup_gid(VM_BROKER_USER).expect("k7d group"),
+        )
+    }
+
+    fn assert_export_dir(dir: &std::path::Path, uid: u32, gid: u32) {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(dir).unwrap_or_else(|e| panic!("stat {}: {e}", dir.display()));
+        assert_eq!(meta.uid(), uid, "{} owner uid", dir.display());
+        assert_eq!(meta.gid(), gid, "{} owner gid", dir.display());
+        assert_eq!(
+            meta.mode() & 0o777,
+            0o750,
+            "{} mode {:o}",
+            dir.display(),
+            meta.mode() & 0o777
+        );
+    }
+
+    fn root_owned_0755(dir: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir_all(dir).unwrap();
+        let c = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        // SAFETY: `c` is a valid C string; this test runs as root.
+        assert_eq!(unsafe { libc::chown(c.as_ptr(), 0, 0) }, 0, "chown root");
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    /// Install creates `/var/lib/k7d/exports` as k7d 0750, and the same
+    /// function is the upgrade repair for a root-owned 0755 directory
+    /// kubelet `DirectoryOrCreate` left behind.
+    #[test]
+    fn install_creates_export_dir_k7d_0750_and_upgrade_repairs_root_0755() {
+        assert_eq!(
+            unsafe_geteuid(),
+            0,
+            "export directory ownership is repaired as root"
+        );
+        let script =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/k7d-account.sh");
+        let status = crate::spawner::command("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -euo pipefail; source {}; k7d_create_account",
+                script.display()
+            ))
+            .status()
+            .expect("k7d_create_account");
+        assert!(status.success(), "k7d_create_account failed");
+        let (uid, gid) = export_owner();
+        let dir = std::env::temp_dir().join(format!("k7d-export-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let created = crate::spawner::command("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -euo pipefail; source {}; k7d_own_export_dir {}",
+                script.display(),
+                dir.display()
+            ))
+            .status()
+            .expect("k7d_own_export_dir create");
+        assert!(created.success(), "k7d_own_export_dir create failed");
+        assert_export_dir(&dir, uid, gid);
+
+        root_owned_0755(&dir);
+        let repaired = crate::spawner::command("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -euo pipefail; source {}; k7d_own_export_dir {}",
+                script.display(),
+                dir.display()
+            ))
+            .status()
+            .expect("k7d_own_export_dir upgrade");
+        assert!(repaired.success(), "k7d_own_export_dir upgrade failed");
+        assert_export_dir(&dir, uid, gid);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The daemon repairs the same directory while it is still root,
+    /// before the VM broker drops privileges and can no longer chown.
+    #[test]
+    fn daemon_creates_export_dir_k7d_0750_and_repairs_root_0755() {
+        assert_eq!(
+            unsafe_geteuid(),
+            0,
+            "export directory ownership is repaired as root"
+        );
+        let script =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/k7d-account.sh");
+        let status = crate::spawner::command("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -euo pipefail; source {}; k7d_create_account",
+                script.display()
+            ))
+            .status()
+            .expect("k7d_create_account");
+        assert!(status.success(), "k7d_create_account failed");
+        let (uid, gid) = export_owner();
+        let dir = std::env::temp_dir().join(format!("k7d-export-daemon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let own = |why: &str| {
+            let opened = owned_dir::open_dir(std::path::Path::new("/"), &dir).expect(why);
+            owned_dir::give_export_tree(&opened, &dir, uid, gid).expect(why);
+        };
+        own("daemon create export dir");
+        assert_export_dir(&dir, uid, gid);
+
+        root_owned_0755(&dir);
+        own("daemon repair export dir");
+        assert_export_dir(&dir, uid, gid);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Every directory the VM broker writes as uid `k7d` is `k7d`'s, and
+    /// `k7d` can create a file in it, after install and again after a
+    /// daemon start, on a node where each one was root-owned 0755. A
+    /// root-owned one makes the startup check fail and name it.
+    #[test]
+    fn vm_broker_state_dirs_are_k7d_owned_after_install_and_start() {
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(
+            unsafe_geteuid(),
+            0,
+            "state directory ownership is repaired as root"
+        );
+        let script =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packaging/k7d-account.sh");
+        let shell = |call: &str| {
+            let status = crate::spawner::command("bash")
+                .arg("-c")
+                .arg(format!(
+                    "set -euo pipefail; source {}; {call}",
+                    script.display()
+                ))
+                .status()
+                .unwrap_or_else(|e| panic!("{call}: {e}"));
+            assert!(status.success(), "{call} failed");
+        };
+        shell("k7d_create_account");
+        let (uid, gid) = export_owner();
+        let root = std::env::temp_dir().join(format!("k7d-state-own-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let all_root_owned = || {
+            for (dir, _) in VM_BROKER_STATE_DIRS {
+                root_owned_0755(&state_dir(&root, dir));
+            }
+        };
+        let assert_owned = |after: &str| {
+            let mut wrong = Vec::new();
+            for (dir, mode) in VM_BROKER_STATE_DIRS {
+                let path = state_dir(&root, dir);
+                let meta = std::fs::metadata(&path)
+                    .unwrap_or_else(|e| panic!("stat {dir} after {after}: {e}"));
+                let got = (meta.uid(), meta.gid(), meta.mode() & 0o777);
+                if got != (uid, gid, *mode) {
+                    wrong.push(format!("{dir} is {}:{} {:o}", got.0, got.1, got.2));
+                }
+                let probe = path.join(".k7d-write-probe");
+                let wrote = crate::spawner::command("setpriv")
+                    .args(["--reuid", VM_BROKER_USER, "--regid", VM_BROKER_USER])
+                    .args(["--clear-groups", "touch"])
+                    .arg(&probe)
+                    .stderr(crate::spawner::Stdio::Null)
+                    .status()
+                    .expect("setpriv");
+                if wrote.success() {
+                    std::fs::remove_file(&probe).unwrap();
+                } else {
+                    wrong.push(format!(
+                        "uid {VM_BROKER_USER} cannot create a file in {dir}"
+                    ));
+                }
+            }
+            assert!(
+                wrong.is_empty(),
+                "after {after}, want {uid}:{gid} and the listed mode: {}",
+                wrong.join("; ")
+            );
+            check_state_dirs_at(&root).unwrap_or_else(|e| panic!("after {after}: {e}"));
+        };
+
+        all_root_owned();
+        shell(&format!("k7d_own_state_dirs {}", root.display()));
+        assert_owned("install");
+
+        all_root_owned();
+        own_state_dirs_at(&root).expect("daemon start");
+        assert_owned("daemon start");
+
+        root_owned_0755(&state_dir(&root, "/var/lib/k7d/images"));
+        let err = check_state_dirs_at(&root).expect_err("a root-owned images dir passed the check");
+        assert!(
+            err.contains("var/lib/k7d/images is owned by uid 0"),
+            "{err}"
+        );
+
+        // The broker owns `disks`, so it can put a link at `disks/data`.
+        // Neither the daemon nor install may hand over what it names.
+        let victim = root.join("victim");
+        root_owned_0755(&victim);
+        let data = state_dir(&root, "/var/lib/k7d/disks/data");
+        std::fs::remove_dir_all(&data).unwrap();
+        std::os::unix::fs::symlink(&victim, &data).unwrap();
+        let err = own_state_dirs_at(&root).expect_err("a planted link was followed as root");
+        assert!(err.contains("is a symlink"), "{err}");
+        let install = crate::spawner::command("bash")
+            .arg("-c")
+            .arg(format!(
+                "set -euo pipefail; source {}; k7d_own_state_dirs {}",
+                script.display(),
+                root.display()
+            ))
+            .status()
+            .expect("k7d_own_state_dirs");
+        assert!(!install.success(), "install followed a planted link");
+        assert_eq!(std::fs::metadata(&victim).unwrap().uid(), 0);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

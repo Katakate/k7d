@@ -3,12 +3,12 @@
   "request": {
     "op": "hello",
     "proto": "k7d-control",
-    "version": 3
+    "version": 4
   },
   "reply": {
     "status": "hello",
     "proto": "k7d-control",
-    "version": 3,
+    "version": 4,
     "daemon_version": "0.10.0"
   }
 }

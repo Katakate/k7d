@@ -126,6 +126,57 @@ def pin_guest_route(bridge: str, guest_ip: str) -> Iterator[None]:
         )
 
 
+# Every k7d cluster reuses this prefix (forked guests keep their
+# addresses). The host route is `10.200.0.0/24 via <uplink> dev <bridge>`.
+GUEST_SUBNET = "10.200.0.0/24"
+
+
+def devs_holding_subnet(route_text: str, subnet: str = GUEST_SUBNET) -> list[str]:
+    """Devices with a route whose destination is exactly `subnet`.
+
+    `ip route` prints `10.200.0.0/24 via <uplink> dev k7-br-...` or
+    `10.200.0.0/24 dev k7-br-... proto kernel ...`. Order follows the
+    text. A device named twice is kept once. A wider route, such as
+    `10.200.0.0/16`, is not a match: k7d only installs this /24.
+    """
+    found: list[str] = []
+    for line in route_text.splitlines():
+        fields = line.split()
+        if len(fields) < 3 or fields[0] != subnet:
+            continue
+        try:
+            dev = fields[fields.index("dev") + 1]
+        except (ValueError, IndexError):
+            continue
+        if dev not in found:
+            found.append(dev)
+    return found
+
+
+def require_guest_subnet_free(route_text: str | None = None) -> str:
+    """Pick 10.200.0.0/24 when no device holds it.
+
+    That is the only prefix the daemon installs, so there is no other
+    subnet to move the smoke onto. When a bridge already holds it,
+    raise before any guest dial and name the device.
+    """
+    if route_text is None:
+        result = subprocess.run(
+            ["ip", "route", "show", GUEST_SUBNET],
+            check=False,
+            capture_output=True,
+            text=True,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout).strip()
+            raise RuntimeError(f"ip route show {GUEST_SUBNET} failed: {detail}")
+        route_text = result.stdout
+    held = devs_holding_subnet(route_text)
+    if held:
+        raise RuntimeError(f"{GUEST_SUBNET} is already held by {', '.join(held)}")
+    return GUEST_SUBNET
+
+
 def k7_bridge_name(cluster_id: str) -> str:
     """Derive `k7-br-*` from a cluster id the same way k7d does."""
     max_suffix = 9

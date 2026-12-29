@@ -104,6 +104,11 @@ fn spawn_daemon(tag: &str, envs: &[(&str, &str)]) -> DaemonGuard {
     for (k, v) in envs {
         cmd.env(k, v);
     }
+    // The unset default is firecracker. These tests use vsock CIDs,
+    // so a caller that does not name an engine gets a native pool.
+    if !envs.iter().any(|(k, _)| *k == "K7D_POOL_BACKEND") {
+        cmd.env("K7D_POOL_BACKEND", "native");
+    }
     let child = cmd.spawn().expect("spawn k7d daemon");
     let guard = DaemonGuard {
         child,
@@ -133,7 +138,9 @@ fn pool_config() -> VmConfig {
     VmConfig {
         kernel: Some(kernel_path().to_string_lossy().into_owned()),
         initrd: Some(initrd_path().to_string_lossy().into_owned()),
-        // Default: 256 MB, 1 vCPU, uncapped, vsock on.
+        // These daemons pin `K7D_POOL_BACKEND=native` and talk to the
+        // guest over a vsock CID. An omitted backend is Firecracker.
+        backend: Backend::Native,
         ..VmConfig::default()
     }
 }

@@ -34,6 +34,7 @@ pub use k7d_proto::control::*;
 pub use k7d_proto::{NodeInfo, TreeBudget};
 
 mod export_ops;
+mod replicate_ops;
 mod sandbox_ops;
 
 /// Default on-disk home for daemon-owned snapshot trees (override with
@@ -191,6 +192,34 @@ struct SnapLink {
 struct BridgeEntry {
     net: ClusterNetwork,
     refcount: usize,
+}
+
+/// Holds `tree_adopt_cluster`'s VMs in [`Daemon::adopting`] until the
+/// adopt returns, by which time each is back in `vms` or owned by a tree.
+struct AdoptingUsers<'a> {
+    map: &'a Mutex<HashMap<String, String>>,
+    vm_ids: Vec<String>,
+}
+
+impl<'a> AdoptingUsers<'a> {
+    /// Record each `(vm_id, from_snapshot)`. The caller holds `vms`, so
+    /// a delete never sees a VM in neither map.
+    fn new(map: &'a Mutex<HashMap<String, String>>, users: Vec<(String, String)>) -> Self {
+        let mut held = map.lock().unwrap();
+        let vm_ids = users.iter().map(|(id, _)| id.clone()).collect();
+        held.extend(users);
+        drop(held);
+        Self { map, vm_ids }
+    }
+}
+
+impl Drop for AdoptingUsers<'_> {
+    fn drop(&mut self) {
+        let mut held = self.map.lock().unwrap();
+        for id in &self.vm_ids {
+            held.remove(id);
+        }
+    }
 }
 
 /// Result of attaching a new VM to the node network.
@@ -708,6 +737,10 @@ pub struct Daemon {
     /// `vms`. `stop_vm` on a miss consults this so an adopted id is
     /// not reported as `no such VM`.
     adopted: Mutex<HashMap<String, String>>,
+    /// `vm_id → from_snapshot` for VMs `tree_adopt_cluster` has out of
+    /// `vms` and may still put back. Read with `vms` held by
+    /// `sandbox_snapshot_delete`'s users check; locked after `vms`.
+    adopting: Mutex<HashMap<String, String>>,
     counter: AtomicU64,
     /// Last `/proc` tick sample per `(tree, node, member)`. Recomputed
     /// only after 200 ms so a 50 ms `tree_nodes` poll does not hammer
@@ -1168,6 +1201,40 @@ fn push_drive(
 /// agent a device exists. `virtio_mmio.device=` is absent on purpose:
 /// Firecracker emits its own, and `k7d.virtiofs=` cannot appear because
 /// this backend refuses virtiofs outright.
+/// `k7d.agent_token=` on a Firecracker boot, lowercased. Absent when
+/// the guest agent stays open. Present but not 32–128 even hex digits
+/// is an error: the agent would refuse every connection.
+fn cmdline_agent_token(cmdline: &str) -> Result<Option<String>, String> {
+    let Some(raw) = cmdline
+        .split_ascii_whitespace()
+        .find_map(|tok| tok.strip_prefix("k7d.agent_token="))
+    else {
+        return Ok(None);
+    };
+    let token = raw.to_ascii_lowercase();
+    if !crate::api::is_agent_token(&token) {
+        return Err(
+            "k7d.agent_token is not 32-128 even hex digits; the guest would refuse every connection"
+                .to_string(),
+        );
+    }
+    Ok(Some(token))
+}
+
+/// The boot log must not carry the agent token.
+fn redact_agent_token(cmdline: &str) -> String {
+    cmdline
+        .split_ascii_whitespace()
+        .map(|tok| {
+            tok.strip_prefix("k7d.agent_token=").map_or_else(
+                || tok.to_string(),
+                |val| format!("k7d.agent_token={}", "x".repeat(val.len())),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 fn fc_cmdline(base: &str, blk_mounts: &[String], config: &VmConfig) -> Result<String, String> {
     let mut cmdline = base.to_string();
     if !blk_mounts.is_empty() {
@@ -1301,6 +1368,7 @@ impl Daemon {
             dilation_loops: Mutex::new(HashMap::new()),
             auto_warp_holds: Arc::new(Mutex::new(HashMap::new())),
             adopted: Mutex::new(HashMap::new()),
+            adopting: Mutex::new(HashMap::new()),
             counter: AtomicU64::new(0),
             cpu_ticks: Mutex::new(HashMap::new()),
         }
@@ -1781,11 +1849,25 @@ impl Daemon {
             Request::SandboxPause {
                 sandbox_id,
                 pod_uid,
-            } => self.sandbox_set_paused(sandbox_id.as_deref(), pod_uid.as_deref(), true),
+                pod,
+            } => self.sandbox_set_paused(
+                sandbox_id.as_deref(),
+                pod_uid.as_deref(),
+                true,
+                pod.as_ref(),
+            ),
             Request::SandboxResume {
                 sandbox_id,
                 pod_uid,
-            } => self.sandbox_set_paused(sandbox_id.as_deref(), pod_uid.as_deref(), false),
+            } => self.sandbox_set_paused(sandbox_id.as_deref(), pod_uid.as_deref(), false, None),
+            Request::SandboxPostFork {
+                sandbox_id,
+                pod_uid,
+            } => self.sandbox_post_fork(sandbox_id.as_deref(), pod_uid.as_deref()),
+            Request::Usage {
+                sandbox_id,
+                pod_uid,
+            } => self.sandbox_usage(sandbox_id.as_deref(), pod_uid.as_deref()),
             Request::WarpClock {
                 cluster_id,
                 delta_ms,
@@ -2176,6 +2258,49 @@ impl Daemon {
                     details: report.lines(),
                 }
             }
+            Request::ReplicateCopy { src, dst } => replicate_ops::copy(&src, &dst),
+            Request::ReplicateRestore { dir } => replicate_ops::restore(&dir),
+            Request::ReplicateFork {
+                snapshot_ids,
+                sandbox_id,
+                pod_uid,
+                pod_namespace,
+                pod_netns,
+            } => {
+                if sandbox_id.is_some() && snapshot_ids.len() != 1 {
+                    return Response::Error {
+                        message: "replicate_fork: sandbox_id names one snapshot, not a cluster"
+                            .to_string(),
+                    };
+                }
+                match k7_replicate::fork_each(&snapshot_ids, |id| {
+                    if let Some(sid) = sandbox_id.as_deref() {
+                        if let Some(vm_id) =
+                            self.existing_snapshot_fork(id, sid, pod_uid.as_deref())?
+                        {
+                            log::info!(
+                                "replicate_fork {id}: sandbox {sid} already runs its fork {vm_id}"
+                            );
+                            return Ok(vm_id);
+                        }
+                    }
+                    match self.fork_from_snapshot(
+                        id,
+                        sandbox_id.as_ref(),
+                        pod_uid.clone(),
+                        pod_namespace.clone(),
+                        pod_netns.as_deref(),
+                        None,
+                    ) {
+                        Response::VmForked { vm_id, .. } => Ok(vm_id),
+                        Response::Error { message } => Err(message),
+                        other => Err(format!("replicate_fork {id}: unexpected reply {other:?}")),
+                    }
+                }) {
+                    Ok(vm_ids) => Response::ReplicateForked { vm_ids },
+                    Err(message) => Response::Error { message },
+                }
+            }
         }
     }
 
@@ -2294,7 +2419,11 @@ impl Daemon {
         // no rootfs, no scratch and no `/run/k7d/tools/runc`, and the
         // first container start fails with a bare ENOENT on runc.
         let cmdline = fc_cmdline(&base_cmdline, &attachments.blk_mounts, &config)?;
-        log::info!("firecracker {vm_id} boot_args: {cmdline}");
+        let boot_token = cmdline_agent_token(&cmdline)?;
+        log::info!(
+            "firecracker {vm_id} boot_args: {}",
+            redact_agent_token(&cmdline)
+        );
         let attachment = match config.network {
             Some(ref net_cfg) => Some(self.acquire_network(net_cfg, true)?),
             None => None,
@@ -2310,7 +2439,7 @@ impl Daemon {
             attachments,
             attachment,
         );
-        let (fc, vm_index) = match started {
+        let (mut fc, vm_index) = match started {
             Ok(v) => v,
             Err(e) => {
                 if let Some(ref cid) = cluster_id {
@@ -2319,6 +2448,15 @@ impl Daemon {
                 return Err(e.message);
             }
         };
+        if let Some(token) = boot_token {
+            if let Err(e) = fc.note_agent_token(&token) {
+                drop(fc);
+                if let Some(ref cid) = cluster_id {
+                    Self::release_bridge_locked(&mut self.bridges.lock().unwrap(), cid, vm_index);
+                }
+                return Err(e.to_string());
+            }
+        }
         let pid = fc.pid();
 
         // Only now: Firecracker resolves the TAP by name in its own
@@ -2345,6 +2483,9 @@ impl Daemon {
             }
             _ => None,
         };
+        if let Some(ns) = &pod_netns {
+            fc.note_tap_relocated(ns);
+        }
 
         let guest: Guest = fc.into();
         let agent_endpoint = guest.agent_endpoint();
@@ -3051,6 +3192,10 @@ impl Daemon {
 
     /// Warm-fork `vm_id` into a fresh daemon-owned VM (warm path).
     ///
+    /// This does not reseed the guest RNG, rewrite `/etc/machine-id`, or
+    /// regenerate SSH host keys. A fork keeps those from its source
+    /// until [`Request::SandboxPostFork`].
+    ///
     /// The registry lock is held for the whole operation: the source
     /// `Vm` must not be stopped or forked concurrently. The fork itself
     /// is O(dirty pages) (~ms); the one-time `prepare_fork_source` on a
@@ -3236,6 +3381,10 @@ impl Daemon {
                 let cap_cfg = VmConfig {
                     cpu_quota: Some(quota),
                     cpu_period: Some(period),
+                    // Applied to a native fork. The fields the cap reads
+                    // ignore the engine, but the config names native so
+                    // it is not a Firecracker request.
+                    backend: Backend::Native,
                     ..VmConfig::default()
                 };
                 match native(&fork).and_then(|n| Self::apply_cpu_cap(&fork_id, n, &cap_cfg)) {
@@ -3389,7 +3538,7 @@ impl Daemon {
             armed: true,
         });
 
-        let (child, cpu_quota, cpu_period, source_guest_cid) = {
+        let (mut child, cpu_quota, cpu_period, source_guest_cid) = {
             let mut vms = self.vms.lock().unwrap();
             let Some(entry) = vms.get_mut(vm_id) else {
                 return Response::Error {
@@ -3431,6 +3580,9 @@ impl Daemon {
             },
             None => None,
         };
+        if let Some(ns) = &child_pod_netns {
+            child.note_tap_relocated(ns);
+        }
         let child_cluster_id = child_vm_index.map(|_| fork_key.clone());
 
         let guest = Guest::from(child);
@@ -4464,7 +4616,7 @@ impl Daemon {
         // entries back so a failed adopt never strands live VMs outside
         // both the registry and a tree.
         let mut extracted: Vec<(String, VmEntry)> = Vec::with_capacity(vm_ids.len());
-        {
+        let _adopting = {
             let mut vms = self.vms.lock().unwrap();
             for vm_id in vm_ids {
                 if let Some(entry) = vms.remove(vm_id) {
@@ -4478,7 +4630,14 @@ impl Daemon {
                     };
                 }
             }
-        }
+            // Out of `vms`, a VM restored from a snapshot is still that
+            // snapshot's user: every failure below puts it back.
+            let users = extracted
+                .iter()
+                .filter_map(|(id, e)| Some((id.clone(), e.snap.from_snapshot.clone()?)))
+                .collect();
+            AdoptingUsers::new(&self.adopting, users)
+        };
 
         let put_back = |extracted: Vec<(String, VmEntry)>| {
             let mut vms = self.vms.lock().unwrap();
@@ -6554,7 +6713,7 @@ mod tests {
         assert!(!fc.capabilities.ksm);
         assert!(!fc.capabilities.share_memory);
         assert!(!native.capabilities.vm_isolation);
-        assert!(!native.capabilities.snapshot_export && !fc.capabilities.snapshot_export);
+        assert!(native.capabilities.snapshot_export && fc.capabilities.snapshot_export);
         assert!(!native.capabilities.fork_cross_node && !fc.capabilities.replicate);
         assert!(!native.capabilities.guest_debug && !fc.capabilities.guest_debug);
         assert_eq!(
@@ -6568,9 +6727,29 @@ mod tests {
     }
 
     #[test]
-    fn vm_config_missing_backend_deserialises_to_native() {
+    fn omitted_backend_on_a_new_vm_is_firecracker() {
         let cfg: VmConfig = serde_json::from_str(r#"{"memory_mb":256}"#).unwrap();
-        assert_eq!(cfg.backend, Backend::Native);
+        assert_eq!(cfg.backend, Backend::Firecracker);
+        assert_eq!(VmConfig::default().backend, Backend::Firecracker);
+        let native: VmConfig =
+            serde_json::from_str(r#"{"memory_mb":256,"backend":"native"}"#).unwrap();
+        assert_eq!(native.backend, Backend::Native);
+    }
+
+    #[test]
+    fn sandbox_record_missing_backend_stays_native() {
+        // 0.11.0 records that omit the field are native. The field is
+        // absent from both JSON values, which is the case under test.
+        let rec: SandboxRecord = serde_json::from_str(
+            r#"{"sandbox_id":"x","vm_id":"y","guest_cid":1,"created_at_unix":1}"#,
+        )
+        .unwrap();
+        assert_eq!(rec.backend, Backend::Native);
+        let snap: k7d_proto::snapshot::SnapshotRecord = serde_json::from_str(
+            r#"{"snapshot_id":"s","keyframe_uuid":"k","sandbox_id":"x","vm_id":"y","name":"n","created_at_unix":1,"bytes_mem":0,"bytes_disk":0,"incremental":false,"memory_mb":256,"vcpus":1}"#,
+        )
+        .unwrap();
+        assert_eq!(snap.backend, Backend::Native);
     }
 
     #[test]
@@ -6674,6 +6853,140 @@ mod tests {
                 assert_eq!(cfg.cadence_ms, None);
             }
             other => panic!("custom knobs did not parse: {other:?}"),
+        }
+    }
+
+    /// `tree_adopt_cluster` takes its VMs out of `vms` and puts them back
+    /// when the adopt fails, so a snapshot delete while one is out must
+    /// still count it as a user (TLC run `store-as-is` in `verif/tla`).
+    /// Holding `bridges` parks a real adopt between the two: it has
+    /// extracted the VM and waits to look up a bridge that is not there.
+    #[test]
+    fn snapshot_delete_refuses_while_a_vm_is_mid_adopt() {
+        struct RootRestore(Option<std::ffi::OsString>, PathBuf);
+        impl Drop for RootRestore {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => std::env::set_var("K7D_SNAPSHOT_ROOT", v),
+                    None => std::env::remove_var("K7D_SNAPSHOT_ROOT"),
+                }
+                let _ = std::fs::remove_dir_all(&self.1);
+            }
+        }
+        let root = std::env::temp_dir().join(format!("k7d-adopt-user-{}", std::process::id()));
+        let _env = RootRestore(std::env::var_os("K7D_SNAPSHOT_ROOT"), root.clone());
+        std::env::set_var("K7D_SNAPSHOT_ROOT", &root);
+
+        let store = crate::sandbox_snapshot::SnapshotStore::from_env().unwrap();
+        let (snap, staging) = store.stage().unwrap();
+        std::fs::write(staging.join("memory.bin"), [0u8; 4096]).unwrap();
+        let record = crate::sandbox_snapshot::SnapshotRecord {
+            snapshot_id: snap.clone(),
+            keyframe_uuid: crate::sandbox_snapshot::random_uuid().unwrap(),
+            content_digest: String::new(),
+            sandbox_id: "sb-adopt".into(),
+            pod_uid: None,
+            pod_namespace: None,
+            vm_id: "vm-src".into(),
+            name: "n".into(),
+            labels: std::collections::BTreeMap::new(),
+            backend: Backend::Native,
+            created_at_unix: crate::sandbox_snapshot::now_unix().unwrap(),
+            bytes_mem: 4096,
+            bytes_disk: 0,
+            incremental: false,
+            memory_mb: 128,
+            vcpus: 1,
+            cpu_quota: None,
+            cpu_period: None,
+            disks: Vec::new(),
+            net: None,
+        };
+        store.publish(&staging, &record).unwrap();
+
+        // Restored from `snap`, with no writable disk: the users check is
+        // the only thing that can stop the delete.
+        let d = Daemon::new();
+        let vm = Vm::builder()
+            .kernel_and_initrd()
+            .memory_mb(128)
+            .build()
+            .unwrap();
+        d.vms.lock().unwrap().insert(
+            "vm-adopt".to_string(),
+            VmEntry {
+                vm: Guest::from(vm),
+                cpu_cgroup: None,
+                cpu_quota: None,
+                cpu_period: None,
+                guest_cid: 0,
+                sandbox_id: None,
+                cluster_id: Some("cl-adopt".to_string()),
+                vm_index: Some(0),
+                pod_netns: None,
+                snap: SnapLink {
+                    from_snapshot: Some(snap.clone()),
+                    ..SnapLink::default()
+                },
+            },
+        );
+
+        let bridges = d.bridges.lock().unwrap();
+        let (mid_adopt, deleted, adopt) = std::thread::scope(|s| {
+            let adopt = s.spawn(|| {
+                d.tree_adopt_cluster(
+                    &["vm-adopt".to_string()],
+                    None,
+                    None,
+                    None,
+                    Some(crate::dilation::DilationPolicyMode::Fixed),
+                    None,
+                    false,
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mid_adopt = loop {
+                if !d.vms.lock().unwrap().contains_key("vm-adopt") {
+                    break true;
+                }
+                if adopt.is_finished() || Instant::now() > deadline {
+                    break false;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            let deleted = mid_adopt.then(|| d.sandbox_snapshot_delete(&snap));
+            // Assert only after this: a panic here would leave the adopt
+            // blocked and the scope waiting for it.
+            drop(bridges);
+            (mid_adopt, deleted, adopt.join().unwrap())
+        });
+
+        assert!(
+            mid_adopt,
+            "the adopt never took vm-adopt out of vms: {adopt:?}"
+        );
+        match &deleted {
+            Some(Response::Error { message }) => {
+                assert!(message.contains("vm-adopt"), "{message}");
+            }
+            other => panic!("delete went ahead while vm-adopt was mid-adopt: {other:?}"),
+        }
+        assert!(
+            store.get(&snap).is_ok(),
+            "the snapshot vm-adopt maps was removed while it was mid-adopt"
+        );
+        match &adopt {
+            Response::Error { message } => assert!(message.contains("no bridge"), "{message}"),
+            other => panic!("the adopt was meant to fail at the bridge: {other:?}"),
+        }
+
+        // The failed adopt put the VM back and no longer holds the
+        // snapshot: once the VM is gone, the delete goes ahead.
+        assert!(d.vms.lock().unwrap().contains_key("vm-adopt"));
+        drop(d.vms.lock().unwrap().remove("vm-adopt"));
+        match d.sandbox_snapshot_delete(&snap) {
+            Response::SnapshotDeleted { .. } => {}
+            other => panic!("delete with no user left: {other:?}"),
         }
     }
 }

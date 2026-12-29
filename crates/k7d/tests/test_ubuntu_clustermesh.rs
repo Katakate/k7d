@@ -220,14 +220,22 @@ fn wait_mesh(kube: &Path, peer: &str, ceiling: Duration) -> String {
 
 fn assert_remote_routes(vm: &mut Vm, whose: &str, remote: &[(String, String, String)]) {
     let mut ag = connect_or_dump(vm, whose);
-    let routes = sh_ok(&mut ag, "ip route show");
     for (name, cidr, via) in remote {
         let want = format!("{cidr} via {via}");
-        assert!(
-            routes.contains(&want),
-            "{whose}: no direct route to {name} ({want}). \
-             autoDirectNodeRoutes did not install the remote pod CIDR:\n{routes}"
-        );
+        // The agent installs it some time after the mesh connects.
+        let start = Instant::now();
+        loop {
+            let routes = sh_ok(&mut ag, "ip route show");
+            if routes.contains(&want) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(60),
+                "{whose}: no direct route to {name} ({want}). \
+                 autoDirectNodeRoutes did not install the remote pod CIDR:\n{routes}"
+            );
+            std::thread::sleep(Duration::from_secs(2));
+        }
     }
     eprintln!("{whose}: remote pod CIDRs are direct node routes");
 }

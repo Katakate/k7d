@@ -15,7 +15,7 @@
 
 use std::fs;
 use std::io::Write as _;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -31,8 +31,8 @@ pub const DEFAULT_ROOT: &str = "/var/lib/k7d/disks/snapshots";
 pub const SANDBOX_BUDGET_ENV: &str = "K7D_SNAPSHOT_SANDBOX_BUDGET_BYTES";
 /// Env var overriding the per-node budget, in bytes.
 pub const NODE_BUDGET_ENV: &str = "K7D_SNAPSHOT_NODE_BUDGET_BYTES";
-/// Default per-sandbox budget: 16 GiB.
-pub const DEFAULT_SANDBOX_BUDGET: u64 = 16 << 30;
+/// Default per-sandbox budget: 32 GiB, two snapshots of a 10 GiB sandbox.
+pub const DEFAULT_SANDBOX_BUDGET: u64 = 32 << 30;
 /// Default per-node budget: 64 GiB.
 pub const DEFAULT_NODE_BUDGET: u64 = 64 << 30;
 /// The record inside each snapshot directory.
@@ -101,8 +101,8 @@ impl SnapshotStore {
         Ok(dir)
     }
 
-    /// Remove what dead daemons left behind: staging directories, live
-    /// bases, and fork disk copies inside snapshots. Every such name
+    /// Remove what dead daemons left behind: staging directories, partly
+    /// deleted snapshots, live bases, and fork disk copies inside snapshots. Every such name
     /// carries the owning daemon's pid; another live daemon sharing
     /// the root (a test daemon beside the node's) is left alone.
     pub fn clean_stale(&self) -> Result<(), String> {
@@ -122,6 +122,12 @@ impl SnapshotStore {
                         stale(&bpath)?;
                     }
                 }
+            } else if validate_id(&name).is_ok()
+                && matches!(path.join(RECORD_FILE).try_exists(), Ok(false))
+            {
+                // `publish` renames a directory that has its record, so
+                // one without it is a delete that did not finish.
+                stale(&path)?;
             } else if !name.starts_with('.') {
                 let disks = path.join(DISKS_SUBDIR);
                 if disks.is_dir() {
@@ -219,11 +225,18 @@ impl SnapshotStore {
         Ok(dst)
     }
 
-    /// Remove a published snapshot's directory.
+    /// Remove a published snapshot's directory. It is renamed to a staging
+    /// name first, so a delete that stops part way is never listed and
+    /// [`Self::clean_stale`] finishes it.
     pub fn remove(&self, snapshot_id: &str) -> Result<(), String> {
         validate_id(snapshot_id)?;
         let dir = self.dir(snapshot_id);
-        fs::remove_dir_all(&dir).map_err(|e| format!("remove {}: {e}", dir.display()))
+        let gone = self.root.join(format!(
+            "{STAGING_PREFIX}{}-{snapshot_id}",
+            std::process::id()
+        ));
+        fs::rename(&dir, &gone).map_err(|e| format!("remove {}: {e}", dir.display()))?;
+        fs::remove_dir_all(&gone).map_err(|e| format!("remove {}: {e}", gone.display()))
     }
 
     /// The snapshot of `sandbox_id` named `name`, if one is published.
@@ -371,6 +384,31 @@ pub fn allocated_bytes(path: &Path) -> Result<u64, String> {
     Ok(total)
 }
 
+/// Directory of a pod's image slots in its shim's state directory, and
+/// of the copies a snapshot keeps of them.
+pub const IMAGE_SLOTS_SUBDIR: &str = "image-slots";
+
+/// Whether `path` is an image slot. The shim deletes its slots with the
+/// pod, so a snapshot needs its own copy. Images in the node's image
+/// cache stay where they are.
+#[must_use]
+pub fn is_image_slot(path: &Path) -> bool {
+    path.parent().and_then(Path::file_name) == Some(IMAGE_SLOTS_SUBDIR.as_ref())
+}
+
+/// Copy the image slot of device `index` into the snapshot directory
+/// `dir`. World-readable: a jailed Firecracker reads the copy.
+pub fn keep_image_slot(src: &Path, dir: &Path, index: usize) -> Result<PathBuf, String> {
+    let slots = dir.join(IMAGE_SLOTS_SUBDIR);
+    fs::create_dir_all(&slots).map_err(|e| format!("create {}: {e}", slots.display()))?;
+    let dst = slots.join(format!("slot-{index}.img"));
+    let _ = fs::remove_file(&dst);
+    k7d_bundle::reflink_or_copy(src, &dst)?;
+    fs::set_permissions(&dst, fs::Permissions::from_mode(0o644))
+        .map_err(|e| format!("chmod {}: {e}", dst.display()))?;
+    Ok(dst)
+}
+
 /// `FICLONE` `src` into a new file `dst`. Never a byte copy: a
 /// snapshot that silently cost a full disk write would blow the budget
 /// it was admitted under.
@@ -436,10 +474,29 @@ pub fn random_hex(n: usize) -> Result<String, String> {
     Ok(hex(&random_bytes(n)?))
 }
 
-/// `sha256:` plus 64 hex digits over every file under `dir` except
-/// [`RECORD_FILE`], in relative-path order. Each file contributes its
-/// path, a NUL, its length as a little-endian `u64`, then its bytes.
-/// The record is excluded because it stores this digest.
+/// Prefix of [`content_digest`]. rc1 and rc2 stored `sha256:` over the
+/// logical bytes. This prefix is a different format, so a stored rc1
+/// or rc2 digest does not compare equal to one computed now.
+pub const CONTENT_DIGEST_PREFIX: &str = "sha256-v2:";
+
+/// Block size of [`content_digest`]. An all-zero block is one marker
+/// whether the filesystem stored a hole or written zeros.
+const DIGEST_BLOCK: u64 = 1024 * 1024;
+
+/// [`CONTENT_DIGEST_PREFIX`] plus 64 hex digits over every file under
+/// `dir` except [`RECORD_FILE`], in relative-path order. The record is
+/// excluded because it stores this digest.
+///
+/// Each file contributes its relative path, a NUL, and its logical
+/// length as a little-endian `u64`, then one marker per
+/// [`DIGEST_BLOCK`] (the last block is shorter). A block whose bytes
+/// are all zero contributes a single `0` byte. Any other block
+/// contributes `1` and its logical bytes. A hole and a run of written
+/// zeros are the same bytes, so they hash the same. Extents are walked
+/// so a sparse scratch disk is not read or hashed as a solid run of
+/// zeros: that read made `sandbox_snapshot` outlive the caller's
+/// deadline, the snapshot object stayed empty, and the retries filled
+/// the per-sandbox budget.
 pub fn content_digest(dir: &Path) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let mut files = Vec::new();
@@ -447,16 +504,130 @@ pub fn content_digest(dir: &Path) -> Result<String, String> {
     files.retain(|rel| rel != RECORD_FILE);
     files.sort();
     let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; DIGEST_BLOCK as usize];
     for rel in &files {
-        let path = dir.join(rel);
-        let bytes = fs::read(&path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        hasher.update(rel.as_bytes());
-        hasher.update([0u8]);
-        hasher.update((bytes.len() as u64).to_le_bytes());
-        hasher.update(&bytes);
+        hash_file(&mut hasher, rel, &dir.join(rel), &mut buf)?;
     }
     let summed = hasher.finalize();
-    Ok(format!("sha256:{}", hex(summed.as_slice())))
+    Ok(format!("{CONTENT_DIGEST_PREFIX}{}", hex(summed.as_slice())))
+}
+
+/// Hash one snapshot file's logical bytes. See [`content_digest`].
+fn hash_file(
+    hasher: &mut sha2::Sha256,
+    rel: &str,
+    path: &Path,
+    buf: &mut [u8],
+) -> Result<(), String> {
+    use sha2::Digest;
+
+    let file = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let len = file
+        .metadata()
+        .map_err(|e| format!("stat {}: {e}", path.display()))?
+        .len();
+    hasher.update(rel.as_bytes());
+    hasher.update([0u8]);
+    hasher.update(len.to_le_bytes());
+    let mut pos = 0u64;
+    let fd = file.as_raw_fd();
+    while pos < len {
+        let end = (pos + DIGEST_BLOCK).min(len);
+        hash_block(hasher, &file, fd, pos, end, buf, path)?;
+        pos = end;
+    }
+    Ok(())
+}
+
+/// Hash `[start, end)` as one block. A hole and written zeros both
+/// contribute the zero marker.
+fn hash_block(
+    hasher: &mut sha2::Sha256,
+    file: &fs::File,
+    fd: i32,
+    start: u64,
+    end: u64,
+    buf: &mut [u8],
+    path: &Path,
+) -> Result<(), String> {
+    use sha2::Digest;
+    use std::os::unix::fs::FileExt;
+
+    let span =
+        usize::try_from(end - start).map_err(|e| format!("block at {start} does not fit: {e}"))?;
+    if span > buf.len() {
+        return Err(format!(
+            "block of {span} bytes exceeds the {}-byte digest buffer",
+            buf.len()
+        ));
+    }
+    let Some(data) = seek_extent(fd, start, libc::SEEK_DATA, path)? else {
+        hasher.update([0u8]);
+        return Ok(());
+    };
+    if data >= end {
+        hasher.update([0u8]);
+        return Ok(());
+    }
+    buf[..span].fill(0);
+    let mut pos = data;
+    let mut nonzero = false;
+    while pos < end {
+        let hole = seek_extent(fd, pos, libc::SEEK_HOLE, path)?
+            .unwrap_or(end)
+            .min(end);
+        if hole <= pos {
+            return Err(format!("extent walk stuck at {pos} in {}", path.display()));
+        }
+        let mut at = pos;
+        while at < hole {
+            let idx = usize::try_from(at - start)
+                .map_err(|e| format!("offset {at} does not fit: {e}"))?;
+            let want = ((hole - at) as usize).min(span - idx);
+            let n = file
+                .read_at(&mut buf[idx..idx + want], at)
+                .map_err(|e| format!("read {} at {at}: {e}", path.display()))?;
+            if n == 0 {
+                return Err(format!("short read of {} at {at}", path.display()));
+            }
+            if !nonzero && buf[idx..idx + n].iter().any(|b| *b != 0) {
+                nonzero = true;
+            }
+            at += n as u64;
+        }
+        pos = hole;
+        if pos >= end {
+            break;
+        }
+        match seek_extent(fd, pos, libc::SEEK_DATA, path)? {
+            Some(next) if next < end => pos = next,
+            _ => break,
+        }
+    }
+    if nonzero {
+        hasher.update([1u8]);
+        hasher.update(&buf[..span]);
+    } else {
+        hasher.update([0u8]);
+    }
+    Ok(())
+}
+
+/// `lseek` `SEEK_DATA` or `SEEK_HOLE`. `Ok(None)` is `ENXIO` (no such
+/// extent at or after `off`).
+fn seek_extent(fd: i32, off: u64, whence: i32, path: &Path) -> Result<Option<u64>, String> {
+    let pos = i64::try_from(off).map_err(|e| format!("offset {off} does not fit lseek: {e}"))?;
+    // SAFETY: `fd` is an open file this process owns. `lseek` does not
+    // dereference a userspace pointer.
+    let rc = unsafe { libc::lseek(fd, pos, whence) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ENXIO) {
+            return Ok(None);
+        }
+        return Err(format!("lseek {}: {err}", path.display()));
+    }
+    Ok(Some(rc as u64))
 }
 
 fn collect_files(root: &Path, dir: &Path, out: &mut Vec<String>) -> Result<(), String> {
@@ -651,6 +822,21 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A delete that removed the record first must not block new snapshots.
+    #[test]
+    fn clean_stale_finishes_a_partial_delete() {
+        let root = std::env::temp_dir().join(format!("k7d-partial-{}", random_hex(8).unwrap()));
+        let store = SnapshotStore::open(root.clone(), u64::MAX, u64::MAX).unwrap();
+        let partial = root.join("snap-00000000000000a1");
+        fs::create_dir_all(&partial).unwrap();
+        fs::write(partial.join("memory.bin"), b"ram").unwrap();
+        assert!(store.admit("sb-a", "n", 0).is_err());
+        store.clean_stale().unwrap();
+        assert!(!partial.exists());
+        store.admit("sb-a", "n", 0).unwrap();
+        fs::remove_dir_all(&root).unwrap();
+    }
+
     #[test]
     fn clean_stale_keeps_what_live_daemons_own() {
         let root = tmp_root("owners");
@@ -684,13 +870,117 @@ mod tests {
         fs::create_dir(staging.join(DISKS_SUBDIR)).unwrap();
         fs::write(staging.join(DISKS_SUBDIR).join("disk-0"), b"disk").unwrap();
         let digest = content_digest(&staging).unwrap();
-        assert!(digest.starts_with("sha256:"), "{digest}");
-        assert_eq!(digest.len(), "sha256:".len() + 64, "{digest}");
+        assert!(digest.starts_with(CONTENT_DIGEST_PREFIX), "{digest}");
+        assert!(!digest.starts_with("sha256:"), "{digest}");
+        assert_eq!(digest.len(), CONTENT_DIGEST_PREFIX.len() + 64, "{digest}");
         fs::write(staging.join(RECORD_FILE), b"ignored").unwrap();
         assert_eq!(content_digest(&staging).unwrap(), digest);
         fs::write(staging.join("memory.bin"), b"other").unwrap();
         assert_ne!(content_digest(&staging).unwrap(), digest);
         let _ = id;
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A multi-gigabyte hole must not be read. Hashing those zeros is
+    /// what pushed `sandbox_snapshot` past the caller's deadline.
+    #[test]
+    fn content_digest_skips_holes() {
+        use std::io::{Seek, SeekFrom, Write};
+
+        let root = tmp_root("digest-hole");
+        let store = SnapshotStore::open(root.clone(), u64::MAX, u64::MAX).unwrap();
+        let (_id, staging) = store.stage().unwrap();
+        let path = staging.join("disk.bin");
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        f.set_len(2 << 30).unwrap();
+        f.seek(SeekFrom::Start(100)).unwrap();
+        f.write_all(&[0xab]).unwrap();
+        drop(f);
+        let started = std::time::Instant::now();
+        let digest = content_digest(&staging).unwrap();
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "sparse digest took {:?}",
+            started.elapsed()
+        );
+        assert!(digest.starts_with(CONTENT_DIGEST_PREFIX), "{digest}");
+        let mut f = fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(SeekFrom::Start(100)).unwrap();
+        f.write_all(&[0xcd]).unwrap();
+        assert_ne!(content_digest(&staging).unwrap(), digest);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A hole and the same number of written zero bytes are the same
+    /// content, so they produce the same digest.
+    #[test]
+    fn content_digest_matches_a_hole_with_written_zeros() {
+        use std::io::{Seek, SeekFrom, Write};
+        use std::os::unix::fs::FileExt;
+        use std::os::unix::io::AsRawFd;
+
+        let root = tmp_root("digest-zeros");
+        let store = SnapshotStore::open(root.clone(), u64::MAX, u64::MAX).unwrap();
+        let (_id, staging) = store.stage().unwrap();
+        let hole_dir = staging.join("hole");
+        let zero_dir = staging.join("zero");
+        fs::create_dir(&hole_dir).unwrap();
+        fs::create_dir(&zero_dir).unwrap();
+        let payload = vec![0x11u8; 64];
+
+        let hole_path = hole_dir.join("disk.bin");
+        let mut hole = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&hole_path)
+            .unwrap();
+        hole.set_len(DIGEST_BLOCK * 2).unwrap();
+        hole.seek(SeekFrom::Start(DIGEST_BLOCK)).unwrap();
+        hole.write_all(&payload).unwrap();
+        let hole_data = seek_extent(hole.as_raw_fd(), 0, libc::SEEK_DATA, &hole_path)
+            .unwrap()
+            .expect("payload is stored");
+        assert_eq!(hole_data, DIGEST_BLOCK, "the first block must be a hole");
+
+        let zero_path = zero_dir.join("disk.bin");
+        let mut zero = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&zero_path)
+            .unwrap();
+        zero.write_all(&vec![0u8; DIGEST_BLOCK as usize]).unwrap();
+        zero.write_all(&payload).unwrap();
+        zero.set_len(DIGEST_BLOCK * 2).unwrap();
+        let zero_data = seek_extent(zero.as_raw_fd(), 0, libc::SEEK_DATA, &zero_path)
+            .unwrap()
+            .expect("written zeros are stored");
+        assert_eq!(
+            zero_data, 0,
+            "written zeros must stay a data extent, not a hole"
+        );
+        let mut probe = [0xffu8; 1];
+        zero.read_at(&mut probe, 0).unwrap();
+        assert_eq!(probe, [0], "the stored extent must read as zero");
+
+        let hole_digest = content_digest(&hole_dir).unwrap();
+        let zero_digest = content_digest(&zero_dir).unwrap();
+        assert_eq!(hole_digest, zero_digest);
+        assert!(
+            hole_digest.starts_with(CONTENT_DIGEST_PREFIX),
+            "{hole_digest}"
+        );
+        zero.seek(SeekFrom::Start(0)).unwrap();
+        zero.write_all(&[1u8]).unwrap();
+        assert_ne!(content_digest(&zero_dir).unwrap(), zero_digest);
         fs::remove_dir_all(root).unwrap();
     }
 

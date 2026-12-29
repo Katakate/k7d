@@ -3,7 +3,7 @@
 use std::io;
 use std::sync::{Arc, Mutex};
 
-use vm_superio::serial::NoEvents;
+use vm_superio::serial::{NoEvents, SerialState};
 use vm_superio::{Serial, Trigger};
 
 /// Serial interrupt trigger backed by an eventfd.
@@ -72,6 +72,26 @@ impl SerialDevice {
     pub fn with_trigger(trigger: SerialTrigger) -> Self {
         let serial = Serial::with_events(trigger, NoEvents, Vec::new());
         Self { serial }
+    }
+
+    /// Create the console of a restored guest: interrupts enabled and one
+    /// THRE interrupt raised.
+    ///
+    /// A snapshot drops the emulator and keeps the guest's 8250 driver.
+    /// A driver stopped in the middle of a console write waits for a
+    /// THRE interrupt that a fresh UART never raises, and it does not
+    /// enable the interrupt again. Its 4 KiB buffer fills, then the
+    /// agent blocks in `write(2)`, in this guest and in every fork of
+    /// it. A driver with nothing to send ignores the interrupt.
+    pub fn restored(trigger: SerialTrigger) -> io::Result<Self> {
+        let state = SerialState {
+            interrupt_enable: 0x07,         // received data, THRE, line status
+            interrupt_identification: 0x02, // THRE pending
+            ..SerialState::default()
+        };
+        let serial = Serial::from_state(&state, trigger, NoEvents, Vec::new())
+            .map_err(|e| io::Error::other(format!("restore COM1: {e:?}")))?;
+        Ok(Self { serial })
     }
 
     /// Read one byte at the given offset (guest IN instruction).
@@ -200,6 +220,24 @@ impl PipeSerialDevice {
     pub fn enqueue_input(&mut self, byte: u8) {
         self.serial.enqueue_raw_bytes(&[byte]).ok();
     }
+
+    /// Enable the RX interrupt a restored UART has forgotten.
+    ///
+    /// A snapshot keeps the guest's 8250 driver state and drops the
+    /// emulator. The new one comes up with IER 0, and
+    /// `enqueue_raw_bytes` only raises IRQ 3 when the received-data
+    /// bit is set. The guest already programmed that bit and will
+    /// not write it again, so a ping sits in the FIFO and the
+    /// helper's read never wakes. Linux enables RLSI with RDI when
+    /// it opens the port (`UART_IER_RLSI | UART_IER_RDI`).
+    pub fn enable_received_data_irq(&mut self) {
+        const IER_OFFSET: u8 = 1;
+        const UART_IER_RDI: u8 = 0x01;
+        const UART_IER_RLSI: u8 = 0x04;
+        self.serial
+            .write(IER_OFFSET, UART_IER_RDI | UART_IER_RLSI)
+            .ok();
+    }
 }
 
 impl Drop for PipeSerialDevice {
@@ -215,3 +253,34 @@ impl Drop for PipeSerialDevice {
 
 /// Shared handle to a pipe serial device.
 pub type SharedPipeSerialDevice = Arc<Mutex<PipeSerialDevice>>;
+
+#[cfg(test)]
+mod tests {
+    use super::{PipeSerialDevice, SerialDevice, SerialTrigger};
+    use std::sync::Arc;
+    use vmm_sys_util::eventfd::{EventFd, EFD_NONBLOCK};
+
+    /// What the 8250 driver does after a restore in the middle of a
+    /// console write: it takes the interrupt, reads IIR, sends the next
+    /// bytes and waits again. It never writes IER.
+    #[test]
+    fn restored_console_continues_an_interrupted_write() {
+        let evt = Arc::new(crate::fdutil::eventfd_cloexec(libc::EFD_NONBLOCK).unwrap());
+        let mut dev =
+            SerialDevice::restored(SerialTrigger::with_eventfd(Arc::clone(&evt))).unwrap();
+        for byte in *b"abc" {
+            assert_eq!(evt.read().expect("a THRE interrupt"), 1);
+            assert_eq!(dev.read(2) & 0x0f, 0x02, "IIR names THRE");
+            dev.write(0, byte);
+        }
+        assert_eq!(dev.output(), b"abc");
+    }
+
+    #[test]
+    fn restored_uart_enables_rx_irq() {
+        let (mut dev, _) = PipeSerialDevice::new().unwrap();
+        assert_eq!(dev.serial.read(1), 0, "a fresh UART has IER 0");
+        dev.enable_received_data_irq();
+        assert_eq!(dev.serial.read(1) & 0x05, 0x05);
+    }
+}

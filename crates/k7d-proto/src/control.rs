@@ -289,11 +289,14 @@ pub struct VmConfig {
     /// of running the guest at 1x.
     #[serde(default)]
     pub dilation: Option<u32>,
-    /// VMM engine. Omitted / `"native"` is the in-process KVM VMM;
-    /// `"firecracker"` is stock Firecracker under the stock jailer.
-    /// A Firecracker VM has no network, no disks
-    /// and no virtiofs — those fields are rejected rather than ignored.
-    #[serde(default)]
+    /// VMM engine for a new VM. Omitted is Firecracker: each VM gets
+    /// its own jail. `"native"` is the in-process KVM VMM, and only
+    /// when the caller sets it. Native keeps every VM of a host in one
+    /// process, which is one trust domain per host. Virtiofs is refused
+    /// on Firecracker. A sandbox record or a snapshot does not use this
+    /// default: an absent field there is still native, so a 0.11.0
+    /// native sandbox restores on native.
+    #[serde(default = "default_create_backend")]
     pub backend: Backend,
     /// Firecracker trees only, off by default: stage every fork child's
     /// `load.mem` as a hard link of the source's `restore-N.mem` instead
@@ -381,7 +384,7 @@ impl Default for VmConfig {
             pod_namespace: None,
             network: None,
             dilation: None,
-            backend: Backend::default(),
+            backend: default_create_backend(),
             fc_shared_load_mem: false,
             transport: Transport::default(),
         }
@@ -402,6 +405,22 @@ fn default_dilation_one() -> u32 {
 
 fn default_true() -> bool {
     true
+}
+
+/// Backend of a new VM when the caller omits the field.
+///
+/// Firecracker, because native is one trust domain per host. Persisted
+/// records use [`default_legacy_backend`], not this.
+fn default_create_backend() -> Backend {
+    Backend::Firecracker
+}
+
+/// Backend of a record that omits the field.
+///
+/// 0.11.0 sandboxes and snapshots, and any record written before the
+/// field existed, are native. A new create does not use this.
+fn default_legacy_backend() -> Backend {
+    Backend::Native
 }
 
 /// On-disk reattach record for one sandbox-carrying VM.
@@ -451,8 +470,10 @@ pub struct SandboxRecord {
     /// the Firecracker backend; those are native by definition.
     #[serde(default)]
     pub agent_endpoint: Option<AgentEndpoint>,
-    /// VMM engine this sandbox's VM runs on.
-    #[serde(default)]
+    /// VMM engine this sandbox's VM runs on. Absent on a 0.11.0 record,
+    /// and on any record written before the field existed: those VMs
+    /// are native. Not the create default.
+    #[serde(default = "default_legacy_backend")]
     pub backend: Backend,
     /// Unix timestamp of the `create_vm` that wrote this record.
     pub created_at_unix: u64,
@@ -718,9 +739,30 @@ pub enum Request {
         /// Kubernetes pod UID.
         #[serde(default)]
         pod_uid: Option<String>,
+        /// The pod, as the Kubernetes API returns it. k7d reads its probes
+        /// and its `metadata.uid`. Without it k7d runs `kubectl get pods`
+        /// on the node, which needs a kubeconfig that uid `k7d` can read.
+        #[serde(default)]
+        pod: Option<serde_json::Value>,
     },
     /// `resume_vm` addressed by sandbox.
     SandboxResume {
+        /// CRI sandbox identity.
+        #[serde(default)]
+        sandbox_id: Option<String>,
+        /// Kubernetes pod UID.
+        #[serde(default)]
+        pod_uid: Option<String>,
+    },
+    /// Give one sandbox its own kernel RNG state, `/etc/machine-id`,
+    /// and SSH host keys. The reply is sent after the guest has
+    /// finished. A second call does the work again; it does not replay
+    /// the first reply. `fork_vm` does not do this: a fork keeps the
+    /// source's RNG, machine id, and host keys until this op runs.
+    ///
+    /// Name the sandbox by exactly one of `sandbox_id` / `pod_uid`.
+    /// Refused while the sandbox is frozen.
+    SandboxPostFork {
         /// CRI sandbox identity.
         #[serde(default)]
         sandbox_id: Option<String>,
@@ -1105,6 +1147,79 @@ pub enum Request {
         #[serde(default)]
         config: Option<DilationPolicyConfig>,
     },
+    /// Resident memory, CPU time, and running or paused state of one
+    /// sandbox, or of every sandbox when both names are omitted.
+    ///
+    /// Name a sandbox by exactly one of `sandbox_id` or `pod_uid`.
+    /// Both set is an error. Neither set lists every VM that has a
+    /// sandbox id. An unknown id is an error. A VM with no sandbox id
+    /// is not a sandbox and is left out of the list.
+    Usage {
+        /// CRI sandbox id. `None` with `pod_uid` also `None` lists
+        /// every sandbox.
+        #[serde(default)]
+        sandbox_id: Option<String>,
+        /// Pod UID. Mutually exclusive with `sandbox_id`.
+        #[serde(default)]
+        pod_uid: Option<String>,
+    },
+    /// Copy a snapshot directory onto `dst`.
+    ///
+    /// `src` is one VM (`memory.bin` in the directory) or a cluster of
+    /// those, and it must sit in the snapshot store. `dst` must sit in
+    /// the staging directory. The source CPU profile and VMM version
+    /// are `host-stamp.json` in the snapshot. This daemon measures the
+    /// target. The copy is refused, before any payload byte is read,
+    /// unless both are AMD, the same family, the same `k7d-bundle`
+    /// profile, and the same `kvm:<api>` or `firecracker:<release>`.
+    /// The profile hash clears host APIC ids first. Only chunks the
+    /// destination lacks are written. Holes are not written.
+    ReplicateCopy {
+        /// Source snapshot directory, inside the snapshot store.
+        src: String,
+        /// Destination directory, inside the staging directory.
+        dst: String,
+    },
+    /// Copy `dir` into the snapshot store, one `snap-` id per VM.
+    ///
+    /// `dir` must sit in the staging directory. Same stamp refusal as
+    /// `replicate_copy`. A cluster is the same loop. A member that
+    /// fails removes the ids this call already published.
+    ReplicateRestore {
+        /// Source snapshot directory, VM or cluster, inside staging.
+        dir: String,
+    },
+    /// Fork each restored snapshot, in order.
+    ///
+    /// A cluster is this list. The first failure names the id and
+    /// stops the loop. `sandbox_id`, `pod_uid`, `pod_namespace`, and
+    /// `pod_netns` are the fork pod. They are passed through to
+    /// `fork_from_snapshot` the same way as the upgrade handoff, so
+    /// the fork is registered and `sandbox_post_fork` can name it.
+    /// Omit them and the fork is not registered. `sandbox_id` names
+    /// one snapshot, not a cluster. A caller that omits the four
+    /// fields still decodes: protocol 4 did not grow a new version.
+    /// A sandbox that already runs the fork of that snapshot for that
+    /// pod (its shim forked it at Create from
+    /// `k7.katakate.org/resume`) gets that VM back.
+    /// A sandbox that runs any other VM is refused.
+    ReplicateFork {
+        /// Snapshot ids from `replicate_restore`.
+        snapshot_ids: Vec<String>,
+        /// CRI sandbox identity of the fork pod. One snapshot only.
+        #[serde(default)]
+        sandbox_id: Option<String>,
+        /// Kubernetes pod UID of the fork pod.
+        #[serde(default)]
+        pod_uid: Option<String>,
+        /// Kubernetes namespace of the fork pod.
+        #[serde(default)]
+        pod_namespace: Option<String>,
+        /// CNI netns of the fork pod. A networked snapshot whose
+        /// source was attached to a pod netns must name one.
+        #[serde(default)]
+        pod_netns: Option<String>,
+    },
 }
 
 impl Request {
@@ -1135,6 +1250,7 @@ impl Request {
             Self::SandboxRollback { .. } => "sandbox_rollback",
             Self::SandboxPause { .. } => "sandbox_pause",
             Self::SandboxResume { .. } => "sandbox_resume",
+            Self::SandboxPostFork { .. } => "sandbox_post_fork",
             Self::WarpClock { .. } => "warp_clock",
             Self::SetDilation { .. } => "set_dilation",
             Self::AutoWarp { .. } => "auto_warp",
@@ -1161,6 +1277,10 @@ impl Request {
             Self::PoolStatus => "pool_status",
             Self::Doctor => "doctor",
             Self::SetDilationPolicy { .. } => "set_dilation_policy",
+            Self::Usage { .. } => "usage",
+            Self::ReplicateCopy { .. } => "replicate_copy",
+            Self::ReplicateRestore { .. } => "replicate_restore",
+            Self::ReplicateFork { .. } => "replicate_fork",
         }
     }
 
@@ -1183,6 +1303,7 @@ impl Request {
                 | Self::PoolStatus
                 | Self::SandboxSnapshotList { .. }
                 | Self::Doctor
+                | Self::Usage { .. }
         )
     }
 }
@@ -1228,8 +1349,9 @@ pub struct VmInfo {
     pub state: String,
     /// Caller-supplied sandbox identity, if any.
     pub sandbox_id: Option<String>,
-    /// VMM engine this VM runs on.
-    #[serde(default)]
+    /// VMM engine this VM runs on. Absent in a reply from a daemon that
+    /// predates the field: those VMs are native.
+    #[serde(default = "default_legacy_backend")]
     pub backend: Backend,
     /// Host pid of the jailed Firecracker process, and the uid and
     /// chroot it runs under. `None` for native VMs, whose VMM is the
@@ -1249,6 +1371,45 @@ pub struct JailInfo {
     pub uid: u32,
     /// Host path of the directory it sees as `/`.
     pub chroot: String,
+}
+
+/// Whether a sandbox's vCPUs are executing guest code.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SandboxRunState {
+    /// vCPUs are in guest code. Not paused.
+    Running,
+    /// vCPUs are parked (`sandbox_pause` or `pause_vm`).
+    Paused,
+}
+
+/// One sandbox's resident memory, CPU time, and run state.
+///
+/// `private_memory_bytes` is resident guest RAM that is not shared
+/// with a keyframe file. A cold boot is entirely private: its memfd
+/// is `MAP_SHARED`, and that sharing is not a keyframe.
+/// `shared_memory_bytes` is resident guest RAM still shared with a
+/// keyframe file. KSM pages are private here. They are shared with
+/// other processes, not with the keyframe.
+#[cfg_attr(feature = "schema", derive(schemars::JsonSchema))]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SandboxUsageInfo {
+    /// CRI sandbox id.
+    pub sandbox_id: String,
+    /// Pod UID, when the sandbox was created with one.
+    #[serde(default)]
+    pub pod_uid: Option<String>,
+    /// Daemon VM id.
+    pub vm_id: String,
+    /// Resident guest RAM not shared with a keyframe, in bytes.
+    pub private_memory_bytes: u64,
+    /// Resident guest RAM still shared with a keyframe, in bytes.
+    pub shared_memory_bytes: u64,
+    /// Cumulative vCPU utime+stime, in nanoseconds.
+    pub cpu_time_ns: u64,
+    /// `running` or `paused`.
+    pub state: SandboxRunState,
 }
 
 /// One native member's CPU sample, as reported by `tree_nodes`.
@@ -1357,8 +1518,9 @@ pub enum Response {
         /// daemon chose it (CHALLENGES #72).
         #[serde(default)]
         kernel: String,
-        /// VMM engine this VM runs on.
-        #[serde(default)]
+        /// VMM engine this VM runs on. Absent in a reply from a daemon
+        /// that predates the field: those VMs are native.
+        #[serde(default = "default_legacy_backend")]
         backend: Backend,
     },
     /// Reply to `list_vms`.
@@ -1400,8 +1562,9 @@ pub enum Response {
         /// dials. `None` only from a daemon without Firecracker support.
         #[serde(default)]
         agent_endpoint: Option<AgentEndpoint>,
-        /// VMM engine this sandbox's VM runs on.
-        #[serde(default)]
+        /// VMM engine this sandbox's VM runs on. Absent in a reply from
+        /// a daemon that predates the field: those VMs are native.
+        #[serde(default = "default_legacy_backend")]
         backend: Backend,
         /// The VM was paused by `sandbox_pause` (not `pause_vm`). The
         /// shim answers an exec liveness probe and fails other execs
@@ -1423,7 +1586,8 @@ pub enum Response {
         snapshot_id: String,
         /// Identity of the memory keyframe.
         keyframe_uuid: String,
-        /// `sha256:` plus 64 hex digits over the keyframe files.
+        /// `sha256-v2:` plus 64 hex digits over the keyframe files.
+        /// rc1 and rc2 stored `sha256:`, which is not this format.
         content_digest: String,
         /// This call dropped live agent sessions. True for a native
         /// snapshot, which restore-swaps the VM onto the new keyframe.
@@ -1483,6 +1647,30 @@ pub enum Response {
         vm_id: String,
         /// Whether it is paused now.
         frozen: bool,
+    },
+    /// Reply to `sandbox_post_fork`, after the guest has finished.
+    SandboxPostFork {
+        /// The sandbox.
+        sandbox_id: String,
+        /// Its VM.
+        vm_id: String,
+        /// The CRNG was re-keyed from host entropy.
+        reseeded: bool,
+        /// Hostname set by this call. Empty: this op does not rename.
+        hostname: String,
+        /// The new `/etc/machine-id`, without the trailing newline.
+        machine_id: String,
+        /// Host key files regenerated. Empty when the guest has none.
+        ssh_host_keys: Vec<String>,
+        /// `post-fork.d` scripts that ran, in order.
+        hooks: Vec<String>,
+        /// Interfaces a gratuitous ARP went out on.
+        garp: Vec<String>,
+    },
+    /// Reply to `usage`. Rows are ordered by `sandbox_id`.
+    SandboxUsage {
+        /// One row per sandbox. Empty when the daemon has none.
+        sandboxes: Vec<SandboxUsageInfo>,
     },
     /// Reply to `fork_vm`.
     VmForked {
@@ -1807,6 +1995,27 @@ pub enum Response {
         /// One line per check (`ok`/`FAIL` + name + detail).
         details: Vec<String>,
     },
+    /// Reply to `replicate_copy`.
+    ReplicateCopied {
+        /// Bytes written.
+        sent: u64,
+        /// Bytes already on the target, or extents that still match.
+        skipped: u64,
+        /// Logical hole bytes that were not written.
+        holes: u64,
+        /// VM directories. One for a VM, one per member for a cluster.
+        members: u64,
+    },
+    /// Reply to `replicate_restore`.
+    ReplicateRestored {
+        /// One id per VM, in member order.
+        snapshot_ids: Vec<String>,
+    },
+    /// Reply to `replicate_fork`.
+    ReplicateForked {
+        /// New VM ids, in the same order as `snapshot_ids`.
+        vm_ids: Vec<String>,
+    },
     /// Generic success (e.g. `stop_vm`).
     Ok,
     /// Any failure. Never silently swallowed.
@@ -2006,5 +2215,48 @@ mod tests {
         assert!(err.contains(&ahead.to_string()), "{err}");
         handle.join().expect("peer");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn replicate_fork_without_sandbox_fields_still_decodes() {
+        let raw = r#"{"op":"replicate_fork","snapshot_ids":["snap-aa"]}"#;
+        let req: Request = serde_json::from_str(raw).expect("old replicate_fork");
+        match req {
+            Request::ReplicateFork {
+                snapshot_ids,
+                sandbox_id,
+                pod_uid,
+                pod_namespace,
+                pod_netns,
+            } => {
+                assert_eq!(snapshot_ids, ["snap-aa"]);
+                assert!(sandbox_id.is_none());
+                assert!(pod_uid.is_none());
+                assert!(pod_namespace.is_none());
+                assert!(pod_netns.is_none());
+            }
+            other => panic!("decoded as {other:?}"),
+        }
+    }
+
+    #[test]
+    fn replicate_fork_passes_sandbox_identity() {
+        let raw = r#"{"op":"replicate_fork","snapshot_ids":["snap-aa"],"sandbox_id":"sandbox-1","pod_uid":"pod-uid-1","pod_namespace":"labs","pod_netns":"/var/run/netns/fork-1"}"#;
+        let req: Request = serde_json::from_str(raw).expect("replicate_fork");
+        match req {
+            Request::ReplicateFork {
+                sandbox_id,
+                pod_uid,
+                pod_namespace,
+                pod_netns,
+                ..
+            } => {
+                assert_eq!(sandbox_id.as_deref(), Some("sandbox-1"));
+                assert_eq!(pod_uid.as_deref(), Some("pod-uid-1"));
+                assert_eq!(pod_namespace.as_deref(), Some("labs"));
+                assert_eq!(pod_netns.as_deref(), Some("/var/run/netns/fork-1"));
+            }
+            other => panic!("decoded as {other:?}"),
+        }
     }
 }

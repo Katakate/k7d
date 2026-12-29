@@ -26,6 +26,7 @@
 
 mod common;
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -34,6 +35,7 @@ use k7d::control::{
     BlockDeviceConfig, Client, NetConfig, Request, Response, ShareConfig, VmConfig,
 };
 use k7d::doctor::{capbnd_of, EXPECTED_CAPBND};
+use k7d::guest::Backend;
 
 /// Transient unit name. One at a time: the suite runs with
 /// `--test-threads=1`, and a second pair would fight over the unit.
@@ -202,7 +204,7 @@ fn journal_since(since: &str) -> String {
 /// test that begins in the same second as the previous one's *deliberate*
 /// `killed by signal 9` reads that kill as its own — which is what the
 /// restart test failed on, intermittently, and only when the node was
-/// loaded enough for the two to land together. Scoping by cursor removes
+/// loaded enough for the two to land together. Scoping by journal mark removes
 /// the whole class rather than widening a sleep.
 fn journal_cursor() -> String {
     let out = Command::new("journalctl")
@@ -215,7 +217,7 @@ fn journal_cursor() -> String {
         .unwrap_or_default()
 }
 
-/// The unit's journal strictly after `cursor`. An empty cursor is a unit
+/// The unit's journal strictly after the mark. An empty mark is a unit
 /// that has never logged, where everything is after it.
 fn journal_after(cursor: &str) -> String {
     if cursor.is_empty() {
@@ -770,6 +772,7 @@ fn await_gone(pid: u32, why: &str) {
 /// entry. A re-adoption that lost a handle would leak exactly here.
 #[test]
 fn test_a_standalone_firecracker_sandbox_survives_a_vm_broker_kill() {
+    common::ensure_firecracker_installed();
     let pair = start_pair_with_restart();
     let cursor = journal_cursor();
     let uds_timeout = Duration::from_secs(90);
@@ -799,6 +802,7 @@ fn test_a_standalone_firecracker_sandbox_survives_a_vm_broker_kill() {
         &pair,
         VmConfig {
             sandbox_id: Some("privsep-native".to_string()),
+            backend: Backend::Native,
             ..VmConfig::default()
         },
         "the native VM",
@@ -1198,6 +1202,9 @@ fn test_a_share_outside_the_allowlist_is_refused_at_create() {
                     guest_mount: "/mnt/etc".to_string(),
                     readonly: true,
                 }],
+                // The refusal this test wants is the allowlist, which
+                // names virtiofs[0]. Firecracker refuses virtiofs first.
+                backend: Backend::Native,
                 ..VmConfig::default()
             },
         },
@@ -1295,6 +1302,7 @@ fn test_a_native_vm_boots_under_the_split_with_a_share_a_disk_and_a_bridge() {
                     vm_index: None,
                     pod_netns: None,
                 }),
+                backend: Backend::Native,
                 ..VmConfig::default()
             },
         },
@@ -1455,6 +1463,7 @@ fn test_the_delegated_cgroup_is_the_vm_brokers_and_the_jailers_is_not() {
 ///   dials it from outside the pair.
 #[test]
 fn test_a_firecracker_vm_boots_and_forks_under_the_split() {
+    common::ensure_firecracker_installed();
     let pair = start_pair();
     let response = call(
         &pair,
@@ -1600,6 +1609,7 @@ fn test_a_firecracker_vm_boots_and_forks_under_the_split() {
 #[test]
 fn test_a_shared_load_mem_fork_child_maps_the_parents_point_under_the_split() {
     use std::os::unix::fs::MetadataExt;
+    common::ensure_firecracker_installed();
     let pair = start_pair();
     let (vm_id, uds) = match call(
         &pair,
@@ -1838,6 +1848,7 @@ fn create_bridged_disk(pair: &SplitPair, cluster: &str, idx: u32, disk: &Path) -
                     vm_index: Some(idx),
                     pod_netns: None,
                 }),
+                backend: Backend::Native,
                 ..VmConfig::default()
             },
         },
@@ -2095,6 +2106,215 @@ fn test_adopted_disk_pins_release_on_root_prune() {
             other => panic!("expected no-such-VM after root prune, got {other:?}"),
         }
     }
+}
+
+/// A pod netns with an `eth0` address, the minimum CNI hands the daemon.
+/// Split rollback parks the live TAP inside this namespace (issue 376)
+/// and then has to reuse `vm_index` 0 (issue 390).
+struct PodNetns {
+    name: String,
+    host_veth: String,
+    path: PathBuf,
+}
+
+impl PodNetns {
+    fn new(tag: &str) -> Self {
+        let n = std::process::id() % 1_000_000;
+        let name = format!("k7{tag}{n}");
+        let host_veth = format!("k7v{n}");
+        let peer = format!("k7e{n}");
+        let _ = Command::new("ip").args(["netns", "del", &name]).output();
+        let _ = Command::new("ip")
+            .args(["link", "del", &host_veth])
+            .output();
+        let add = Command::new("ip")
+            .args(["netns", "add", &name])
+            .output()
+            .expect("ip netns add");
+        assert!(
+            add.status.success(),
+            "ip netns add {name}: {}",
+            String::from_utf8_lossy(&add.stderr)
+        );
+        let path = ["/run/netns", "/var/run/netns"]
+            .into_iter()
+            .map(|root| PathBuf::from(root).join(&name))
+            .find(|p| p.exists())
+            .expect("ip netns add created no netns file");
+        let veth = Command::new("ip")
+            .args([
+                "link", "add", &host_veth, "type", "veth", "peer", "name", &peer,
+            ])
+            .output()
+            .expect("ip link add veth");
+        assert!(
+            veth.status.success(),
+            "veth: {}",
+            String::from_utf8_lossy(&veth.stderr)
+        );
+        for args in [
+            vec!["link", "set", &peer, "netns", &name],
+            vec![
+                "netns", "exec", &name, "ip", "link", "set", &peer, "name", "eth0",
+            ],
+            vec!["netns", "exec", &name, "ip", "link", "set", "lo", "up"],
+            vec![
+                "netns",
+                "exec",
+                &name,
+                "ip",
+                "addr",
+                "add",
+                "10.42.0.50/24",
+                "dev",
+                "eth0",
+            ],
+            vec!["netns", "exec", &name, "ip", "link", "set", "eth0", "up"],
+        ] {
+            let out = Command::new("ip").args(&args).output().expect("ip");
+            assert!(
+                out.status.success(),
+                "ip {}: {}",
+                args.join(" "),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        Self {
+            name,
+            host_veth,
+            path,
+        }
+    }
+}
+
+impl Drop for PodNetns {
+    fn drop(&mut self) {
+        let _ = Command::new("ip")
+            .args(["netns", "del", &self.name])
+            .output();
+        let _ = Command::new("ip")
+            .args(["link", "del", &self.host_veth])
+            .output();
+    }
+}
+
+fn pod_ifaces(netns: &Path) -> Vec<String> {
+    let out = Command::new("nsenter")
+        .args([
+            &format!("--net={}", netns.display()),
+            "ip",
+            "-o",
+            "link",
+            "show",
+        ])
+        .output()
+        .expect("ip link show");
+    assert!(
+        out.status.success(),
+        "ip link show: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .filter_map(|line| {
+            let rest = line.split_once(": ")?.1;
+            Some(rest.split([':', '@']).next()?.trim().to_string())
+        })
+        .collect()
+}
+
+/// Split-mode Firecracker rollback must reuse `vm_index` 0.
+///
+/// The node broker still held the index after the TAP was only
+/// disarmed, so `add_taps_at` answered "vm_index 0 already allocated"
+/// and the sandbox never rolled back (issue 390). The unsplit suite
+/// never sees that map. The TAP is in a pod netns, which is where the
+/// k7 lane parks it.
+#[test]
+fn test_fc_rollback_reuses_vm_index_under_privsep() {
+    common::ensure_firecracker_installed();
+    let pod = PodNetns::new("rb");
+    let snaps = PathBuf::from(format!(
+        "{}/test-snapshots-privsep-rb-{}",
+        k7d::disks::DISKS_DIR,
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&snaps);
+    std::fs::create_dir_all(&snaps).expect("snapshot root");
+    chown_to(&snaps, passwd_uid("k7d"));
+    let pair = start_pair_with(&[(
+        "K7D_SNAPSHOT_ROOT",
+        snaps.to_str().expect("utf8 snapshot root"),
+    )]);
+    let sandbox = format!("sb-rb-{}", std::process::id());
+    let cluster = format!("r{}", std::process::id() % 9_999_999);
+    let vm_id = match call(
+        &pair,
+        &Request::CreateVm {
+            config: VmConfig {
+                backend: Backend::Firecracker,
+                memory_mb: 256,
+                sandbox_id: Some(sandbox.clone()),
+                pod_uid: None,
+                scratch_size_bytes: Some(64 << 20),
+                network: Some(NetConfig {
+                    cluster_id: cluster,
+                    vm_index: Some(0),
+                    pod_netns: Some(pod.path.to_string_lossy().into_owned()),
+                }),
+                ..VmConfig::default()
+            },
+        },
+    ) {
+        Response::VmCreated { vm_id, .. } => vm_id,
+        other => panic!("create_vm: {other:?}\n{}", journal()),
+    };
+
+    let snap_id = match call(
+        &pair,
+        &Request::SandboxSnapshot {
+            sandbox_id: Some(sandbox.clone()),
+            pod_uid: None,
+            name: "clean".into(),
+            labels: BTreeMap::new(),
+            if_name_exists: None,
+        },
+    ) {
+        Response::SnapshotTaken { snapshot_id, .. } => snapshot_id,
+        other => panic!("sandbox_snapshot: {other:?}\n{}", journal()),
+    };
+
+    let rollback = |pair: &SplitPair| match call(
+        pair,
+        &Request::SandboxRollback {
+            sandbox_id: Some(sandbox.clone()),
+            pod_uid: None,
+            snapshot_id: snap_id.clone(),
+        },
+    ) {
+        Response::SandboxRolledBack { vm_id: rolled, .. } => {
+            assert_eq!(rolled, vm_id, "rollback stays on the same VM id");
+        }
+        other => panic!("sandbox_rollback: {other:?}\n{}", journal()),
+    };
+    rollback(&pair);
+    rollback(&pair);
+    let ifaces = pod_ifaces(&pod.path);
+    assert!(
+        ifaces.iter().all(|n| !n.starts_with("k7a")),
+        "parked TAP left behind: {ifaces:?}"
+    );
+    let taps: Vec<_> = ifaces
+        .iter()
+        .filter(|n| !matches!(n.as_str(), "lo" | "eth0" | "k7-podbr0"))
+        .collect();
+    assert_eq!(taps.len(), 1, "expected one TAP, got {ifaces:?}");
+
+    assert!(matches!(
+        call(&pair, &Request::StopVm { vm_id }),
+        Response::Ok
+    ));
+    let _ = std::fs::remove_dir_all(&snaps);
 }
 
 fn cgroup_of(pid: u32) -> String {

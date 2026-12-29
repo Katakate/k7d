@@ -1,9 +1,11 @@
 //! Host-side agent client — vsock or serial transport.
 
+use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::io::FromRawFd;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -107,6 +109,63 @@ pub(crate) fn agent_token_path(cid: u64) -> PathBuf {
 /// it and authenticates. Not deleted on VM drop: a fork source's husk
 /// is dropped after the restored VM has reused the CID.
 pub(crate) fn write_agent_token_file(cid: u64, token: &str) -> io::Result<()> {
+    write_token_file(&agent_token_path(cid), token)
+}
+
+/// Token file for a Firecracker agent socket.
+///
+/// Native guests are keyed by host vsock CID. Every Firecracker guest
+/// is CID 3 inside its own VM, so the host key is the published UDS
+/// path. A `/proc/self/fd/N` magic link is not a key: that number is
+/// reused, and a stale file would authenticate the next VM with the
+/// previous guest's token.
+pub(crate) fn fc_agent_token_path(uds: &Path) -> PathBuf {
+    Path::new(AGENT_TOKEN_DIR).join(format!(
+        "fc-{:016x}",
+        fnv1a64(uds.as_os_str().as_encoded_bytes())
+    ))
+}
+
+/// Write `token` for the published Firecracker vsock UDS. A later
+/// [`AgentClient::connect_fc_uds`] on that path presents it. Skips a
+/// `/proc` magic link; the daemon dials that itself and authenticates
+/// from the VM record.
+pub(crate) fn write_fc_agent_token_file(uds: &Path, token: &str) -> io::Result<()> {
+    if uds.starts_with("/proc/") {
+        return Ok(());
+    }
+    write_token_file(&fc_agent_token_path(uds), token)
+}
+
+/// Remove the token file for a published Firecracker vsock UDS.
+///
+/// The key is the socket path, which a later VM can publish again
+/// (a sandbox recreated under the same name, or a restore onto the
+/// old path). Leaving the file makes `connect_fc_uds` present the
+/// previous guest's token. A `/proc` magic link is not a key. Missing
+/// is success: teardown and a failed create both call this, and the
+/// file is only written once a token was stored.
+pub(crate) fn remove_fc_agent_token_file(uds: &Path) -> io::Result<()> {
+    if uds.starts_with("/proc/") {
+        return Ok(());
+    }
+    match std::fs::remove_file(fc_agent_token_path(uds)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
+
+fn write_token_file(path: &Path, token: &str) -> io::Result<()> {
     if !is_agent_token(token) {
         return Err(io::Error::other(
             "agent token is not 32-128 even hex digits",
@@ -126,14 +185,13 @@ pub(crate) fn write_agent_token_file(cid: u64, token: &str) -> io::Result<()> {
         std::fs::create_dir_all(dir)?;
     }
     set_mode(dir, 0o700)?;
-    let path = agent_token_path(cid);
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, format!("{token}\n"))?;
     set_mode(&tmp, 0o600)?;
     if root {
         crate::broker::chown_agent_token_to_vm_broker(&tmp).map_err(io::Error::other)?;
     }
-    std::fs::rename(&tmp, &path)?;
+    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 
@@ -145,7 +203,18 @@ fn set_mode(path: &Path, mode: u32) -> io::Result<()> {
 }
 
 pub(crate) fn read_agent_token_file(cid: u64) -> Option<String> {
-    let text = std::fs::read_to_string(agent_token_path(cid)).ok()?;
+    read_token_file(&agent_token_path(cid))
+}
+
+pub(crate) fn read_fc_agent_token_file(uds: &Path) -> Option<String> {
+    if uds.starts_with("/proc/") {
+        return None;
+    }
+    read_token_file(&fc_agent_token_path(uds))
+}
+
+fn read_token_file(path: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
     let token = text.trim();
     if is_agent_token(token) {
         Some(token.to_ascii_lowercase())
@@ -332,6 +401,19 @@ pub struct AgentClient {
     /// Token this connection authenticated with, re-sent when an FC
     /// vsock proxy is redialled. See [`Self::authenticate`].
     token: Option<String>,
+}
+
+/// The agent parsed our request and refused it. Dialing again will
+/// not make the token match.
+fn auth_refusal(err: &AgentError) -> bool {
+    match err {
+        AgentError::Remote(message) => {
+            message.contains("agent refused")
+                || message.contains("authentication required")
+                || message.contains("agent token")
+        }
+        _ => false,
+    }
 }
 
 impl AgentClient {
@@ -537,6 +619,9 @@ impl AgentClient {
         loop {
             match Self::try_fc_uds_connect(uds_path, port) {
                 Ok(client) => return Ok(client),
+                // The socket is up and the agent answered. Retrying a
+                // refused token for the whole deadline just hides it.
+                Err(e) if auth_refusal(&e) => return Err(e),
                 Err(_) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -587,7 +672,7 @@ impl AgentClient {
 
         let read_file = std::fs::File::from(std::os::unix::io::OwnedFd::from(stream));
         let write_file = read_file.try_clone()?;
-        Ok(Self {
+        let mut client = Self {
             transport: Transport::FcUds {
                 read_file,
                 write_file,
@@ -598,7 +683,17 @@ impl AgentClient {
             fc_reconnects: 0,
             token: None,
             request_timeout: DEFAULT_REQUEST_TIMEOUT,
-        })
+        };
+        // A guest that `post_fork` already rotated, or that was booted
+        // with `k7d.agent_token=`, refuses the next connection until
+        // this. No file means the agent is still open.
+        if let Some(token) = read_fc_agent_token_file(uds_path) {
+            // A snapshot can swallow the answer. The caller dials again.
+            client.request_timeout = Duration::from_secs(2);
+            client.authenticate(&token)?;
+            client.request_timeout = DEFAULT_REQUEST_TIMEOUT;
+        }
+        Ok(client)
     }
 
     /// Redial an FC vsock proxy in place. `None` for other transports.
@@ -784,13 +879,30 @@ impl AgentClient {
         Ok(report)
     }
 
+    /// Token this connection last presented or rotated to.
+    #[must_use]
+    pub fn token(&self) -> Option<&str> {
+        self.token.as_deref()
+    }
+
     fn rotate_after_post_fork(&mut self) -> Result<(), AgentError> {
         let token = new_agent_token()?;
         self.rotate_token(&token)?;
         if let Some(cid) = self.vsock_cid() {
             write_agent_token_file(cid, &token).map_err(AgentError::Io)?;
         }
+        if let Some(path) = self.fc_uds_path() {
+            let path = path.to_path_buf();
+            write_fc_agent_token_file(&path, &token).map_err(AgentError::Io)?;
+        }
         Ok(())
+    }
+
+    fn fc_uds_path(&self) -> Option<&Path> {
+        match &self.transport {
+            Transport::FcUds { uds_path, .. } => Some(uds_path),
+            _ => None,
+        }
     }
 
     /// Replace the guest's agent token. The connection this is called
@@ -1152,14 +1264,106 @@ impl AgentClient {
         rows: u16,
         cols: u16,
     ) -> Result<PtyExecSession, AgentError> {
-        let client = Self::connect_endpoint(endpoint, timeout)?;
+        Self::streaming_exec(
+            endpoint,
+            timeout,
+            &Request::ContainerExecPty {
+                name: name.to_string(),
+                id: exec_id.to_string(),
+                args: args.iter().copied().map(String::from).collect(),
+                term: term.to_string(),
+                rows,
+                cols,
+                tty: true,
+                resume: None,
+            },
+        )
+    }
+
+    /// Like [`Self::connect_pty_exec`], with three pipes instead of a
+    /// terminal: every byte passes unchanged, stderr stays separate, and
+    /// [`PtyExecWriter::send_eof`] closes the command's stdin. The session
+    /// connects again when a snapshot cuts it, and the command goes on.
+    pub fn connect_pipe_exec(
+        endpoint: &crate::guest::AgentEndpoint,
+        timeout: Duration,
+        name: &str,
+        args: &[String],
+    ) -> Result<PtyExecSession, AgentError> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let next = NEXT.fetch_add(1, Ordering::Relaxed);
+        Self::streaming_exec(
+            endpoint,
+            timeout,
+            &Request::ContainerExecPty {
+                name: name.to_string(),
+                id: format!("{nanos:x}-{:x}-{next:x}", std::process::id()),
+                args: args.to_vec(),
+                term: String::new(),
+                rows: 0,
+                cols: 0,
+                tty: false,
+                resume: None,
+            },
+        )
+    }
+
+    fn streaming_exec(
+        endpoint: &crate::guest::AgentEndpoint,
+        timeout: Duration,
+        req: &Request,
+    ) -> Result<PtyExecSession, AgentError> {
+        // The agent starts a command without a terminal only once for one
+        // id, so that request can be sent again.
+        let again = matches!(req, Request::ContainerExecPty { tty: false, .. });
+        let deadline = Instant::now() + timeout;
+        let (read, write, pending, received) = loop {
+            match Self::streaming_dial(endpoint, deadline, req, again) {
+                Err(AgentError::Io(_) | AgentError::Timeout)
+                    if again && Instant::now() < deadline =>
+                {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                other => break other?,
+            }
+        };
+        Ok(PtyExecSession {
+            read,
+            pending,
+            received: 0,
+            again: received.map(|_| (endpoint.clone(), req.clone())),
+            writer: PtyExecWriter {
+                write: Arc::new(Mutex::new(ExecWire {
+                    file: Some(write),
+                    resumes: received.is_some(),
+                    ..ExecWire::default()
+                })),
+            },
+        })
+    }
+
+    /// One connection for a streaming exec, after its handshake: the two
+    /// halves, bytes that came with the answer, and the agent's count of
+    /// client messages.
+    fn streaming_dial(
+        endpoint: &crate::guest::AgentEndpoint,
+        deadline: Instant,
+        req: &Request,
+        probe: bool,
+    ) -> Result<(std::fs::File, std::fs::File, Vec<u8>, Option<u64>), AgentError> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let client = Self::connect_endpoint(endpoint, left)?;
         let (Transport::Vsock {
-            read_file,
+            mut read_file,
             mut write_file,
             ..
         }
         | Transport::FcUds {
-            read_file,
+            mut read_file,
             mut write_file,
             ..
         }) = client.transport
@@ -1168,32 +1372,26 @@ impl AgentClient {
                 "PTY exec requires a socket transport".to_string(),
             ));
         };
-
-        let req = Request::ContainerExecPty {
-            name: name.to_string(),
-            id: exec_id.to_string(),
-            args: args.iter().copied().map(String::from).collect(),
-            term: term.to_string(),
-            rows,
-            cols,
-        };
-        let mut json = serde_json::to_string(&req)?;
+        let mut json = serde_json::to_string(req)?;
         json.push('\n');
         write_file.write_all(json.as_bytes())?;
-
-        let mut session = PtyExecSession {
-            read: read_file,
-            pending: Vec::new(),
-            writer: PtyExecWriter {
-                write: Arc::new(Mutex::new(write_file)),
-            },
-        };
-        let line = session.read_line()?;
-        match serde_json::from_str::<AgentResponse>(line.trim())? {
-            AgentResponse::ContainerExecPtyResult { ok: true, .. } => Ok(session),
-            AgentResponse::ContainerExecPtyResult { ok: false, error } => {
-                Err(AgentError::Remote(error))
+        let mut pending = Vec::new();
+        // The socket's own receive timeout is one second.
+        let line = loop {
+            match read_stream_line(&mut read_file, &mut pending) {
+                Err(AgentError::Timeout) if Instant::now() < deadline => {
+                    if probe {
+                        write_file.write_all(b"\n")?;
+                    }
+                }
+                other => break other?,
             }
+        };
+        match serde_json::from_str::<AgentResponse>(line.trim())? {
+            AgentResponse::ContainerExecPtyResult {
+                ok: true, received, ..
+            } => Ok((read_file, write_file, pending, received)),
+            AgentResponse::ContainerExecPtyResult { error, .. } => Err(AgentError::Remote(error)),
             _ => Err(AgentError::UnexpectedResponse),
         }
     }
@@ -1233,8 +1431,10 @@ impl AgentClient {
 /// Event streamed from a PTY exec session.
 #[derive(Debug)]
 pub enum PtyEvent {
-    /// Bytes the exec process wrote to its terminal.
+    /// Bytes the exec process wrote to its terminal, or to stdout.
     Stdout(Vec<u8>),
+    /// Bytes on stderr. Only without a terminal.
+    Stderr(Vec<u8>),
     /// The exec process exited (128+signal for signal deaths). Final
     /// event — the agent sends nothing after it.
     Exit(i32),
@@ -1245,16 +1445,60 @@ pub enum PtyEvent {
 /// while the bridge thread pumps stdin.
 #[derive(Clone)]
 pub struct PtyExecWriter {
-    write: Arc<Mutex<std::fs::File>>,
+    write: Arc<Mutex<ExecWire>>,
+}
+
+/// More than the sockets between k7d and the agent can hold.
+const KEPT_BYTES: usize = 1 << 20;
+/// How long a cut session tries to connect again.
+const RESUME_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// The way to the agent, and the last messages for the next connection.
+#[derive(Default)]
+struct ExecWire {
+    /// `None` while the session has no connection.
+    file: Option<std::fs::File>,
+    resumes: bool,
+    closed: bool,
+    sent: u64,
+    kept: VecDeque<String>,
+    kept_bytes: usize,
+}
+
+impl ExecWire {
+    fn write(&mut self, line: &str) -> io::Result<()> {
+        match &mut self.file {
+            Some(file) => file.write_all(line.as_bytes()),
+            None => Err(io::ErrorKind::NotConnected.into()),
+        }
+    }
 }
 
 impl PtyExecWriter {
     fn send_value(&self, value: &impl serde::Serialize) -> Result<(), AgentError> {
         let mut s = serde_json::to_string(value)?;
         s.push('\n');
-        let mut w = self.write.lock().unwrap();
-        w.write_all(s.as_bytes())?;
-        w.flush()?;
+        let mut wire = self.write.lock().unwrap();
+        if !wire.resumes {
+            return Ok(wire.write(&s)?);
+        }
+        while wire.file.is_none() && !wire.closed {
+            drop(wire);
+            std::thread::sleep(Duration::from_millis(10));
+            wire = self.write.lock().unwrap();
+        }
+        if wire.closed {
+            return Err(AgentError::Io(io::ErrorKind::NotConnected.into()));
+        }
+        if wire.write(&s).is_err() {
+            wire.file = None; // The next connection gets the message.
+        }
+        wire.sent += 1;
+        wire.kept_bytes += s.len();
+        wire.kept.push_back(s);
+        while wire.kept_bytes > KEPT_BYTES {
+            wire.kept_bytes -= wire.kept.pop_front().map_or(0, |l| l.len());
+        }
         Ok(())
     }
 
@@ -1287,6 +1531,20 @@ pub struct PtyExecSession {
     /// a read timeout fires mid-line.
     pending: Vec<u8>,
     writer: PtyExecWriter,
+    /// Messages from the agent.
+    received: u64,
+    /// How to connect again. `None` for a terminal.
+    again: Option<(crate::guest::AgentEndpoint, Request)>,
+}
+
+impl Drop for PtyExecSession {
+    fn drop(&mut self) {
+        let mut wire = self.writer.write.lock().unwrap();
+        if wire.resumes {
+            wire.closed = true;
+            wire.file = None;
+        }
+    }
 }
 
 impl PtyExecSession {
@@ -1340,37 +1598,37 @@ impl PtyExecSession {
         Ok(())
     }
 
-    /// Read one complete line from the stream, preserving partial data
-    /// across timeouts.
-    fn read_line(&mut self) -> Result<String, AgentError> {
-        if let Some(line) = take_complete_line(&mut self.pending)? {
-            return Ok(line);
+    /// Connect again and send what the agent did not get.
+    fn resume(&mut self) -> Result<(), AgentError> {
+        let Some((endpoint, mut req)) = self.again.clone() else {
+            return Err(AgentError::UnexpectedResponse);
+        };
+        if let Request::ContainerExecPty { resume, .. } = &mut req {
+            *resume = Some(self.received);
         }
+        let deadline = Instant::now() + RESUME_TIMEOUT;
         loop {
-            let mut buf = [0u8; 8192];
-            match self.read.read(&mut buf) {
-                Ok(0) => {
-                    return Err(AgentError::Io(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "PTY exec stream closed by agent",
-                    )));
+            let tried = AgentClient::streaming_dial(&endpoint, deadline, &req, true);
+            let (read, write, pending, has) = match tried {
+                Err(AgentError::Io(_) | AgentError::Timeout) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(20));
+                    continue;
                 }
-                Ok(n) => {
-                    if append_capped(&mut self.pending, &buf[..n])? {
-                        if let Some(line) = take_complete_line(&mut self.pending)? {
-                            return Ok(line);
-                        }
-                    }
-                }
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
-                Err(ref e)
-                    if e.kind() == io::ErrorKind::WouldBlock
-                        || e.kind() == io::ErrorKind::TimedOut =>
-                {
-                    return Err(AgentError::Timeout);
-                }
-                Err(e) => return Err(AgentError::Io(e)),
+                other => other?,
+            };
+            let mut wire = self.writer.write.lock().unwrap();
+            let missing = wire.sent.saturating_sub(has.unwrap_or(0));
+            let missing = usize::try_from(missing).unwrap_or(usize::MAX);
+            let Some(from) = wire.kept.len().checked_sub(missing) else {
+                return Err(AgentError::Remote("input of the command was lost".into()));
+            };
+            wire.file = Some(write);
+            let lines: Vec<String> = wire.kept.iter().skip(from).cloned().collect();
+            if lines.iter().all(|line| wire.write(line).is_ok()) {
+                (self.read, self.pending) = (read, pending);
+                return Ok(());
             }
+            wire.file = None;
         }
     }
 
@@ -1380,18 +1638,79 @@ impl PtyExecSession {
     /// callers just retry. Override via [`Self::set_read_timeout`].
     pub fn read_event(&mut self) -> Result<PtyEvent, AgentError> {
         loop {
-            let line = self.read_line()?;
+            let line = match read_stream_line(&mut self.read, &mut self.pending) {
+                Err(AgentError::Io(e)) if self.again.is_some() => {
+                    log::info!("exec: connection cut ({e}), going on over a new one");
+                    self.resume()?;
+                    continue;
+                }
+                Err(AgentError::Timeout) if self.again.is_some() => {
+                    // The guest forgets a connection without a word. It
+                    // answers this empty line with a reset then.
+                    if let Ok(mut wire) = self.writer.write.try_lock() {
+                        let _ = wire.write("\n");
+                    }
+                    return Err(AgentError::Timeout);
+                }
+                other => other?,
+            };
             if line.trim().is_empty() {
                 continue;
             }
+            self.received += 1;
             match serde_json::from_str::<PtyServerMsg>(line.trim())? {
                 PtyServerMsg::Stdout { data } => {
                     let bytes = base64_decode(&data)
                         .map_err(|e| AgentError::Remote(format!("bad stdout base64: {e}")))?;
                     return Ok(PtyEvent::Stdout(bytes));
                 }
-                PtyServerMsg::Exit { code } => return Ok(PtyEvent::Exit(code)),
+                PtyServerMsg::Stderr { data } => {
+                    let bytes = base64_decode(&data)
+                        .map_err(|e| AgentError::Remote(format!("bad stderr base64: {e}")))?;
+                    return Ok(PtyEvent::Stderr(bytes));
+                }
+                PtyServerMsg::Exit { code } => {
+                    if self.again.is_some() {
+                        let done = serde_json::to_string(&PtyClientMsg::Done)?;
+                        let mut wire = self.writer.write.lock().unwrap();
+                        let _ = wire.write(&format!("{done}\n"));
+                    }
+                    return Ok(PtyEvent::Exit(code));
+                }
             }
+        }
+    }
+}
+
+/// Read one complete line from the stream, preserving partial data in
+/// `pending` across timeouts.
+fn read_stream_line(read: &mut std::fs::File, pending: &mut Vec<u8>) -> Result<String, AgentError> {
+    if let Some(line) = take_complete_line(pending)? {
+        return Ok(line);
+    }
+    loop {
+        let mut buf = [0u8; 8192];
+        match read.read(&mut buf) {
+            Ok(0) => {
+                return Err(AgentError::Io(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "PTY exec stream closed by agent",
+                )));
+            }
+            Ok(n) => {
+                if append_capped(pending, &buf[..n])? {
+                    if let Some(line) = take_complete_line(pending)? {
+                        return Ok(line);
+                    }
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                return Err(AgentError::Timeout);
+            }
+            Err(e) => return Err(AgentError::Io(e)),
         }
     }
 }
@@ -1573,6 +1892,100 @@ mod tests {
         assert_eq!(a.len(), 64);
         assert!(a.bytes().all(|c| c.is_ascii_hexdigit()));
         assert_ne!(a, b);
+    }
+
+    /// An agent whose connections are cut again and again. The command sends
+    /// back every input line, and ends with code 7 at the end of the input.
+    #[test]
+    fn a_pipe_exec_survives_cut_connections() {
+        use std::io::{BufRead, BufReader};
+        let path = std::env::temp_dir().join(format!("k7d-cut-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let agent = std::thread::spawn(move || {
+            let (mut got, mut out) = (0u64, Vec::<String>::new());
+            let (mut starts, mut ids) = (0, std::collections::BTreeSet::new());
+            for n in 0u64.. {
+                let (stream, _) = listener.accept().unwrap();
+                let mut to = stream.try_clone().unwrap();
+                let mut lines = BufReader::new(stream).lines();
+                assert_eq!(
+                    lines.next().unwrap().unwrap(),
+                    format!("CONNECT {AGENT_VSOCK_PORT}")
+                );
+                writeln!(to, "OK 1").unwrap();
+                let Ok(Request::ContainerExecPty { id, resume, .. }) =
+                    serde_json::from_str(&lines.next().unwrap().unwrap())
+                else {
+                    panic!("not an exec");
+                };
+                ids.insert(id);
+                starts += u32::from(resume.is_none());
+                if n == 0 {
+                    continue; // Cut before the answer.
+                }
+                writeln!(
+                    to,
+                    r#"{{"type":"container_exec_pty_result","ok":true,"error":"","received":{got}}}"#
+                )
+                .unwrap();
+                let mut sent = usize::try_from(resume.unwrap_or(0)).unwrap();
+                let mut quota = 60;
+                while quota > 0 {
+                    while sent < out.len() && quota > 0 {
+                        if writeln!(to, "{}", out[sent]).is_err() {
+                            break;
+                        }
+                        (sent, quota) = (sent + 1, quota - 1);
+                    }
+                    let Some(Ok(line)) = lines.next() else { break };
+                    if line.is_empty() {
+                        break; // A guest that forgot the connection resets it now.
+                    }
+                    if n % 3 == 0 && quota < 30 {
+                        continue; // Forgotten without a word: nothing counts.
+                    }
+                    let reply = match serde_json::from_str(&line).unwrap() {
+                        PtyClientMsg::Stdin { data } => PtyServerMsg::Stdout { data },
+                        PtyClientMsg::Eof => PtyServerMsg::Exit { code: 7 },
+                        PtyClientMsg::Done => return (starts, ids.len()),
+                        PtyClientMsg::Winch { .. } => panic!("no terminal"),
+                    };
+                    got += 1;
+                    out.push(serde_json::to_string(&reply).unwrap());
+                }
+            }
+            unreachable!()
+        });
+        let endpoint = crate::guest::AgentEndpoint::FcUds {
+            path: path.to_string_lossy().into_owned(),
+        };
+        let args = ["cat".to_string()];
+        let mut session =
+            AgentClient::connect_pipe_exec(&endpoint, Duration::from_secs(10), "c", &args).unwrap();
+        let writer = session.writer();
+        let input = std::thread::spawn(move || {
+            for n in 0..400 {
+                writer.send_stdin(format!("{n}\n").as_bytes()).unwrap();
+            }
+            writer.send_eof().unwrap();
+        });
+        let mut all = Vec::new();
+        let code = loop {
+            match session.read_event() {
+                Ok(PtyEvent::Stdout(bytes)) => all.extend(bytes),
+                Ok(PtyEvent::Exit(code)) => break code,
+                Err(AgentError::Timeout) => {}
+                other => panic!("{other:?}"),
+            }
+        };
+        input.join().unwrap();
+        let want: String = (0..400).map(|n| format!("{n}\n")).collect();
+        assert_eq!(code, 7);
+        assert_eq!(String::from_utf8(all).unwrap(), want);
+        // Two requests started it, with one id: the first was cut.
+        assert_eq!(agent.join().unwrap(), (2, 1));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

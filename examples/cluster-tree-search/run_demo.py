@@ -210,6 +210,8 @@ def run_busybox(client: K7dClient, branches: int, tree_id: str) -> None:
             "memory_mb": 256,
             "vcpus": 1,
             "vsock": True,
+            # Reads guest_cids. An omitted backend is Firecracker.
+            "backend": "native",
         },
         tree_id=tree_id,
         budget=budget,

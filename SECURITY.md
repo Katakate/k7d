@@ -50,6 +50,24 @@ Additional limits:
 - A fork is a copy of its source, secrets included: CRNG state,
   `/etc/machine-id`, SSH host keys. `post_fork` (`AgentClient::post_fork`)
   re-keys and regenerates them on request. Nothing calls it by default
+- **A pod can start from another namespace's snapshot.** The
+  `k7.katakate.org/resume` pod annotation names a snapshot, and the
+  daemon does not check that the pod's namespace is the one the snapshot
+  was taken in. It affects anyone who can create pods with
+  `runtimeClassName: k7` or `k7-fc`, directly or through a workload.
+  They need the snapshot's id, which has 64 random bits, and the pod has
+  to run on the node that stores the snapshot. The pod then runs a copy
+  of that sandbox, with its memory, its disk and any credentials in
+  them. Until this is fixed, do not let untrusted users create pods
+  directly, and treat snapshot ids as sensitive. A restriction is
+  planned for the next version
+- **A pod can also fork another namespace's running sandbox.** The
+  `k7d.katakate.org/fork-source-vm` and
+  `k7d.katakate.org/fork-source-cluster` pod annotations name the source,
+  and its namespace is not checked. The same people are affected, and
+  they need the source's sandbox id and cluster id, on the same node. The
+  effect and the advice are the same as for snapshots, and both will be
+  restricted together
 - `k7d` is **two processes** (privilege separation, below). The one that parses
   guest and shim input is uid `k7d` with an empty capability set; the one
   that holds the root-equivalent `CAP_SYS_ADMIN` has no listening socket
@@ -111,7 +129,7 @@ process. `k7d doctor`'s `privsep:` section reports which it is.
 
 `k7d.service` drops every capability not in this list. The table is
 the `kprobe:cap_capable` union over a full `make remote-check` on
-k7-node-01 (`K7_NODE_IP=<node-ip>`; see CHALLENGES #244), not a
+the build host (see CHALLENGES #244), not a
 guess. `CapBnd` of the running daemon must equal the mask in
 `crates/k7d/src/doctor.rs` (`EXPECTED_CAPBND`); `k7d doctor` reports it.
 
@@ -184,7 +202,7 @@ selection matrix.
 | | What |
 |---|---|
 | **Gained** | The VMM is out of the daemon's address space. Each VM has its own uid, chroot, pid namespace, cgroup, and Firecracker's default seccomp. A guest→VMM escape lands in that jail, not in `k7d`. |
-| **Gained (Firecracker jail integrity)** | A failed spawn cannot leave a VMM running as a uid the allocator will reuse: after the jailer clones, every error path kills the orphan (verified from `/proc`, quarantining the uid if it survives) and removes its cgroup before the uid lease and chroot are released. The jailed Firecracker inherits no daemon descriptor — every pipe and eventfd k7d makes is `CLOEXEC` (`fdutil.rs`), the guest-memory memfd keeps its `MFD_CLOEXEC`, asserted against `/proc/<fc_pid>/fd` and a helper child's `/proc/self/fd`. Read-only volume staging is `0700` under `/var/lib/k7d`, source modes kept. |
+| **Gained (Firecracker jail integrity)** | A failed spawn cannot leave a VMM running as a uid the allocator will reuse: after the jailer clones, every error path kills the orphan (verified from `/proc`, quarantining the uid if it survives) and removes its cgroup before the uid hold and chroot are released. The jailed Firecracker inherits no daemon descriptor — every pipe and eventfd k7d makes is `CLOEXEC` (`fdutil.rs`), the guest-memory memfd keeps its `MFD_CLOEXEC`, asserted against `/proc/<fc_pid>/fd` and a helper child's `/proc/self/fd`. Read-only volume staging is `0700` under `/var/lib/k7d`, source modes kept. |
 | **Unchanged** | The daemon is still the one host component both backends share (control socket, TAP/bridge, vsock proxy, tree bookkeeping) — privilege separation splits *which of its processes* holds root, not which host owns the work. The shim still rewrites the OCI spec — the same floor applies to both backends. Network is still the daemon's bridge. The guest agent is the same binary and protocol. Sibling CoW forks of one tree still share the daemon. |
 | **Lost** | Time warp, dilation, autowarp. virtiofs / hostPath (Create fails with `backend firecracker has no virtiofs`). Native MAP_PRIVATE fork latency — FC fork is Diff snapshot + `LoadSnapshot` (see `LATENCY_BUDGETS.md`). |
 

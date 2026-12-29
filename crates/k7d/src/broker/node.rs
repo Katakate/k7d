@@ -212,6 +212,12 @@ pub fn main(control: OwnedFd, vm_pid: u32, respawn: Option<RespawnPolicy>) -> ! 
         fatal(&format!("prepare the runtime directory: {e}"));
     }
     sweep_orphans();
+    // Before seccomp: the same scan the VM broker runs. This process
+    // is the one that execs the jailer, so it is the catalog that
+    // `fc.spawn` resolves against.
+    if let Err(e) = crate::fc::versions::startup() {
+        fatal(&format!("firecracker versions: {e}"));
+    }
     match crate::seccomp::install_for_node_broker() {
         Ok(mode) => log::info!("node broker seccomp mode: {mode:?}"),
         Err(e) => fatal(&format!("seccomp: {e}")),
@@ -682,6 +688,52 @@ fn dispatch(verb: Verb, fds: Vec<OwnedFd>) -> (Reply, Vec<OwnedFd>) {
         Verb::DiskOpen { vm_id, device_idx } => open_disk(&vm_id, device_idx),
         Verb::VolumeOpen { vm_id, volume_idx } => open_volume(&vm_id, volume_idx),
 
+        Verb::NetTreeCreate { .. }
+        | Verb::NetTreeDestroy { .. }
+        | Verb::NetTapCreate { .. }
+        | Verb::NetTapDetach { .. }
+        | Verb::NetTapDestroy { .. }
+        | Verb::NetPodAttach { .. }
+        | Verb::NetPodNat { .. }
+        | Verb::NetPodIp { .. }
+        | Verb::NetPodDetach { .. }
+        | Verb::NetLinkToNetns { .. }
+        | Verb::NetLinkRename { .. }
+        | Verb::NetLinkDelete { .. }
+        | Verb::NetTapDisarm { .. }
+        | Verb::NetTapClaim { .. } => dispatch_net(verb),
+        Verb::VirtiofsdSpawn {
+            vm_id,
+            share_idx,
+            tag,
+            tree,
+        } => virtiofsd_spawn(&vm_id, share_idx, &tag, tree.as_deref(), fds),
+        Verb::FcSpawn { .. }
+        | Verb::FcConnect { .. }
+        | Verb::FcUpdateDrive { .. }
+        | Verb::FcSnapshotExport { .. }
+        | Verb::FcVmFd { .. }
+        | Verb::FcVcpuFds { .. }
+        | Verb::FcKill { .. }
+        | Verb::FcList { .. } => dispatch_fc(verb),
+        Verb::RestartHello { .. } => (
+            Reply::failed(
+                libc::EPROTO,
+                "the restart hello travels on the control channel only".to_string(),
+            ),
+            Vec::new(),
+        ),
+        Verb::HelperWait { pid } => (helper_wait(pid), Vec::new()),
+        Verb::HelperReap { pid } => (helper_reap(pid), Vec::new()),
+        Verb::KsmQuery { ranges } => (ksm_query(&ranges), Vec::new()),
+        Verb::GuestMem { .. } => dispatch_guest_mem(verb),
+    }
+}
+
+/// The `net.*` half of [`dispatch`], split out so neither is a hundred
+/// lines of `match` arm.
+fn dispatch_net(verb: Verb) -> (Reply, Vec<OwnedFd>) {
+    match verb {
         Verb::NetTreeCreate { tree_id, egress } => (tree_create(&tree_id, &egress), Vec::new()),
         Verb::NetTreeDestroy { tree_id } => (tree_destroy(&tree_id), Vec::new()),
         Verb::NetTapCreate {
@@ -714,31 +766,43 @@ fn dispatch(verb: Verb, fds: Vec<OwnedFd>) -> (Reply, Vec<OwnedFd>) {
             netns,
         } => (pod_detach(&tree_id, vm_index, &netns), Vec::new()),
         Verb::NetLinkToNetns { link, netns } => (link_to_netns(&link, &netns), Vec::new()),
-        Verb::VirtiofsdSpawn {
-            vm_id,
-            share_idx,
-            tag,
-            tree,
-        } => virtiofsd_spawn(&vm_id, share_idx, &tag, tree.as_deref(), fds),
-        Verb::FcSpawn { .. }
-        | Verb::FcConnect { .. }
-        | Verb::FcUpdateDrive { .. }
-        | Verb::FcSnapshotExport { .. }
-        | Verb::FcVmFd { .. }
-        | Verb::FcVcpuFds { .. }
-        | Verb::FcKill { .. }
-        | Verb::FcList { .. } => dispatch_fc(verb),
-        Verb::RestartHello { .. } => (
-            Reply::failed(
-                libc::EPROTO,
-                "the restart hello travels on the control channel only".to_string(),
-            ),
+        Verb::NetLinkRename { netns, from, to } => {
+            (link_rename(netns.as_deref(), &from, &to), Vec::new())
+        }
+        Verb::NetLinkDelete { netns, link } => (link_delete(netns.as_deref(), &link), Vec::new()),
+        Verb::NetTapDisarm {
+            tree_id,
+            vm_index,
+            disarmed,
+        } => (tap_set_disarmed(&tree_id, vm_index, disarmed), Vec::new()),
+        Verb::NetTapClaim {
+            tree_id,
+            vm_index,
+            netns,
+        } => (tap_claim(&tree_id, vm_index, netns.as_deref()), Vec::new()),
+        other => (
+            Reply::failed(libc::EPROTO, format!("{other:?} is not a net.* verb")),
             Vec::new(),
         ),
-        Verb::HelperWait { pid } => (helper_wait(pid), Vec::new()),
-        Verb::HelperReap { pid } => (helper_reap(pid), Vec::new()),
-        Verb::KsmQuery { ranges } => (ksm_query(&ranges), Vec::new()),
     }
+}
+
+fn dispatch_guest_mem(verb: Verb) -> (Reply, Vec<OwnedFd>) {
+    let Verb::GuestMem {
+        ranges,
+        fc_vm_id,
+        memory_bytes,
+    } = verb
+    else {
+        return (
+            Reply::failed(libc::EPROTO, "guest mem: not a GuestMem verb".to_string()),
+            Vec::new(),
+        );
+    };
+    (
+        guest_mem(&ranges, fc_vm_id.as_deref(), memory_bytes),
+        Vec::new(),
+    )
 }
 
 /// Read the VM broker's smaps / `ksm_stat`. Never a caller-supplied pid.
@@ -760,6 +824,114 @@ fn ksm_query(ranges: &[super::KsmRange]) -> Reply {
     }
 }
 
+/// Guest-RAM `smaps` for the VM broker, or for one Firecracker jail.
+///
+/// A jail is looked up by vm id. The verb does not carry a pid.
+fn guest_mem(ranges: &[super::KsmRange], fc_vm_id: Option<&str>, memory_bytes: u64) -> Reply {
+    match fc_vm_id {
+        Some(vm_id) => guest_mem_jail(vm_id, ranges, memory_bytes),
+        None => guest_mem_broker(ranges, memory_bytes),
+    }
+}
+
+fn guest_mem_broker(ranges: &[super::KsmRange], memory_bytes: u64) -> Reply {
+    if memory_bytes != 0 {
+        return Reply::failed(
+            libc::EINVAL,
+            "guest mem: memory_bytes is set without a Firecracker vm id".to_string(),
+        );
+    }
+    if ranges.is_empty() {
+        return Reply::failed(libc::EINVAL, "guest mem: no guest RAM range".to_string());
+    }
+    let pid = VM_BROKER_PID.load(Ordering::SeqCst);
+    if pid == 0 {
+        return Reply::failed(
+            libc::ESRCH,
+            "guest mem: the VM broker pid is not known yet".to_string(),
+        );
+    }
+    let vmas = match crate::sandbox_usage::read_smaps(pid) {
+        Ok(vmas) => vmas,
+        Err(err) => return Reply::failed(libc::EIO, format!("guest mem pid {pid}: {err}")),
+    };
+    let mut acc = crate::sandbox_usage::SmapsTotals::default();
+    for range in ranges {
+        let part = match crate::sandbox_usage::totals_covering(&vmas, range.start, range.len) {
+            Ok(part) => part,
+            Err(err) => return Reply::failed(libc::ENOENT, format!("guest mem pid {pid}: {err}")),
+        };
+        acc = match acc.checked_add(part) {
+            Ok(sum) => sum,
+            Err(err) => {
+                return Reply::failed(libc::EOVERFLOW, format!("guest mem pid {pid}: {err}"))
+            }
+        };
+    }
+    guest_mem_reply(acc, 0, 0)
+}
+
+fn guest_mem_jail(vm_id: &str, ranges: &[super::KsmRange], memory_bytes: u64) -> Reply {
+    if !ranges.is_empty() {
+        return Reply::failed(
+            libc::EINVAL,
+            format!("guest mem {vm_id}: a Firecracker jail is not named by a host range"),
+        );
+    }
+    if memory_bytes == 0 {
+        return Reply::failed(
+            libc::EINVAL,
+            format!("guest mem {vm_id}: memory_bytes is 0"),
+        );
+    }
+    let Some(jail) = super::jail::live_jail(vm_id) else {
+        return Reply::failed(libc::ESRCH, format!("guest mem: no live jail for {vm_id}"));
+    };
+    let vmas = match crate::sandbox_usage::read_smaps(jail.pid) {
+        Ok(vmas) => vmas,
+        Err(err) => {
+            return Reply::failed(
+                libc::EIO,
+                format!("guest mem {vm_id} pid {}: {err}", jail.pid),
+            )
+        }
+    };
+    let totals = match crate::sandbox_usage::totals_of_size(&vmas, memory_bytes) {
+        Ok(totals) => totals,
+        Err(err) => return Reply::failed(libc::ENOENT, format!("guest mem {vm_id}: {err}")),
+    };
+    let (ticks, threads) = match crate::sandbox_usage::vcpu_ticks(jail.pid) {
+        Ok(found) => found,
+        Err(err) => return Reply::failed(libc::ENOENT, format!("guest mem {vm_id}: {err}")),
+    };
+    if threads != jail.vcpus {
+        return Reply::failed(
+            libc::ENOENT,
+            format!(
+                "guest mem {vm_id}: found {threads} vcpu threads, jail has {}",
+                jail.vcpus
+            ),
+        );
+    }
+    guest_mem_reply(totals, ticks, threads)
+}
+
+fn guest_mem_reply(
+    totals: crate::sandbox_usage::SmapsTotals,
+    cpu_ticks: u64,
+    cpu_threads: u32,
+) -> Reply {
+    Reply::GuestMem {
+        rss_kb: totals.rss_kb,
+        private_kb: totals.private_kb,
+        shared_kb: totals.shared_kb,
+        ksm_kb: totals.ksm_kb,
+        anonymous_kb: totals.anonymous_kb,
+        cpu_ticks,
+        cpu_threads,
+    }
+}
+
 /// The `fc.*` half of [`dispatch`], split out so neither is a hundred
 /// lines of `match` arm.
 fn dispatch_fc(verb: Verb) -> (Reply, Vec<OwnedFd>) {
@@ -774,6 +946,7 @@ fn dispatch_fc(verb: Verb) -> (Reply, Vec<OwnedFd>) {
             images,
             restore_from,
             pci,
+            firecracker_version,
         } => {
             let netns = match tap_of.map(|(tree, idx)| tap_netns(&tree, idx)).transpose() {
                 Ok(ns) => ns.flatten(),
@@ -790,6 +963,7 @@ fn dispatch_fc(verb: Verb) -> (Reply, Vec<OwnedFd>) {
                     images: &images,
                     restore_from: restore_from.as_ref(),
                     pci,
+                    firecracker_version: firecracker_version.as_deref(),
                 },
                 &|idx| block_path(&vm_id, idx),
             )
@@ -1410,19 +1584,73 @@ fn tree_destroy(tree_id: &str) -> Reply {
     Reply::Ok
 }
 
+/// A disarmed TAP whose index a replacement is about to reuse.
+///
+/// Rollback parks the live link under another name and disarms this
+/// device so [`Drop`] does not delete it. The allocator still holds
+/// the index until this is taken out. On a failed create it goes back.
+struct ParkedSlot {
+    index: u32,
+    tap: crate::network::TapDevice,
+    entry: Option<crate::network::VmNetworkEntry>,
+    uid: Option<u32>,
+}
+
+/// Free indices held only by a disarmed TAP. An armed TAP stays, and
+/// `add_taps_at` then fails with "already allocated" as before.
+fn take_disarmed_slots(record: &mut TreeRecord, indices: &[u32]) -> Vec<ParkedSlot> {
+    let mut parked = Vec::new();
+    for &index in indices {
+        let Some(tap) = record.taps.get(&index) else {
+            continue;
+        };
+        if !tap.is_disarmed() {
+            continue;
+        }
+        let Some(tap) = record.taps.remove(&index) else {
+            continue;
+        };
+        parked.push(ParkedSlot {
+            index,
+            tap,
+            entry: record.net.remove_entry(index),
+            uid: record.detached_to.remove(&index),
+        });
+    }
+    parked
+}
+
+fn put_back_slots(record: &mut TreeRecord, parked: Vec<ParkedSlot>) {
+    for slot in parked {
+        if let Some(entry) = slot.entry {
+            record.net.restore_entry(entry);
+        }
+        if let Some(uid) = slot.uid {
+            record.detached_to.insert(slot.index, uid);
+        }
+        record.taps.insert(slot.index, slot.tap);
+    }
+}
+
 fn tap_create(tree_id: &str, indices: &[u32], place: bool) -> (Reply, Vec<OwnedFd>) {
     let created = trees(|t| {
         let Some(record) = t.get_mut(tree_id) else {
             return Err(unknown_tree(tree_id));
         };
         record.net.set_place_taps(place);
+        // The live TAP is already renamed aside and disarmed. Dropping
+        // the bookkeeping does not delete that link; it lets the
+        // replacement take the same vm_index. Unsplit never reaches
+        // here: that path removes the entry in-process.
+        let parked = take_disarmed_slots(record, indices);
         let taps = match record.net.add_taps_at(indices) {
             Ok(taps) => taps,
             Err(e) => {
+                put_back_slots(record, parked);
                 return Err(string_failure(
                     &format!("net.tap_create({tree_id}, {indices:?})"),
                     &e,
-                ))
+                ));
             }
         };
         // Duplicate before storing: the reply hands the VM broker a
@@ -1435,10 +1663,11 @@ fn tap_create(tree_id: &str, indices: &[u32], place: bool) -> (Reply, Vec<OwnedF
             match dup_owned(tap.fd()) {
                 Ok(fd) => fds.push(fd),
                 Err(e) => {
+                    put_back_slots(record, parked);
                     return Err(Reply::failed(
                         e.raw_os_error().unwrap_or(0),
                         format!("net.tap_create({tree_id}): dup {}: {e}", tap.name()),
-                    ))
+                    ));
                 }
             }
             infos.push(super::TapInfo {
@@ -1570,8 +1799,12 @@ fn pod_attach(tree_id: &str, vm_index: u32, netns: &str, pod_ip: &str) -> Reply 
         (Ok(n), Ok(p)) => (n, p),
         (Err(reply), _) | (_, Err(reply)) => return reply,
     };
-    match with_tap(tree_id, vm_index, |record| {
-        record.net.attach_to_pod_netns(vm_index, &netns, pod_ip)
+    match with_tap(tree_id, vm_index, |record| -> Result<(), String> {
+        record.net.attach_to_pod_netns(vm_index, &netns, pod_ip)?;
+        if let Some(tap) = record.taps.get_mut(&vm_index) {
+            tap.note_relocated(&netns);
+        }
+        Ok(())
     }) {
         Err(reply) => reply,
         Ok(Ok(())) => Reply::Ok,
@@ -1632,6 +1865,80 @@ fn link_to_netns(link: &str, netns: &str) -> Reply {
         Ok(()) => Reply::Ok,
         Err(e) => string_failure(&format!("net.link_to_netns({link})"), &e.to_string()),
     }
+}
+
+fn optional_netns(netns: Option<&str>) -> Result<Option<std::path::PathBuf>, Reply> {
+    match netns {
+        Some(ns) => validate_netns(ns).map(Some),
+        None => Ok(None),
+    }
+}
+
+fn link_rename(netns: Option<&str>, from: &str, to: &str) -> Reply {
+    let netns = match optional_netns(netns) {
+        Ok(n) => n,
+        Err(reply) => return reply,
+    };
+    match crate::netns::rename_link(netns.as_deref(), from, to) {
+        Ok(()) => Reply::Ok,
+        Err(e) => string_failure(&format!("net.link_rename({from} -> {to})"), &e.to_string()),
+    }
+}
+
+fn link_delete(netns: Option<&str>, link: &str) -> Reply {
+    let netns = match optional_netns(netns) {
+        Ok(n) => n,
+        Err(reply) => return reply,
+    };
+    match crate::netns::delete_link(netns.as_deref(), link) {
+        Ok(()) => Reply::Ok,
+        Err(e) => string_failure(&format!("net.link_delete({link})"), &e.to_string()),
+    }
+}
+
+fn tap_set_disarmed(tree_id: &str, vm_index: u32, disarmed: bool) -> Reply {
+    match with_tap(tree_id, vm_index, |record| {
+        let tap = record.taps.get_mut(&vm_index).expect("checked present");
+        if disarmed {
+            tap.disarm();
+        } else {
+            tap.rearm();
+        }
+    }) {
+        Err(reply) => reply,
+        Ok(()) => Reply::Ok,
+    }
+}
+
+fn tap_claim(tree_id: &str, vm_index: u32, netns: Option<&str>) -> Reply {
+    let netns = match optional_netns(netns) {
+        Ok(n) => n,
+        Err(reply) => return reply,
+    };
+    trees(|t| {
+        let Some(record) = t.get_mut(tree_id) else {
+            return unknown_tree(tree_id);
+        };
+        if record.taps.contains_key(&vm_index) {
+            return Reply::failed(
+                libc::EEXIST,
+                format!("tree {tree_id} already has a TAP at index {vm_index}"),
+            );
+        }
+        let bridge = record.net.bridge_name().to_string();
+        let tap = match crate::network::TapDevice::claim_persistent(
+            &bridge,
+            vm_index,
+            netns.as_deref(),
+        ) {
+            Ok(tap) => tap,
+            Err(e) => {
+                return string_failure(&format!("net.tap_claim({tree_id}[{vm_index}])"), &e);
+            }
+        };
+        record.taps.insert(vm_index, tap);
+        Reply::Ok
+    })
 }
 
 // --- virtiofsd.spawn + helper lifecycle -------------------------------
@@ -2235,6 +2542,7 @@ mod tests {
                 images: vec![super::super::ImageRef::Kernel { device_idx: 0 }],
                 restore_from: None,
                 pci: false,
+                firecracker_version: None,
             },
             Vec::new(),
         )

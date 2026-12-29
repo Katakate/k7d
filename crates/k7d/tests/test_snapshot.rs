@@ -148,3 +148,66 @@ fn test_snapshot_completes_under_500ms() {
 
     vm.shutdown();
 }
+
+/// A native guest booted without vsock keeps CID 0 and the helper
+/// listens on COM2, not on the `/dev/vsock` node the kernel creates
+/// for `PF_VSOCK`. After the restore-swap a keyframe uses, the boot
+/// marker is gone with the old serial buffer. The helper must still
+/// answer a ping. Waiting for the marker again is the
+/// `Vsock { cid: 0 }` timeout.
+#[test]
+fn test_restored_guest_without_vsock_answers() {
+    let _ = env_logger::builder().is_test(true).try_init();
+
+    let kernel = workspace_path("guest/kernel/vmlinux");
+    let initrd = workspace_path("guest/rootfs/initramfs.cpio.gz");
+    assert!(kernel.exists(), "guest kernel not found at {kernel:?}");
+    assert!(initrd.exists(), "initramfs not found at {initrd:?}");
+
+    let mut vm = Vm::builder()
+        .kernel(&kernel)
+        .initrd(&initrd)
+        .memory_mb(256)
+        .vsock(false)
+        .build()
+        .expect("VM should create");
+    vm.start().expect("VM should start");
+    assert_eq!(vm.guest_cid(), 0, "no vsock device");
+
+    let mut agent = vm
+        .connect_agent(Duration::from_secs(90))
+        .expect("serial agent before the snapshot");
+    agent.set_request_timeout(Duration::from_secs(2));
+    let ready = std::time::Instant::now() + Duration::from_secs(20);
+    let mut last = None;
+    while std::time::Instant::now() < ready {
+        match agent.ping() {
+            Ok(_) => {
+                last = None;
+                break;
+            }
+            Err(e) => last = Some(e),
+        }
+    }
+    if let Some(e) = last {
+        let serial = vm.serial_output(Duration::from_secs(1));
+        panic!("ping before the snapshot: {e}\n--- serial ---\n{serial}");
+    }
+
+    // Hold the session across the swap, as tree create does, then
+    // dial the restored guest on the new serial pipe.
+    vm.prepare_fork_source()
+        .expect("restore-swap of a guest with no vsock");
+    drop(agent);
+
+    assert_eq!(
+        vm.guest_cid(),
+        0,
+        "restore does not invent a vsock CID the guest is not listening on"
+    );
+    let mut restored = vm
+        .connect_agent(Duration::from_secs(30))
+        .expect("restored serial agent");
+    restored.ping().expect("helper ready after restore");
+    vm.shutdown();
+}
